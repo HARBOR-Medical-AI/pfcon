@@ -162,7 +162,7 @@ class S3Storage(BaseStorage):
         The obj_paths set argument collects them.
         """
         if not any(
-            storage_path.startswith(p) for p in visited_paths
+            self.is_path_under(storage_path, p) for p in visited_paths
         ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id
