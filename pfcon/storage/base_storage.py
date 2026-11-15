@@ -93,7 +93,8 @@ class BaseStorage(abc.ABC):
             link_file_path = entry.path
 
             if not any(
-                link_file_path.startswith(p) for p in self._already_copied_src_set
+                self.is_path_under(link_file_path, p)
+                for p in self._already_copied_src_set
             ):  # only expand a link once
                 with open(link_file_path, "rb") as f:
                     rel_path = f.read().decode().strip()
@@ -121,6 +122,13 @@ class BaseStorage(abc.ABC):
 
         for subdir in subdirs:
             self._process_chrislink_files(subdir)
+
+    @staticmethod
+    def is_path_under(path, root):
+        """Return whether a path is a root folder itself or lies inside it."""
+        # Paths are compared as folders, not as strings: 'a/x2' is not under 'a/x'.
+        root = root.rstrip("/")
+        return path == root or path.startswith(root + "/")
 
     @staticmethod
     def _link_or_copy(src, dst):
