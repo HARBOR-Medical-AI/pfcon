@@ -1,7 +1,8 @@
-"""Handle filesystem-based storage. This is used when pfcon is in-network and configured
-to directly access the data from a ChRIS shared filesystem. It assumes that both the
-input (read-only)and the output (read-write) directories in the shared storage are
-directly mounted into the plugin container.
+"""Handle filesystem-based storage.
+
+An in-network pfcon uses it to access the data of a ChRIS shared filesystem directly.
+It assumes that the plugin container mounts both directories of the shared storage. The
+input directory is read-only, and the output one read-write.
 """
 
 import logging
@@ -45,11 +46,11 @@ class FileSystemStorage(BaseStorage):
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
-        """List the output files' relative paths from the folder specified by
-        the job_output_path keyword argument which in turn is relative to the filesystem
-        base directory (assumed to be the storebase mount directory).
-        Then create job json file ready for transmission to a remote origin. The json
-        file contains the job_output_path prefix and the list of relative file paths.
+        """List the output files of a job, as JSON ready to send to a remote origin.
+
+        The folder is the job_output_path keyword argument, relative to the filesystem's
+        base directory: the storebase mount directory. The JSON holds the
+        job_output_path prefix and the list of the files' relative paths.
         """
         fs_rel_file_paths = []
         job_output_path = kwargs["job_output_path"]

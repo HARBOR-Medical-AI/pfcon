@@ -27,7 +27,7 @@ class JobStatus(Enum):
 
 
 JobName = NewType("JobName", str)
-"""An identifying string which ``pfcon`` can be queried for to retrieve a submitted job."""
+"""A string that names a submitted job, by which ``pfcon`` can retrieve it."""
 Image = NewType("Image", str)
 """An OCI container image tag, e.g. ``docker.io/fnndsc/pl-simpledsapp:2.0.1``"""
 TimeStamp = NewType("TimeStamp", str)
@@ -104,15 +104,15 @@ class MountsDict(TypedDict):
 
 
 class AbstractManager(ABC, Generic[J]):
-    """An ``AbstractManager`` is an API to a service which can schedule
-    (and eventually run) *ChRIS* plugin instances, and maintains persistent
-    information about previously scheduled plugin instances.
+    """An API to a service that schedules and runs *ChRIS* plugin instances.
+
+    The service keeps what it knows of the plugin instances it scheduled before.
+
+    ``LABEL_KEYS`` maps the name of a semantic label, as pfcon's resources emit it, to
+    the label key of this backend. Each subclass sets the key format of its engine:
+    reverse-DNS for Docker, prefix/name for Kubernetes.
     """
 
-    # Map from semantic label name (as emitted by pfcon resources) to the
-    # concrete label key used on this backend. Subclasses override with the
-    # key format idiomatic to their engine (reverse-DNS for Docker,
-    # prefix/name for Kubernetes).
     LABEL_KEYS: ClassVar[dict[str, str]] = {}
 
     def __init__(self, config_dict: Mapping[str, Any]) -> None:
@@ -121,10 +121,8 @@ class AbstractManager(ABC, Generic[J]):
         self.config = config_dict
 
     def translate_labels(self, labels: Mapping[str, str] | None) -> dict[str, str]:
-        """Translate a dict of semantic labels (e.g. ``{'job_type': 'plugin'}``)
-        into the concrete label keys for this backend. Unknown keys are
-        passed through unchanged.
-        """
+        """Give semantic labels, e.g. ``{'job_type': 'plugin'}``, the backend's keys."""
+        # an unknown key passes through unchanged
         if not labels:
             return {}
         return {self.LABEL_KEYS.get(k, k): v for k, v in labels.items()}
@@ -147,8 +145,8 @@ class AbstractManager(ABC, Generic[J]):
 
         :param networks: names of the networks the job joins before it starts, so that
                          its first request can reach the services on them. Docker and
-                         Podman use them; Kubernetes pods share the cluster's network,
-                         and Swarm, unsupported, ignores them.
+                         Podman use them. Kubernetes pods share the cluster's network.
+                         Swarm, which is unsupported, ignores them.
         """
         ...
 

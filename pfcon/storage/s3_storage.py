@@ -1,5 +1,6 @@
-"""Handle s3-based storage. This is used when pfcon is in-network and
-configured to directly download the data from s3 object storage.
+"""Handle S3-based storage.
+
+An in-network pfcon uses it to download the data from S3 object storage directly.
 """
 
 import logging
@@ -32,9 +33,7 @@ class S3Storage(BaseStorage):
     def store_data(
         self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        """Fetch the files with prefixes in the data list from s3 storage into the
-        specified incoming directory.
-        """
+        """Fetch the files under each prefix of the data into the incoming directory."""
         self.job_id = job_id
         self.job_output_path = kwargs["job_output_path"]
 
@@ -86,21 +85,17 @@ class S3Storage(BaseStorage):
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
-        """Upload output files from the specified outgoing directory into s3 storage
-        with the prefix specified by job_output_path keyword argument.
-        Then create job json file ready for transmission to a remote origin. The json
-        file contains the job_output_path prefix and the list of relative file paths
-        in s3 storage.
-        """
+        """Upload the job's output, then return its file list for a remote origin."""
         self.upload_data(job_id, job_outgoing_dir, **kwargs)
         return self.get_output_metadata(job_id, job_outgoing_dir, **kwargs)
 
     def get_output_metadata(
         self, job_id: str, job_outgoing_dir: str, **kwargs: Any
     ) -> io.BytesIO:
-        """Walk the local outgoing directory and return a BytesIO JSON object
-        containing the job_output_path and the list of relative file paths.
-        No network I/O is performed.
+        """Return the output files of the local outgoing directory, as JSON.
+
+        The JSON holds the job_output_path and the list of the files' relative paths, as
+        they are in object storage. No network I/O is performed.
         """
         s3_output_path = kwargs["job_output_path"]
 
@@ -119,9 +114,9 @@ class S3Storage(BaseStorage):
         return io.BytesIO(json.dumps(data).encode())
 
     def upload_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> None:
-        """Upload output files from the specified outgoing directory into s3
-        storage with the prefix specified by job_output_path keyword argument.
-        Already-uploaded files are skipped to ensure idempotency.
+        """Upload the outgoing files to S3, under the prefix job_output_path.
+
+        Files that are already there are skipped, so that the upload is idempotent.
         """
         s3_output_path = kwargs["job_output_path"]
         try:
@@ -162,9 +157,9 @@ class S3Storage(BaseStorage):
                             raise
 
     def _find_all_storage_object_paths(self, storage_path, obj_paths, visited_paths):
-        """Find all object storage paths under the passed storage path (prefix) by
-        recursively following ChRIS links. The resulting set of object paths is given
-        by the obj_paths set argument.
+        """Find all object paths under a storage path (prefix), following ChRIS links.
+
+        The obj_paths set argument collects them.
         """
         if not any(
             storage_path.startswith(p) for p in visited_paths

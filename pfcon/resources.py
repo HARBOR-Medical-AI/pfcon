@@ -199,10 +199,10 @@ parser_delete.add_argument(
 
 class CopyJobList(BaseJobList):
     """Resource for scheduling and listing copy jobs.
-    POST schedules an async copy container for fslink/swift storage.
-    For other storage modes the copy is a no-op.
-    Idempotent: if the copy container already exists and hasn't failed,
-    the POST returns the existing container's status.
+
+    POST schedules an async copy container for fslink, swift or s3 storage. For other
+    storage modes the copy is a no-op. POST is idempotent: while the copy container
+    exists and has not failed, it returns that container's status.
     """
 
     def get(self):
@@ -316,9 +316,9 @@ class CopyJob(BaseJob):
 
 class PluginJobList(BaseJobList):
     """Resource for scheduling plugin container jobs.
-    The client is responsible for scheduling copy/upload/delete separately.
-    Idempotent: if the plugin container already exists and hasn't failed,
-    the POST returns the existing container's status.
+
+    The client schedules the copy, upload and delete jobs apart. POST is idempotent:
+    while the plugin container exists and has not failed, it returns its status.
     """
 
     def get(self):
@@ -469,11 +469,13 @@ class PluginJobList(BaseJobList):
         return d_compute
 
     def _validate_data(self, args):
+        """Abort with a 400 unless the request has what the storage mode needs.
+
+        With fslink, swift or s3, the plugin POST never reads input_dirs: the copy
+        worker already staged the data in key-<jid>/incoming/. Filesystem storage uses
+        args.input_dirs[0] directly, so it must be there and not empty.
+        """
         if self.pfcon_innetwork:
-            # For fslink/swift/s3 the plugin POST never reads input_dirs from
-            # args (data was already staged by the copy worker into
-            # key-<jid>/incoming/). For filesystem storage args.input_dirs[0]
-            # is used directly, so it must be present and non-empty.
             if self.storage_env not in ("fslink", "swift", "s3"):
                 if not args.input_dirs:
                     abort(400, message="input_dirs: field is required")
@@ -504,7 +506,8 @@ class PluginJob(BaseJob):
 
 class PluginJobFile(Resource):
     """Resource for retrieving plugin job output data.
-    Does NOT schedule upload containers — client manages that separately.
+
+    It does NOT schedule upload containers: the client manages them apart.
     """
 
     def __init__(self):
@@ -627,10 +630,10 @@ class PluginJobFile(Resource):
 
 
 class UploadJobList(BaseJobList):
-    """Resource for scheduling upload jobs (Swift storage only).
-    For non-Swift storage the upload is a no-op.
-    Idempotent: if the upload container already exists and hasn't failed,
-    the POST returns the existing container's status.
+    """Resource for scheduling upload jobs, for Swift and S3 storage only.
+
+    For other storage the upload is a no-op. POST is idempotent: while the upload
+    container exists and has not failed, it returns that container's status.
     """
 
     def get(self):
@@ -748,9 +751,10 @@ class UploadJob(BaseJob):
 
 class DeleteJobList(BaseJobList):
     """Resource for scheduling async data deletion jobs.
-    POST schedules a container that removes the job's storebase data.
-    Idempotent: if the delete container already exists and hasn't failed,
-    the POST returns the existing container's status.
+
+    POST schedules a container that removes the job's storebase data. POST is
+    idempotent: while the delete container exists and has not failed, it returns its
+    status.
     """
 
     def get(self):

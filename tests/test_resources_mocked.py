@@ -1,6 +1,7 @@
-"""Unit tests for the new client-managed job resources (CopyJob, PluginJob,
-UploadJob, DeleteJob) with a mocked DockerManager — no running Docker
-daemon required.
+"""Unit tests of the client-managed job resources, with a mocked DockerManager.
+
+The resources are CopyJob, PluginJob, UploadJob and DeleteJob. No running Docker daemon
+is needed.
 
 Tests cover:
 - CopyJobList POST: schedules copy container, saves job_params.json
@@ -163,9 +164,7 @@ class TestCopyJobList(NewResourcesTestBase):
         self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def _post_copy(self, job_id, compute_mgr_class):
-        """POST a copy job with a mocked compute manager, and return the
-        response and the manager.
-        """
+        """POST a copy job with a mocked manager; return the response and manager."""
         data = {
             "jid": job_id,
             "input_dirs": ["home/foo/feed/input"],
@@ -186,9 +185,9 @@ class TestCopyJobList(NewResourcesTestBase):
         return response, mgr
 
     def test_post_schedules_swift_and_s3_copy_on_pfcon_networks(self):
-        """On Docker and Podman, a Swift or S3 copy job is scheduled on
-        pfcon's networks, which it joins before it starts: its first
-        request must reach the storage service.
+        """A Swift or S3 copy job on Docker or Podman is scheduled on pfcon's networks.
+
+        It joins them before it starts: its first request must reach the storage.
         """
         for storage_env in ("swift", "s3"):
             with self.subTest(storage_env=storage_env):
@@ -208,8 +207,9 @@ class TestCopyJobList(NewResourcesTestBase):
                 )
 
     def test_post_schedules_copy_without_networks_on_kubernetes(self):
-        """On Kubernetes the copy job's pod shares the cluster's network, so
-        it is given no network to join.
+        """On Kubernetes, the copy job is given no network to join.
+
+        Its pod shares the cluster's network.
         """
         self._use_storage_service("s3")
         self.app.config["CONTAINER_ENV"] = "kubernetes"
@@ -221,9 +221,7 @@ class TestCopyJobList(NewResourcesTestBase):
         self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def test_post_idempotent_existing_copy(self):
-        """If copy container already exists and is running, return
-        its status without scheduling a new one.
-        """
+        """A running copy container gives its status, and no new one is scheduled."""
         job_id = "copy-idemp-1"
         data = {
             "jid": job_id,
@@ -362,8 +360,9 @@ class TestCopyJobList(NewResourcesTestBase):
             self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_post_empty_input_dirs_schedules_copy_container(self):
-        """Copy with no input_dirs still creates the container (it will do
-        nothing and exit 0 — useful for fs-type plugins).
+        """A copy with no input_dirs still creates the container.
+
+        The container does nothing and exits 0, which fs-type plugins need.
         """
         job_id = "copy-empty-1"
         data = {
@@ -461,8 +460,9 @@ class TestCopyJob(NewResourcesTestBase):
 
 class TestPluginJobList(NewResourcesTestBase):
     def test_post_schedules_plugin_directly_for_fslink(self):
-        """For fslink in-network, PluginJobList.post schedules the plugin
-        container directly (no copy phase).
+        """For fslink in-network, PluginJobList.post schedules the plugin container.
+
+        It does so directly, with no copy phase.
         """
         job_id = "plugin-test-1"
 
@@ -517,9 +517,9 @@ class TestPluginJobList(NewResourcesTestBase):
         self.assertEqual(scheduled_name, job_id)
 
     def test_post_plugin_never_joins_pfcon_networks(self):
-        """A plugin, which pfcon does not trust, joins none of pfcon's
-        networks, even with Swift or S3 storage, whose copy and upload jobs
-        do join them.
+        """A plugin, which pfcon does not trust, joins none of pfcon's networks.
+
+        That holds with Swift or S3 storage too, whose copy and upload jobs join them.
         """
         for storage_env in ("swift", "s3"):
             with self.subTest(storage_env=storage_env):
@@ -570,9 +570,7 @@ class TestPluginJobList(NewResourcesTestBase):
                 self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def test_post_idempotent_existing_plugin(self):
-        """If plugin container already exists and is running, return
-        its status without scheduling a new one.
-        """
+        """A running plugin container gives its status, and no new one is scheduled."""
         job_id = "plugin-idemp-1"
 
         incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
@@ -707,8 +705,9 @@ class TestPluginJobList(NewResourcesTestBase):
         mgr.schedule_job.assert_called_once()
 
     def test_post_empty_input_dirs_allowed_for_fslink(self):
-        """For fslink storage the plugin POST accepts no input_dirs (e.g. fs-type
-        plugins that generate their own data and have nothing to copy).
+        """For fslink storage, the plugin POST accepts no input_dirs.
+
+        An fs-type plugin, for one, makes its own data and has nothing to copy.
         """
         job_id = "plugin-empty-1"
 
@@ -821,9 +820,9 @@ class TestPluginJobFile(NewResourcesTestBase):
         self.assertIn("results/out.txt", content["rel_file_paths"])
 
     def test_get_strips_plugin_chrislink_files_for_fslink(self):
-        """A plugin-written .chrislink file in the outgoing dir must be
-        removed from disk and excluded from the returned listing, so it
-        cannot be re-expanded by any later fslink job.
+        """Remove a .chrislink file that a plugin wrote, and leave it out of the list.
+
+        No later fslink job can then expand it again.
         """
         job_id = "pluginfile-chrislink-1"
 
@@ -864,9 +863,7 @@ class TestPluginJobFile(NewResourcesTestBase):
         self.assertEqual(response.status_code, 400)
 
     def test_get_does_not_schedule_upload(self):
-        """PluginJobFile.get must NOT schedule an upload container
-        (unlike the legacy JobFile).
-        """
+        """PluginJobFile.get must NOT schedule an upload container, as JobFile did."""
         job_id = "pluginfile-noupload"
 
         output_path = os.path.join(self.tmpdir, "home/foo/feed/output")
@@ -972,9 +969,7 @@ class TestUploadJobList(NewResourcesTestBase):
             self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_post_idempotent_existing_upload(self):
-        """If upload container already exists and is running, return
-        its status without scheduling a new one.
-        """
+        """A running upload container gives its status, and no new one is scheduled."""
         self.app.config["STORAGE_ENV"] = "swift"
         self.app.config.setdefault(
             "SWIFT_CONNECTION_PARAMS",
@@ -1171,9 +1166,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
 
     def test_post_idempotent_existing_delete(self):
-        """If delete container already exists and is running, return
-        its status without scheduling a new one.
-        """
+        """A running delete container gives its status, and no new one is scheduled."""
         job_id = "del-idemp-1"
         key_dir = os.path.join(self.tmpdir, "key-" + job_id)
         os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
@@ -1340,9 +1333,7 @@ class TestDeleteJob(NewResourcesTestBase):
 
 
 class TestPluginJobCopyGuard(NewResourcesTestBase):
-    """Safeguard: plugin job requires a successfully completed copy job
-    in fslink/swift in-network mode.
-    """
+    """Safeguard: in-network fslink or swift, a plugin job needs a successful copy."""
 
     _plugin_data = {
         "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
@@ -1520,9 +1511,7 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
 
 
 class TestUploadJobPluginGuard(NewResourcesTestBase):
-    """Safeguard: upload job requires a successfully completed plugin job
-    in swift in-network mode.
-    """
+    """Safeguard: in-network swift, an upload job needs a finished plugin job."""
 
     def setUp(self):
         super().setUp()
@@ -1611,8 +1600,9 @@ class TestUploadJobPluginGuard(NewResourcesTestBase):
 
 
 class TestDeleteJobSiblingGuard(NewResourcesTestBase):
-    """Safeguard: delete job requires all sibling jobs (copy, plugin,
-    upload) to be in a terminal state or not exist.
+    """Safeguard: a delete job needs its sibling jobs finished, or missing.
+
+    The siblings are the copy, plugin and upload jobs.
     """
 
     def _post_delete(self, job_id, mgr_setup):
@@ -1764,13 +1754,13 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
 class TestKubernetesPvcSubPathE2E(TestCase):
     """End-to-end regression tests for FNNDSC/pfcon#162.
 
-    Exercise the full path REST POST -> resources.py -> base_resources.py
-    -> KubernetesManager.create_job, asserting that the V1Job submitted to
-    the cluster has V1VolumeMount.sub_path = 'key-<jid>' on the output
-    mount. The earlier unit tests in tests/compute/test_kubernetesmgr.py
-    only cover the manager in isolation with a hand-built mounts_dict;
-    they don't catch a regression where the API layer fails to populate
-    outputdir_source.
+    They exercise the full path: REST POST -> resources.py -> base_resources.py ->
+    KubernetesManager.create_job. The V1Job submitted to the cluster must have
+    V1VolumeMount.sub_path = 'key-<jid>' on the output mount.
+
+    The unit tests in tests/compute/test_kubernetesmgr.py cover the manager alone, with
+    a hand-built mounts_dict. They miss a regression where the API layer does not fill
+    in outputdir_source.
     """
 
     def setUp(self):
@@ -1833,8 +1823,9 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         logging.disable(logging.NOTSET)
 
     def _finished_v1job(self, name):
-        """Build a real V1Job in finishedSuccessfully state. Used so
-        get_job_info() can read status off it without further mocking.
+        """Build a real V1Job, finished successfully.
+
+        get_job_info() then reads its status with no further mocking.
         """
         return self._k_client.V1Job(
             metadata=self._k_client.V1ObjectMeta(name=name),
@@ -1857,17 +1848,17 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         )
 
     def _setup_batch_api(self, read_side_effect):
-        """Configure the patched BatchV1Api so every KubernetesManager()
-        instance shares the same batch_client mock. read_side_effect drives
-        read_namespaced_job (the get_job() call); create_namespaced_job
-        echoes back the V1Job body so we can inspect what was submitted.
+        """Make every KubernetesManager() share one mock of the patched BatchV1Api.
+
+        read_side_effect drives read_namespaced_job, the get_job() call. Then
+        create_namespaced_job echoes back the V1Job body: a test inspects what was
+        submitted.
         """
         batch_client = mock.MagicMock()
         batch_client.read_namespaced_job.side_effect = read_side_effect
 
-        # Echo back the V1Job so we can inspect what was submitted, but
-        # add a default V1JobStatus so the subsequent get_job_info() call
-        # in _schedule_container doesn't blow up reading job.status.*.
+        # The echoed V1Job gets a default V1JobStatus: the get_job_info() call of
+        # _schedule_container reads job.status.* next.
         k_client = self._k_client
 
         def _create(body, namespace):
@@ -1893,9 +1884,9 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         return None
 
     def test_copy_job_kubernetes_pvc_sub_path(self):
-        """Fslink + kubernetes_pvc copy job: output mount must have
-        sub_path=key-<jid>, input mount must mount the PVC root
-        (sub_path=None).
+        """Fslink + kubernetes_pvc copy job: the output mount's sub_path is key-<jid>.
+
+        The input mount must mount the PVC root (sub_path=None).
         """
         not_found = self._ApiException(status=404, reason="Not Found")
         batch_client = self._setup_batch_api([not_found])  # idempotency check
@@ -1927,9 +1918,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         self.assertIsNone(in_.sub_path, "fslink copy input mount must be PVC root")
 
     def test_delete_job_kubernetes_pvc_sub_path(self):
-        """Delete job: output mount must have sub_path=key-<jid> and there
-        must be no input mount.
-        """
+        """Delete job: the output mount's sub_path is key-<jid>, and no input mount."""
         not_found = self._ApiException(status=404, reason="Not Found")
         # 4 read_namespaced_job calls: copy/plugin/upload sibling guards,
         # then idempotency. All return 404.
@@ -1958,9 +1947,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         )
 
     def test_upload_job_kubernetes_pvc_sub_path(self):
-        """Swift + kubernetes_pvc upload job: output mount must have
-        sub_path=key-<jid> and there must be no input mount.
-        """
+        """Swift + kubernetes_pvc upload job: sub_path=key-<jid>, and no input mount."""
         # Swap to swift for this test (upload is a no-op for fslink).
         self.app.config["STORAGE_ENV"] = "swift"
         self.app.config["SWIFT_CONNECTION_PARAMS"] = {
@@ -2003,8 +1990,9 @@ class TestKubernetesPvcSubPathE2E(TestCase):
             self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_plugin_job_kubernetes_pvc_sub_path(self):
-        """Fslink plugin job: input mount must point to key-<jid>/incoming
-        and output mount must point to the user-supplied output_dir.
+        """Fslink plugin job: its input mount is key-<jid>/incoming.
+
+        The output mount must point to the user-supplied output_dir.
         """
         not_found = self._ApiException(status=404, reason="Not Found")
         job_id = "k8s-plugin-1"
@@ -2069,9 +2057,8 @@ class TestConfigValidation(TestCase):
             "STOREBASE_MOUNT": self.tmpdir,
         }
         env_patch.update(env)
-        # Tests set COMPUTE_VOLUME_TYPE explicitly when they want it set;
-        # ensure a value inherited from the parent shell doesn't leak in
-        # for tests that want it unset.
+        # A test sets COMPUTE_VOLUME_TYPE when it wants it set. One that wants it
+        # unset must not get a value from the parent shell.
         keys_to_clear = (
             "COMPUTE_VOLUME_TYPE",
             "CONTAINER_ENV",
@@ -2099,10 +2086,9 @@ class TestConfigValidation(TestCase):
             os.environ.update(saved)
 
     def test_kubernetes_without_volume_name_raises(self):
-        """CONTAINER_ENV=kubernetes auto-defaults COMPUTE_VOLUME_TYPE to
-        kubernetes_pvc, but VOLUME_NAME is still required and its absence
-        must crash startup with a clear message.
-        """
+        """Fail at startup without VOLUME_NAME, which kubernetes_pvc needs."""
+        # CONTAINER_ENV=kubernetes defaults COMPUTE_VOLUME_TYPE to kubernetes_pvc, and
+        # the missing VOLUME_NAME must crash startup with a clear message
         with self.assertRaises(ValueError) as cm:
             self._create_app({"CONTAINER_ENV": "kubernetes"})
         msg = str(cm.exception)
@@ -2110,8 +2096,9 @@ class TestConfigValidation(TestCase):
         self.assertIn("kubernetes_pvc", msg)
 
     def test_kubernetes_defaults_to_kubernetes_pvc(self):
-        """CONTAINER_ENV=kubernetes alone (no COMPUTE_VOLUME_TYPE) must
-        default to kubernetes_pvc once VOLUME_NAME is supplied.
+        """CONTAINER_ENV=kubernetes alone (no COMPUTE_VOLUME_TYPE) means kubernetes_pvc.
+
+        That is once VOLUME_NAME is supplied.
         """
         app = self._create_app(
             {
@@ -2223,18 +2210,18 @@ class TestConfigValidation(TestCase):
 
 
 # ---------------------------------------------------------------------------
-# PluginJobFile abort-500 wrappers for non-fslink storage backends.
-# The fslink wrapper is covered in tests/test_resources_fslink.py
-# (TestPluginJobFileFsLinkSanitizationFailure).
+# PluginJobFile abort-500 wrappers for non-fslink storage backends
 # ---------------------------------------------------------------------------
 
 
 class TestPluginJobFileWrappersNonFslink(NewResourcesTestBase):
-    """PluginJobFile.get() wraps its storage call in
-    try/except HTTPException: raise / except Exception -> abort(500) for
-    every storage backend. Verify the swift, s3, and zipfile
-    (out-of-network) wrappers fire by mocking the storage class to
-    raise a non-HTTP exception, and asserting the client sees 500.
+    """The abort-500 wrappers of PluginJobFile.get(), for non-fslink storage.
+
+    For every storage backend, it wraps its storage call. An HTTPException goes through,
+    and any other exception becomes abort(500). These tests check the wrappers of swift,
+    s3 and zipfile (out-of-network). The mocked storage class raises a non-HTTP
+    exception, and the client must see a 500. The fslink wrapper is covered by
+    TestPluginJobFileFsLinkSanitizationFailure, in tests/test_resources_fslink.py.
     """
 
     def _set_config(self, **overrides):

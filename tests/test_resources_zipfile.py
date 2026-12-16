@@ -28,8 +28,9 @@ from pfcon.app import create_app
 from pfcon.base_resources import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
 
-# Not "undefined": pfcon reports it while Kubernetes 1.31 and later finish a job, between
-# its SuccessCriteriaMet or FailureTarget condition and its Complete or Failed one.
+# Not "undefined": pfcon reports it while Kubernetes 1.31 and later finish a job,
+# between its SuccessCriteriaMet or FailureTarget condition and its Complete or Failed
+# one.
 FINAL_STATUSES = ("finishedSuccessfully", "finishedWithError")
 
 
@@ -37,7 +38,7 @@ class ZipFileResourcesTests(TestCase):
     """Base class of the zipfile integration tests: an app and a token."""
 
     def make_app(self):
-        """Return the app of the tests, in zipfile mode whatever the stack's pfcon runs."""
+        """Return the tests' app, in zipfile mode whatever the stack's pfcon runs."""
         return create_app({"PFCON_INNETWORK": False, "STORAGE_ENV": "zipfile"})
 
     def setUp(self):
@@ -83,12 +84,14 @@ class ZipFileResourcesTests(TestCase):
 
 
 class TestServerInfoZipFile(ZipFileResourcesTests):
-    """What a client learns from the server info: no copy and no upload step."""
+    """What a client learns from the server info: no copy and no upload step.
+
+    The app has the stack's settings, so that a zipfile stack that says it is in-network
+    fails.
+    """
 
     def make_app(self):
-        """Return an app with the stack's settings, from the container's environment, so
-        that a zipfile stack that says it is in-network fails.
-        """
+        """Return an app with the stack's settings, from the container's environment."""
         return create_app()
 
     def test_get_returns_server_info(self):

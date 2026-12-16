@@ -1,8 +1,8 @@
 """Unit tests of KubernetesManager against canned API server responses.
 
 kubernetes 37's client parses every response into typed models. These tests give the
-real client responses written by hand in the API server's JSON shape, through a fake HTTP
-layer, so they need no cluster.
+real client responses through a fake HTTP layer, so they need no cluster. The responses
+are written by hand, in the API server's JSON shape.
 """
 
 import io
@@ -38,7 +38,7 @@ def job(status):
 
 
 def pod(phase, state):
-    """Return a list of one pod, in the given phase, whose container is in the given state."""
+    """Return a list of one pod in the given phase, its container in the given state."""
     return {
         "kind": "PodList",
         "apiVersion": "v1",
@@ -173,8 +173,9 @@ class TestKubernetesManagerResponses(unittest.TestCase):
                 self.assertEqual(cm.exception.status_code, expected)
 
     def test_logs_come_back_verbatim(self):
-        """A log that looks like JSON stays text, and an OOM kill follows it. The pods
-        are those of the job, and the log is its tail.
+        """A log that looks like JSON stays text, and an OOM kill follows it.
+
+        The pods are those of the job, and the log is its tail.
         """
         self.server.route("GET", JOB_PATH, 200, job({"failed": 1}))
         oom_killed = {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}

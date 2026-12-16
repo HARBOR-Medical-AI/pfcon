@@ -1,5 +1,7 @@
-"""Swarm cluster manager module that provides functionality to schedule
-jobs (short-lived services) as well as manage their state in the cluster.
+"""Swarm cluster manager module.
+
+It schedules jobs, which are short-lived services, and manages their state in the
+cluster.
 """
 
 from collections.abc import Mapping, Sequence
@@ -46,8 +48,10 @@ class SwarmManager(AbstractManager[Service]):
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
     ) -> Service:
-        """Schedule a new job and return the job (swarm service) object. ``networks`` is
-        ignored: Swarm is unsupported, and its jobs do not join pfcon's network.
+        """Schedule a new job and return the job, a Swarm service.
+
+        ``networks`` is ignored: Swarm is unsupported, and its jobs do not join pfcon's
+        network.
         """
         if resources_dict["number_of_workers"] != 1:
             raise ManagerException(
@@ -150,12 +154,14 @@ class SwarmManager(AbstractManager[Service]):
 
     @staticmethod
     def __state2status(state: str) -> JobStatus:
-        """Documentation: https://docs.docker.com/engine/api/v1.41/#tag/Task/operation/TaskList
+        """Return the job status of a Swarm task's state.
 
-        State is one of:
+        The states are those of Docker's API, see
+        https://docs.docker.com/engine/api/v1.41/#tag/Task/operation/TaskList::
 
-         Enum: "new" "allocated" "pending" "assigned" "accepted" "preparing" "ready" "starting"
-         "running" "complete" "shutdown" "failed" "rejected" "remove" "orphaned"
+            "new" "allocated" "pending" "assigned" "accepted" "preparing" "ready"
+            "starting" "running" "complete" "shutdown" "failed" "rejected" "remove"
+            "orphaned"
         """
         if state in (
             "new",

@@ -1,10 +1,10 @@
-"""Unit tests for KubernetesManager.create_job focused on volume mount
-construction and label formatting. These cover regressions around
-issue FNNDSC/pfcon#162 (sub_path missing for copy/delete jobs) and
-the k8s-idiomatic label key `chrisproject.org/job-type`.
+"""Unit tests of KubernetesManager.create_job: its volume mounts and labels.
 
-These tests do not require a live cluster: kubernetes.config loading
-is mocked and only the in-memory V1Job is built via create_job.
+They cover the regressions of issue FNNDSC/pfcon#162, a sub_path missing for copy and
+delete jobs. They also cover the k8s-idiomatic label key `chrisproject.org/job-type`.
+
+These tests need no live cluster: the loading of kubernetes.config is mocked, and
+create_job only builds the V1Job in memory.
 """
 
 import unittest
@@ -40,8 +40,9 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         return job.spec.template.spec.containers[0].volume_mounts
 
     def test_output_mount_has_sub_path(self):
-        """Regression for #162: outputdir_source must translate to
-        V1VolumeMount.sub_path so copy/delete workers see job files.
+        """Regression for #162: outputdir_source becomes V1VolumeMount.sub_path.
+
+        Copy and delete workers then see the job's files.
         """
         mgr = self._make_manager()
         mounts = {
@@ -76,9 +77,9 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         self.assertFalse(any(vm.mount_path == "/share/incoming" for vm in vms))
 
     def test_inputdir_empty_string_mounts_volume_root(self):
-        """Regression: fslink copy passes inputdir_source='' meaning
-        mount whole PVC root. The input mount must be present with no
-        sub_path (sub_path=None).
+        """Regression: the fslink copy's inputdir_source='' mounts the whole PVC root.
+
+        The input mount must be there, with no sub_path (sub_path=None).
         """
         mgr = self._make_manager()
         mounts = {
@@ -115,10 +116,10 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         self.assertEqual(inmount.sub_path, "key-jid-4/incoming")
 
     def test_empty_outputdir_source_raises(self):
-        """A falsy outputdir_source ('' or None) would mount the entire PVC
-        root over /share/outgoing (subPath is ignored when empty in k8s),
-        exposing every job's data to the container. create_job must refuse
-        and never submit such a Job.
+        """Refuse an empty outputdir_source ('' or None): never submit such a Job.
+
+        Kubernetes ignores an empty subPath, so the whole PVC root would cover
+        /share/outgoing. That would expose every job's data to the container.
         """
         mgr = self._make_manager()
         for bad_value in ("", None):
@@ -144,8 +145,9 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
                 self.assertIn("outputdir_source", str(cm.exception))
 
     def test_job_type_label_uses_k8s_convention(self):
-        """Kubernetes label key must be `chrisproject.org/job-type`,
-        not the docker-style `org.chrisproject.job_type`.
+        """The Kubernetes label key is `chrisproject.org/job-type`.
+
+        It is not Docker's `org.chrisproject.job_type`.
         """
         mgr = self._make_manager()
         mounts = {
@@ -172,8 +174,10 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         self.assertNotIn("job_type", labels)
 
     def test_gpu_limit_is_a_string(self):
-        """A GPU job builds and serializes: since kubernetes 37, resource
-        limits take strings only, and an int raises a ValidationError.
+        """A GPU job builds and serializes, with its limit as a string.
+
+        Since kubernetes 37, resource limits take strings only, and an int raises a
+        ValidationError.
         """
         from kubernetes.client import ApiClient
 
@@ -197,10 +201,11 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         )
 
     def test_every_option_serializes(self):
-        """A job with every option builds and serializes with every field: kubernetes
-        37's typed models refuse a value of the wrong type, which pfcon's tests would
-        otherwise meet only in a cluster, and a field its serializer dropped would
-        weaken the pod's security or let a failed plugin run again.
+        """A job with every option builds and serializes with every field.
+
+        The typed models of kubernetes 37 refuse a value of the wrong type. pfcon's
+        tests would otherwise meet it only in a cluster. A field that the serializer
+        dropped would weaken the pod's security, or let a failed plugin run again.
         """
         from kubernetes.client import ApiClient
 
@@ -296,8 +301,9 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         self.assertEqual(container["resources"]["limits"]["nvidia.com/gpu"], "1")
 
     def test_job_labels_reach_the_pod_template(self):
-        """JOB_LABELS label the pod template, and so the Job too: the API
-        server copies a template's labels to a Job that has none.
+        """JOB_LABELS label the pod template, and so the Job too.
+
+        The API server copies a template's labels to a Job that has none.
         """
         mgr = self._make_manager({"JOB_LABELS": {"org.chrisproject.pfcon_dev": "job"}})
         mounts = {

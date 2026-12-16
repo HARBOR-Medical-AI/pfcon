@@ -1,5 +1,6 @@
-"""Standalone delete worker script that runs inside a container to perform
-asynchronous deletion of job data from the storebase.
+"""Standalone worker that deletes a job's data from the storebase, in a container.
+
+The deletion is asynchronous.
 
 Usage:
     python -m pfcon.delete_worker /share/outgoing
@@ -7,9 +8,9 @@ Usage:
 Inside the container:
     /share/outgoing  -> storebase key directory (read-write)
 
-The script reads delete parameters from /share/outgoing/delete_params.json,
-removes the incoming/ and outgoing/ subdirectories and any leftover param
-files, and exits with 0 on success or non-zero on failure.
+The script reads its parameters from /share/outgoing/delete_params.json. It removes
+the incoming/ and outgoing/ subdirectories and any leftover param files. It exits with
+0 on success, non-zero on failure.
 """
 
 import json

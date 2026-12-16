@@ -1,7 +1,7 @@
-"""Integration tests for the new client-managed job resources in swift mode.
-Requires a running Docker daemon and Swift service.
+"""Integration tests of the client-managed job resources in swift mode.
 
-Tests the full lifecycle:
+They need a running Docker daemon and a Swift service. They test the whole lifecycle::
+
   POST /copyjobs/    -> schedule copy container (fetches from Swift)
   GET  /copyjobs/id/ -> poll copy status until finished
   POST /pluginjobs/  -> schedule plugin container
@@ -339,8 +339,9 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
     """Test upload idempotency with real Swift."""
 
     def test_upload_idempotent_no_duplicate(self):
-        """Calling POST /uploadjobs/ twice should not schedule a second
-        container if the first one is still running or succeeded.
+        """POST /uploadjobs/ twice schedules one container.
+
+        The second POST schedules no other while the first one runs or succeeded.
         """
         job_id = "new-swift-idemp-1"
         key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
@@ -449,9 +450,10 @@ class TestCopyJobListSwift(NewResourcesSwiftTests):
         self.assertIn("swift_auth_url", response.json)
 
     def test_copy_job_starts_on_pfcon_networks(self):
-        """On Docker and Podman, the copy job is created on pfcon's networks
-        and on no other. Started first and connected after, it could make its
-        first request to Swift before it joined them, and fail.
+        """On Docker and Podman, the copy job is created on pfcon's networks only.
+
+        Started first and connected after, it could make its first request to Swift
+        before it joined them, and fail.
         """
         if self.container_env != "docker":
             self.skipTest("a Kubernetes job's pod shares the cluster's network")

@@ -1,5 +1,6 @@
-"""Kubernetes cluster manager module that provides functionality to schedule jobs as well
-as manage their state in the cluster.
+"""Kubernetes cluster manager module.
+
+It schedules jobs and manages their state in the cluster.
 """
 
 import json
@@ -67,8 +68,9 @@ class KubernetesManager(AbstractManager[V1Job]):
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
     ) -> V1Job:
-        """Schedule a new job and return the job object. ``networks`` is ignored: the
-        job's pod shares the cluster's network.
+        """Schedule a new job and return the job object.
+
+        ``networks`` is ignored: the job's pod shares the cluster's network.
         """
         job_instance = self.create_job(
             image,
@@ -97,7 +99,8 @@ class KubernetesManager(AbstractManager[V1Job]):
 
     @override
     def get_job_logs(self, job: V1Job, tail: int) -> str:
-        # TODO: Think of a better way to abstract out logs in case of multiple pods running parallelly
+        # TODO: think of a better way to abstract out the logs of pods that run in
+        # parallel
 
         logs = ""
         pods = self.get_job_pods(name_of(job))
@@ -151,7 +154,7 @@ class KubernetesManager(AbstractManager[V1Job]):
                 status = JobStatus.started
             else:
                 if job_status.active is None and failed is None and succeeded is None:
-                    # job status is being polled while pod is finishing up, or idk. just a strange bug.
+                    # the status is polled while the pod finishes up, or a strange bug:
                     # https://github.com/FNNDSC/pman/issues/225
                     logger.warning(f"job status is all None: {job.to_dict()}")
                     message = "job is finishing, job.status is None"
@@ -198,17 +201,16 @@ class KubernetesManager(AbstractManager[V1Job]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
     ) -> V1Job:
-        """Create and return a new job instance."""
+        """Create and return a new job instance.
+
+        Its container sets limits only. Kubernetes gives a container that sets a memory
+        limit, and no memory request, a request that matches the limit. See
+        https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/.
+        """
         number_of_workers = resources_dict["number_of_workers"]
         cpu_limit = str(resources_dict["cpu_limit"]) + "m"
         memory_limit = str(resources_dict["memory_limit"]) + "Mi"
         gpu_limit = resources_dict["gpu_limit"]
-
-        # About requests and limits:
-        # https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
-        #
-        # > Note: If a container specifies its own memory limit, but does not specify a memory
-        # > request, Kubernetes automatically assigns a memory request that matches the limit.
 
         limits = {"memory": memory_limit, "cpu": cpu_limit}
 
@@ -239,9 +241,9 @@ class KubernetesManager(AbstractManager[V1Job]):
             name="storebase",
             persistent_volume_claim=pvc,
         )
-        # A falsy outputdir_source would mount the entire PVC root over
-        # /share/outgoing, exposing every job's data to this op container
-        # and making op workers fail to find their per-job params files.
+        # An empty outputdir_source would mount the whole PVC root over /share/outgoing.
+        # That would expose every job's data to this op container, and its worker would
+        # not find the params files of its job.
         if not mounts_dict["outputdir_source"]:
             raise ManagerException(
                 f"outputdir_source must be a non-empty PVC sub_path "
@@ -350,7 +352,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         return created
 
     def get_job_pods(self, name: str) -> V1PodList:
-        """Returns all the pods created as part of job."""
+        """Return all the pods created as part of a job."""
         pods: V1PodList = self.kube_client.list_namespaced_pod(
             self.job_namespace, label_selector="job-name=" + name
         )
@@ -379,7 +381,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         return message
 
     def get_pod_status(self, name: str) -> V1Pod:
-        """Get a pod's status"""
+        """Get a pod's status."""
         status: V1Pod = self.kube_client.read_namespaced_pod_status(
             name=name, namespace=self.job_namespace
         )

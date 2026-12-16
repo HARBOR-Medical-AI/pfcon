@@ -134,9 +134,9 @@ class DockerManager(AbstractManager[Container]):
 
     @staticmethod
     def _remove_unstarted(job: Container) -> None:
-        """Remove a job that could not start: left behind, it would block its
-        rescheduling. A failure here is logged, so that it does not hide the
-        cause.
+        """Remove a job that could not start, which would block its rescheduling.
+
+        A failure here is logged, so that it does not hide the cause.
         """
         try:
             job.remove(force=True)
@@ -146,9 +146,7 @@ class DockerManager(AbstractManager[Container]):
             )
 
     def _create_container(self, image: Image, **kwargs: Any) -> Container:
-        """Create a container, pulling its image if it is missing, as
-        ``containers.run`` does.
-        """
+        """Create a container, pulling its missing image, as ``containers.run`` does."""
         try:
             return self.__docker.containers.create(image, **kwargs)
         except docker.errors.ImageNotFound:

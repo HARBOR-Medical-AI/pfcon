@@ -5,9 +5,7 @@ from typing import Optional
 
 @dataclass(frozen=True)
 class ContainerUser:
-    """Helper for parsing the UID/GID from the ``CONTAINER_USER`` environment variable
-    configuration of *pfcon*.
-    """
+    """The UID and GID that pfcon's ``CONTAINER_USER`` setting gives plugin jobs."""
 
     uid: None | int | tuple[int, int]
     """Given UID or UID range"""
@@ -16,17 +14,17 @@ class ContainerUser:
 
     @classmethod
     def parse(cls, config_value: Optional[str]) -> "ContainerUser":
-        """Constructor"""
+        """Make a ContainerUser from the value of ``CONTAINER_USER``: ``UID:GID``."""
         s = cls._split(config_value)
         uid, gid = map(cls._parse_range, s)
         return cls(uid, gid)
 
     def get_uid(self) -> Optional[int]:
-        """Get UID. If UID was given as a range, return a random number in that range."""
+        """Return the UID, or a random one of its range if a range was given."""
         return self.__get_value(self.uid)
 
     def get_gid(self) -> Optional[int]:
-        """Get GID. If GID was given as a range, return a random number in that range."""
+        """Return the GID, or a random one of its range if a range was given."""
         return self.__get_value(self.gid)
 
     @staticmethod

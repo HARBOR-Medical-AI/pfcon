@@ -1,7 +1,7 @@
 """Shared base classes for pfcon API resources.
 
-Provides common initialization, container scheduling, status querying,
-and container removal logic that all job-type resources reuse.
+Every job-type resource reuses their initialization, container scheduling, status
+queries and container removal.
 """
 
 import os
@@ -40,8 +40,9 @@ def get_compute_mgr(container_env: str) -> AbstractManager[Any]:
 
 class BaseJobList(Resource):
     """Base class for job-list resources that schedule containers.
-    Provides shared __init__, mount building, swift env building,
-    and container scheduling.
+
+    It holds what they share: __init__, a job's mounts and storage environment, and the
+    scheduling of its container.
     """
 
     def __init__(self):
@@ -87,13 +88,11 @@ class BaseJobList(Resource):
     def _build_key_mounts(
         self, job_id: str, inputdir_source_override: str | None = None
     ) -> MountsDict:
-        """Build a mounts_dict for containers that mount the storebase key
-        directory. Handles host, docker_local_volume, and kubernetes_pvc
-        volume types.
+        """Build the mounts of a container that mounts the storebase key directory.
 
-        If inputdir_source_override is given it replaces the default
-        inputdir_source (used e.g. for fslink copy where inputdir is the
-        storebase root).
+        It handles the host, docker_local_volume and kubernetes_pvc volume types. An
+        inputdir_source_override replaces the default inputdir_source: the fslink copy
+        job's input is the storebase root.
         """
         mounts_dict: MountsDict = {
             "inputdir_source": None,
@@ -155,12 +154,10 @@ class BaseJobList(Resource):
         job_type=None,
         networks=None,
     ):
-        """Schedule a container on the compute cluster and return the standard
-        response dict.
+        """Schedule a container on the cluster and return the standard response.
 
-        If pfcon_user is True the container runs as the same uid/gid as the
-        pfcon process itself (useful for the delete worker so that it has the
-        same filesystem permissions as the process that created the data).
+        With pfcon_user, the container runs as pfcon's own uid and gid. The delete
+        worker then has the filesystem permissions of the process that created the data.
 
         The container joins the given networks before it starts.
         """
@@ -220,11 +217,9 @@ class BaseJobList(Resource):
         }
 
     def _storage_service_networks(self):
-        """Get the networks a copy or upload job joins to reach the Swift or S3
-        service: pfcon's own, on Docker and Podman. None otherwise: other
-        storage needs no service, and on Kubernetes the job's pod shares the
-        cluster's network.
-        """
+        """Return pfcon's networks for a Swift or S3 job on Docker or Podman."""
+        # The job reaches its storage service on them. Other jobs get None: other
+        # storage needs no service, and a Kubernetes pod shares the cluster's network.
         if self.storage_env in ("swift", "s3") and self.container_env == "docker":
             return get_pfcon_networks(app.config["PFCON_SELECTOR"])
         return None
@@ -240,10 +235,10 @@ class BaseJobList(Resource):
         return op_image
 
     def _check_existing_job(self, job_name, jid_for_response=None):
-        """Idempotency check: if a container with job_name already exists,
-        return (True, response_dict) for running/succeeded jobs, or
-        remove it and return (False, None) for failed jobs.
-        Returns (False, None) if the job doesn't exist.
+        """Check whether a job of this name exists, for idempotent POSTs.
+
+        A running or successful job gives (True, its response). A failed one is removed
+        and gives (False, None), as does a missing one.
         """
         jid = jid_for_response or job_name
         compute_mgr = get_compute_mgr(self.container_env)
@@ -278,9 +273,7 @@ class BaseJobList(Resource):
 
 
 class BaseJob(Resource):
-    """Base class for single-job resources that check status and remove
-    containers.
-    """
+    """Base class for single-job resources: status checks and container removal."""
 
     def __init__(self):
         super().__init__()
@@ -293,8 +286,9 @@ class BaseJob(Resource):
         self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
 
     def _get_job_status(self, job_name, jid_for_response=None):
-        """Query the compute manager for a container's status and return
-        the standard response dict: {'compute': {...}}.
+        """Query the compute manager for a container's status.
+
+        Return the standard response dict: {'compute': {...}}.
         """
         jid = jid_for_response or job_name
 
@@ -329,8 +323,8 @@ class BaseJob(Resource):
 
     def _remove_job(self, job_name):
         """Remove a container by name from the compute cluster.
-        Silently ignores if the container doesn't exist.
-        Returns True if removed, False if not found.
+
+        A missing container is ignored. Return True if it was removed, False if not.
         """
         if not app.config.get("REMOVE_JOBS"):
             logger.info(
