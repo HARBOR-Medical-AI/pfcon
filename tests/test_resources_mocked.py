@@ -1,5 +1,4 @@
-"""
-Unit tests for the new client-managed job resources (CopyJob, PluginJob,
+"""Unit tests for the new client-managed job resources (CopyJob, PluginJob,
 UploadJob, DeleteJob) with a mocked DockerManager — no running Docker
 daemon required.
 
@@ -32,10 +31,9 @@ from pfcon.app import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
 
-def _make_job_info(status, message='', image='test-image', cmd='',
-                   timestamp=''):
+def _make_job_info(status, message="", image="test-image", cmd="", timestamp=""):
     return JobInfo(
-        name='test-job',
+        name="test-job",
         image=image,
         cmd=cmd,
         timestamp=timestamp,
@@ -52,30 +50,33 @@ class NewResourcesTestBase(TestCase):
         self.tmpdir = tempfile.mkdtemp()
 
         env_patch = {
-            'APPLICATION_MODE': 'dev',
-            'CONTAINER_ENV': 'docker',
-            'COMPUTE_VOLUME_TYPE': 'host',
-            'STOREBASE': self.tmpdir,
-            'STOREBASE_MOUNT': self.tmpdir,
+            "APPLICATION_MODE": "dev",
+            "CONTAINER_ENV": "docker",
+            "COMPUTE_VOLUME_TYPE": "host",
+            "STOREBASE": self.tmpdir,
+            "STOREBASE_MOUNT": self.tmpdir,
         }
         with mock.patch.dict(os.environ, env_patch):
-            self.app = create_app({
-                'PFCON_INNETWORK': True,
-                'STORAGE_ENV': 'fslink',
-                'PFCON_OP_IMAGE': 'ghcr.io/fnndsc/pfconopjob:test',
-            })
+            self.app = create_app(
+                {
+                    "PFCON_INNETWORK": True,
+                    "STORAGE_ENV": "fslink",
+                    "PFCON_OP_IMAGE": "ghcr.io/fnndsc/pfconopjob:test",
+                }
+            )
 
         self.client = self.app.test_client()
 
         with self.app.test_request_context():
-            url = url_for('api.auth')
+            url = url_for("api.auth")
             creds = {
-                'pfcon_user': self.app.config.get('PFCON_USER'),
-                'pfcon_password': self.app.config.get('PFCON_PASSWORD'),
+                "pfcon_user": self.app.config.get("PFCON_USER"),
+                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
             }
-            r = self.client.post(url, data=json.dumps(creds),
-                                 content_type='application/json')
-            self.headers = {'Authorization': 'Bearer ' + r.json['token']}
+            r = self.client.post(
+                url, data=json.dumps(creds), content_type="application/json"
+            )
+            self.headers = {"Authorization": "Bearer " + r.json["token"]}
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -83,97 +84,102 @@ class NewResourcesTestBase(TestCase):
 
     def _use_storage_service(self, storage_env):
         """Switch the app to Swift or S3 storage, with dummy credentials."""
-        self.app.config['STORAGE_ENV'] = storage_env
-        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
-            'user': 'u', 'key': 'k', 'authurl': 'http://swift:8080/auth/v1.0'
-        })
-        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
-        self.app.config.setdefault('S3_CONNECTION_PARAMS', {
-            'endpoint_url': 'http://s3:9000', 'access_key': 'a',
-            'secret_key': 's', 'region_name': 'us-east-1'
-        })
-        self.app.config.setdefault('S3_BUCKET_NAME', 'users')
+        self.app.config["STORAGE_ENV"] = storage_env
+        self.app.config.setdefault(
+            "SWIFT_CONNECTION_PARAMS",
+            {"user": "u", "key": "k", "authurl": "http://swift:8080/auth/v1.0"},
+        )
+        self.app.config.setdefault("SWIFT_CONTAINER_NAME", "users")
+        self.app.config.setdefault(
+            "S3_CONNECTION_PARAMS",
+            {
+                "endpoint_url": "http://s3:9000",
+                "access_key": "a",
+                "secret_key": "s",
+                "region_name": "us-east-1",
+            },
+        )
+        self.app.config.setdefault("S3_BUCKET_NAME", "users")
 
 
 # ---------------------------------------------------------------------------
 # CopyJobList / CopyJob tests
 # ---------------------------------------------------------------------------
 
-class TestCopyJobList(NewResourcesTestBase):
 
+class TestCopyJobList(NewResourcesTestBase):
     def test_get_returns_server_info(self):
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['server_version'], __version__)
-        self.assertEqual(response.json['storage_env'], 'fslink')
+        self.assertEqual(response.json["server_version"], __version__)
+        self.assertEqual(response.json["storage_env"], "fslink")
 
     def test_post_schedules_copy_container(self):
-        job_id = 'copy-test-1'
+        job_id = "copy-test-1"
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         copy_info = _make_job_info(JobStatus.notStarted)
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             # First get_job call: idempotency check finds no existing job
             mgr.get_job.side_effect = [
-                ManagerException('not found', status_code=404),
+                ManagerException("not found", status_code=404),
             ]
-            mgr.schedule_job.return_value = 'mock_copy_job'
+            mgr.schedule_job.return_value = "mock_copy_job"
             mgr.get_job_info.return_value = copy_info
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertIn('compute', response.json)
+        self.assertIn("compute", response.json)
 
         # job_params.json must have been written
-        params_file = os.path.join(self.tmpdir, 'key-' + job_id,
-                                   'job_params.json')
+        params_file = os.path.join(self.tmpdir, "key-" + job_id, "job_params.json")
         self.assertTrue(os.path.isfile(params_file))
         with open(params_file) as f:
             saved = json.load(f)
-        self.assertEqual(saved['jid'], job_id)
-        self.assertEqual(saved['storage_env'], 'fslink')
+        self.assertEqual(saved["jid"], job_id)
+        self.assertEqual(saved["storage_env"], "fslink")
 
         # Schedule was called with '-copy' suffix
         scheduled_name = mgr.schedule_job.call_args[0][2]
-        self.assertEqual(scheduled_name, job_id + '-copy')
+        self.assertEqual(scheduled_name, job_id + "-copy")
 
         # fslink copy needs input mount (storebase root)
         mounts = mgr.schedule_job.call_args[0][7]
-        self.assertIsNotNone(mounts['inputdir_source'])
+        self.assertIsNotNone(mounts["inputdir_source"])
 
         # fslink has no storage service, whose network the copy would join
-        self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
+        self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def _post_copy(self, job_id, compute_mgr_class):
         """POST a copy job with a mocked compute manager, and return the
-        response and the manager."""
+        response and the manager.
+        """
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch(f'pfcon.base_resources.{compute_mgr_class}') as MockMgr:
+        with mock.patch(f"pfcon.base_resources.{compute_mgr_class}") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
-                ManagerException('not found', status_code=404),
+                ManagerException("not found", status_code=404),
             ]
-            mgr.schedule_job.return_value = 'mock_copy_job'
+            mgr.schedule_job.return_value = "mock_copy_job"
             mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
 
             response = self.client.post(url, data=data, headers=self.headers)
@@ -182,89 +188,94 @@ class TestCopyJobList(NewResourcesTestBase):
     def test_post_schedules_swift_and_s3_copy_on_pfcon_networks(self):
         """On Docker and Podman, a Swift or S3 copy job is scheduled on
         pfcon's networks, which it joins before it starts: its first
-        request must reach the storage service."""
-        for storage_env in ('swift', 's3'):
+        request must reach the storage service.
+        """
+        for storage_env in ("swift", "s3"):
             with self.subTest(storage_env=storage_env):
                 self._use_storage_service(storage_env)
-                with mock.patch('pfcon.base_resources.get_pfcon_networks',
-                                return_value=['pfcon_remote']) as get_networks:
+                with mock.patch(
+                    "pfcon.base_resources.get_pfcon_networks",
+                    return_value=["pfcon_remote"],
+                ) as get_networks:
                     response, mgr = self._post_copy(
-                        'copy-' + storage_env + '-1', 'DockerManager')
+                        "copy-" + storage_env + "-1", "DockerManager"
+                    )
 
                 self.assertEqual(response.status_code, 201)
-                get_networks.assert_called_once_with(
-                    self.app.config['PFCON_SELECTOR'])
-                self.assertEqual(mgr.schedule_job.call_args.kwargs['networks'],
-                                 ['pfcon_remote'])
+                get_networks.assert_called_once_with(self.app.config["PFCON_SELECTOR"])
+                self.assertEqual(
+                    mgr.schedule_job.call_args.kwargs["networks"], ["pfcon_remote"]
+                )
 
     def test_post_schedules_copy_without_networks_on_kubernetes(self):
         """On Kubernetes the copy job's pod shares the cluster's network, so
-        it is given no network to join."""
-        self._use_storage_service('s3')
-        self.app.config['CONTAINER_ENV'] = 'kubernetes'
-        with mock.patch('pfcon.base_resources.get_pfcon_networks') as get_networks:
-            response, mgr = self._post_copy('copy-k8s-1', 'KubernetesManager')
+        it is given no network to join.
+        """
+        self._use_storage_service("s3")
+        self.app.config["CONTAINER_ENV"] = "kubernetes"
+        with mock.patch("pfcon.base_resources.get_pfcon_networks") as get_networks:
+            response, mgr = self._post_copy("copy-k8s-1", "KubernetesManager")
 
         self.assertEqual(response.status_code, 201)
         get_networks.assert_not_called()
-        self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
+        self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def test_post_idempotent_existing_copy(self):
         """If copy container already exists and is running, return
-        its status without scheduling a new one."""
-        job_id = 'copy-idemp-1'
+        its status without scheduling a new one.
+        """
+        job_id = "copy-idemp-1"
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             # Existing copy container found and running
-            mgr.get_job.return_value = 'existing_copy'
+            mgr.get_job.return_value = "existing_copy"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started, image='pfconopjob')
-            mgr.get_job_logs.return_value = ''
+                JobStatus.started, image="pfconopjob"
+            )
+            mgr.get_job_logs.return_value = ""
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'], 'started')
+        self.assertEqual(response.json["compute"]["status"], "started")
         # schedule_job NOT called (idempotent)
         mgr.schedule_job.assert_not_called()
 
     def test_post_reschedules_failed_copy(self):
         """If previous copy failed, remove it and re-schedule."""
-        job_id = 'copy-resched-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "copy-resched-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         failed_info = _make_job_info(JobStatus.finishedWithError)
         new_info = _make_job_info(JobStatus.notStarted)
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
             mgr.get_job.side_effect = [mock_failed]
             mgr.get_job_info.side_effect = [failed_info, new_info]
-            mgr.schedule_job.return_value = 'new_copy_job'
+            mgr.schedule_job.return_value = "new_copy_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         # Old copy was removed
@@ -274,31 +285,30 @@ class TestCopyJobList(NewResourcesTestBase):
 
     def test_post_reschedules_undefined_copy(self):
         """If previous copy has undefined status, remove it and re-schedule."""
-        job_id = 'copy-undef-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "copy-undef-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         undef_info = _make_job_info(JobStatus.undefined)
         new_info = _make_job_info(JobStatus.notStarted)
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
             mgr.get_job.side_effect = [mock_undef]
             mgr.get_job_info.side_effect = [undef_info, new_info]
-            mgr.schedule_job.return_value = 'new_copy_job'
+            mgr.schedule_job.return_value = "new_copy_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.remove_job.assert_called_once_with(mock_undef)
@@ -306,143 +316,137 @@ class TestCopyJobList(NewResourcesTestBase):
 
     def test_post_idempotent_finished_copy(self):
         """If copy container finished successfully, return its status."""
-        job_id = 'copy-done-1'
+        job_id = "copy-done-1"
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'existing_copy'
+            mgr.get_job.return_value = "existing_copy"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully, image='pfconopjob')
-            mgr.get_job_logs.return_value = 'copy done'
+                JobStatus.finishedSuccessfully, image="pfconopjob"
+            )
+            mgr.get_job_logs.return_value = "copy done"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'],
-                         'finishedSuccessfully')
+        self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
         mgr.schedule_job.assert_not_called()
 
     def test_post_noop_for_zipfile_storage(self):
         """Copy is a no-op for non-fslink/swift storage."""
-        original = self.app.config['PFCON_INNETWORK']
-        self.app.config['PFCON_INNETWORK'] = False
-        self.app.config['STORAGE_ENV'] = 'zipfile'
+        original = self.app.config["PFCON_INNETWORK"]
+        self.app.config["PFCON_INNETWORK"] = False
+        self.app.config["STORAGE_ENV"] = "zipfile"
         try:
             with self.app.test_request_context():
-                url = url_for('api.copyjoblist')
+                url = url_for("api.copyjoblist")
             data = {
-                'jid': 'copy-noop-1',
-                'input_dirs': ['foo'],
-                'output_dir': 'bar',
+                "jid": "copy-noop-1",
+                "input_dirs": ["foo"],
+                "output_dir": "bar",
             }
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
-            self.assertEqual(response.json['compute']['message'],
-                             'copySkipped')
+            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(response.json["compute"]["message"], "copySkipped")
         finally:
-            self.app.config['PFCON_INNETWORK'] = original
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["PFCON_INNETWORK"] = original
+            self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_post_empty_input_dirs_schedules_copy_container(self):
         """Copy with no input_dirs still creates the container (it will do
-        nothing and exit 0 — useful for fs-type plugins)."""
-        job_id = 'copy-empty-1'
+        nothing and exit 0 — useful for fs-type plugins).
+        """
+        job_id = "copy-empty-1"
         data = {
-            'jid': job_id,
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "output_dir": "home/foo/feed/output",
             # no input_dirs sent — empty list by default
         }
 
         copy_info = _make_job_info(JobStatus.notStarted)
 
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
-                ManagerException('not found', status_code=404),
+                ManagerException("not found", status_code=404),
             ]
-            mgr.schedule_job.return_value = 'mock_copy_job'
+            mgr.schedule_job.return_value = "mock_copy_job"
             mgr.get_job_info.return_value = copy_info
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertIn('compute', response.json)
+        self.assertIn("compute", response.json)
         # Container must still be scheduled
         mgr.schedule_job.assert_called_once()
 
         # job_params.json must have been written with an empty input_dirs list
-        params_file = os.path.join(self.tmpdir, 'key-' + job_id,
-                                   'job_params.json')
+        params_file = os.path.join(self.tmpdir, "key-" + job_id, "job_params.json")
         self.assertTrue(os.path.isfile(params_file))
         with open(params_file) as f:
             saved = json.load(f)
-        self.assertEqual(saved['input_dirs'], [])
+        self.assertEqual(saved["input_dirs"], [])
 
 
 class TestCopyJob(NewResourcesTestBase):
-
     def test_get_returns_copy_status(self):
-        job_id = 'copy-get-1'
+        job_id = "copy-get-1"
         with self.app.test_request_context():
-            url = url_for('api.copyjob', job_id=job_id)
+            url = url_for("api.copyjob", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'mock_copy_job'
+            mgr.get_job.return_value = "mock_copy_job"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started, image='pfconopjob')
-            mgr.get_job_logs.return_value = ''
+                JobStatus.started, image="pfconopjob"
+            )
+            mgr.get_job_logs.return_value = ""
 
             response = self.client.get(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 200)
-        compute = response.json['compute']
-        self.assertEqual(compute['jid'], job_id)
-        self.assertEqual(compute['status'], 'started')
+        compute = response.json["compute"]
+        self.assertEqual(compute["jid"], job_id)
+        self.assertEqual(compute["status"], "started")
         # get_job was called with '-copy' suffix
-        mgr.get_job.assert_called_once_with(job_id + '-copy')
+        mgr.get_job.assert_called_once_with(job_id + "-copy")
 
     def test_delete_removes_copy_container(self):
-        job_id = 'copy-del-1'
+        job_id = "copy-del-1"
         with self.app.test_request_context():
-            url = url_for('api.copyjob', job_id=job_id)
+            url = url_for("api.copyjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
             response = self.client.delete(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 204)
-        mgr.get_job.assert_called_once_with(job_id + '-copy')
+        mgr.get_job.assert_called_once_with(job_id + "-copy")
         mgr.remove_job.assert_called_once_with(mock_job)
 
     def test_delete_tolerates_missing_container(self):
-        job_id = 'copy-del-2'
+        job_id = "copy-del-2"
         with self.app.test_request_context():
-            url = url_for('api.copyjob', job_id=job_id)
+            url = url_for("api.copyjob", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.side_effect = ManagerException('not found',
-                                                        status_code=404)
+            mgr.get_job.side_effect = ManagerException("not found", status_code=404)
 
             response = self.client.delete(url, headers=self.headers)
 
@@ -454,100 +458,107 @@ class TestCopyJob(NewResourcesTestBase):
 # PluginJobList / PluginJob tests
 # ---------------------------------------------------------------------------
 
-class TestPluginJobList(NewResourcesTestBase):
 
+class TestPluginJobList(NewResourcesTestBase):
     def test_post_schedules_plugin_directly_for_fslink(self):
         """For fslink in-network, PluginJobList.post schedules the plugin
-        container directly (no copy phase)."""
-        job_id = 'plugin-test-1'
+        container directly (no copy phase).
+        """
+        job_id = "plugin-test-1"
 
         # Create the incoming dir (as if copy already ran)
-        incoming = os.path.join(self.tmpdir, 'key-' + job_id, 'incoming')
+        incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
         os.makedirs(incoming, exist_ok=True)
-        with open(os.path.join(incoming, 'test.txt'), 'w') as f:
-            f.write('test')
+        with open(os.path.join(incoming, "test.txt"), "w") as f:
+            f.write("test")
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['--dir', '/share/incoming'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["--dir", "/share/incoming"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
-        plugin_info = _make_job_info(JobStatus.notStarted,
-                                     image='fnndsc/pl-simplefsapp')
+        plugin_info = _make_job_info(
+            JobStatus.notStarted, image="fnndsc/pl-simplefsapp"
+        )
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
-                ManagerException('not found', status_code=404),  # idempotency
-                'mock_copy_job',  # copy guard
+                ManagerException("not found", status_code=404),  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.schedule_job.return_value = 'mock_plugin_job'
+            mgr.schedule_job.return_value = "mock_plugin_job"
             mgr.get_job_info.side_effect = [
                 _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
                 plugin_info,  # schedule response
             ]
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['data'], {})
-        self.assertIn('compute', response.json)
+        self.assertEqual(response.json["data"], {})
+        self.assertIn("compute", response.json)
 
         # Main job scheduled directly (no '-copy' suffix)
         scheduled_name = mgr.schedule_job.call_args[0][2]
         self.assertEqual(scheduled_name, job_id)
 
-
     def test_post_plugin_never_joins_pfcon_networks(self):
         """A plugin, which pfcon does not trust, joins none of pfcon's
         networks, even with Swift or S3 storage, whose copy and upload jobs
-        do join them."""
-        for storage_env in ('swift', 's3'):
+        do join them.
+        """
+        for storage_env in ("swift", "s3"):
             with self.subTest(storage_env=storage_env):
                 self._use_storage_service(storage_env)
-                job_id = 'plugin-' + storage_env + '-net-1'
-                os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'incoming'),
-                            exist_ok=True)
+                job_id = "plugin-" + storage_env + "-net-1"
+                os.makedirs(
+                    os.path.join(self.tmpdir, "key-" + job_id, "incoming"),
+                    exist_ok=True,
+                )
                 data = {
-                    'jid': job_id,
-                    'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-                    'args': ['--dir', '/share/incoming'],
-                    'auid': 'cube',
-                    'number_of_workers': '1',
-                    'cpu_limit': '1000',
-                    'memory_limit': '200',
-                    'gpu_limit': '0',
-                    'image': 'fnndsc/pl-simplefsapp',
-                    'type': 'fs',
-                    'input_dirs': ['home/foo/feed/input'],
-                    'output_dir': 'home/foo/feed/output',
+                    "jid": job_id,
+                    "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+                    "args": ["--dir", "/share/incoming"],
+                    "auid": "cube",
+                    "number_of_workers": "1",
+                    "cpu_limit": "1000",
+                    "memory_limit": "200",
+                    "gpu_limit": "0",
+                    "image": "fnndsc/pl-simplefsapp",
+                    "type": "fs",
+                    "input_dirs": ["home/foo/feed/input"],
+                    "output_dir": "home/foo/feed/output",
                 }
                 with self.app.test_request_context():
-                    url = url_for('api.pluginjoblist')
+                    url = url_for("api.pluginjoblist")
 
-                with mock.patch('pfcon.base_resources.DockerManager') as MockMgr, \
-                        mock.patch('pfcon.base_resources.get_pfcon_networks',
-                                   return_value=['pfcon_remote']):
+                with (
+                    mock.patch("pfcon.base_resources.DockerManager") as MockMgr,
+                    mock.patch(
+                        "pfcon.base_resources.get_pfcon_networks",
+                        return_value=["pfcon_remote"],
+                    ),
+                ):
                     mgr = MockMgr.return_value
                     mgr.get_job.side_effect = [
-                        ManagerException('not found', status_code=404),  # idempotency
-                        'mock_copy_job',  # copy guard
+                        ManagerException("not found", status_code=404),  # idempotency
+                        "mock_copy_job",  # copy guard
                     ]
-                    mgr.schedule_job.return_value = 'mock_plugin_job'
+                    mgr.schedule_job.return_value = "mock_plugin_job"
                     mgr.get_job_info.side_effect = [
                         _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
                         _make_job_info(JobStatus.notStarted),  # schedule response
@@ -556,93 +567,93 @@ class TestPluginJobList(NewResourcesTestBase):
 
                 self.assertEqual(response.status_code, 201, response.json)
                 self.assertEqual(mgr.schedule_job.call_args[0][2], job_id)
-                self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
+                self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
 
     def test_post_idempotent_existing_plugin(self):
         """If plugin container already exists and is running, return
-        its status without scheduling a new one."""
-        job_id = 'plugin-idemp-1'
+        its status without scheduling a new one.
+        """
+        job_id = "plugin-idemp-1"
 
-        incoming = os.path.join(self.tmpdir, 'key-' + job_id, 'incoming')
+        incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
         os.makedirs(incoming, exist_ok=True)
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['--dir', '/share/incoming'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["--dir", "/share/incoming"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'existing_plugin'
+            mgr.get_job.return_value = "existing_plugin"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started, image='fnndsc/pl-simplefsapp')
-            mgr.get_job_logs.return_value = ''
+                JobStatus.started, image="fnndsc/pl-simplefsapp"
+            )
+            mgr.get_job_logs.return_value = ""
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'], 'started')
+        self.assertEqual(response.json["compute"]["status"], "started")
         mgr.schedule_job.assert_not_called()
 
     def test_post_reschedules_failed_plugin(self):
         """If previous plugin failed, remove it and re-schedule."""
-        job_id = 'plugin-resched-1'
+        job_id = "plugin-resched-1"
 
-        incoming = os.path.join(self.tmpdir, 'key-' + job_id, 'incoming')
+        incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
         os.makedirs(incoming, exist_ok=True)
-        with open(os.path.join(incoming, 'test.txt'), 'w') as f:
-            f.write('test')
+        with open(os.path.join(incoming, "test.txt"), "w") as f:
+            f.write("test")
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['--dir', '/share/incoming'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["--dir", "/share/incoming"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
-        failed_info = _make_job_info(JobStatus.finishedWithError,
-                                     image='fnndsc/pl-simplefsapp')
-        new_info = _make_job_info(JobStatus.notStarted,
-                                  image='fnndsc/pl-simplefsapp')
+        failed_info = _make_job_info(
+            JobStatus.finishedWithError, image="fnndsc/pl-simplefsapp"
+        )
+        new_info = _make_job_info(JobStatus.notStarted, image="fnndsc/pl-simplefsapp")
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
-            mgr.get_job.side_effect = [mock_failed, 'mock_copy_job']
+            mgr.get_job.side_effect = [mock_failed, "mock_copy_job"]
             mgr.get_job_info.side_effect = [
                 failed_info,  # idempotency → remove
                 _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
                 new_info,  # schedule response
             ]
-            mgr.schedule_job.return_value = 'new_plugin_job'
+            mgr.schedule_job.return_value = "new_plugin_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.remove_job.assert_called_once_with(mock_failed)
@@ -650,49 +661,46 @@ class TestPluginJobList(NewResourcesTestBase):
 
     def test_post_reschedules_undefined_plugin(self):
         """If previous plugin has undefined status, remove and re-schedule."""
-        job_id = 'plugin-undef-1'
+        job_id = "plugin-undef-1"
 
-        incoming = os.path.join(self.tmpdir, 'key-' + job_id, 'incoming')
+        incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
         os.makedirs(incoming, exist_ok=True)
-        with open(os.path.join(incoming, 'test.txt'), 'w') as f:
-            f.write('test')
+        with open(os.path.join(incoming, "test.txt"), "w") as f:
+            f.write("test")
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['--dir', '/share/incoming'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["--dir", "/share/incoming"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
 
-        undef_info = _make_job_info(JobStatus.undefined,
-                                    image='fnndsc/pl-simplefsapp')
-        new_info = _make_job_info(JobStatus.notStarted,
-                                  image='fnndsc/pl-simplefsapp')
+        undef_info = _make_job_info(JobStatus.undefined, image="fnndsc/pl-simplefsapp")
+        new_info = _make_job_info(JobStatus.notStarted, image="fnndsc/pl-simplefsapp")
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
-            mgr.get_job.side_effect = [mock_undef, 'mock_copy_job']
+            mgr.get_job.side_effect = [mock_undef, "mock_copy_job"]
             mgr.get_job_info.side_effect = [
                 undef_info,  # idempotency → remove
                 _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
                 new_info,  # schedule response
             ]
-            mgr.schedule_job.return_value = 'new_plugin_job'
+            mgr.schedule_job.return_value = "new_plugin_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.remove_job.assert_called_once_with(mock_undef)
@@ -700,84 +708,84 @@ class TestPluginJobList(NewResourcesTestBase):
 
     def test_post_empty_input_dirs_allowed_for_fslink(self):
         """For fslink storage the plugin POST accepts no input_dirs (e.g. fs-type
-        plugins that generate their own data and have nothing to copy)."""
-        job_id = 'plugin-empty-1'
+        plugins that generate their own data and have nothing to copy).
+        """
+        job_id = "plugin-empty-1"
 
         # Copy worker creates incoming dir even when input_dirs is empty
-        incoming = os.path.join(self.tmpdir, 'key-' + job_id, 'incoming')
+        incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
         os.makedirs(incoming, exist_ok=True)
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['/share/outgoing'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["/share/outgoing"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
             # no input_dirs sent — empty list by default
-            'output_dir': 'home/foo/feed/output',
+            "output_dir": "home/foo/feed/output",
         }
 
-        plugin_info = _make_job_info(JobStatus.notStarted,
-                                     image='fnndsc/pl-simplefsapp')
+        plugin_info = _make_job_info(
+            JobStatus.notStarted, image="fnndsc/pl-simplefsapp"
+        )
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
-                ManagerException('not found', status_code=404),  # idempotency
-                'mock_copy_job',  # copy guard
+                ManagerException("not found", status_code=404),  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.schedule_job.return_value = 'mock_plugin_job'
+            mgr.schedule_job.return_value = "mock_plugin_job"
             mgr.get_job_info.side_effect = [
                 _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
                 plugin_info,  # schedule response
             ]
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.schedule_job.assert_called_once()
 
 
 class TestPluginJob(NewResourcesTestBase):
-
     def test_get_returns_plugin_status(self):
-        job_id = 'plugin-get-1'
+        job_id = "plugin-get-1"
         with self.app.test_request_context():
-            url = url_for('api.pluginjob', job_id=job_id)
+            url = url_for("api.pluginjob", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'mock_job'
+            mgr.get_job.return_value = "mock_job"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully,
-                image='fnndsc/pl-simplefsapp')
-            mgr.get_job_logs.return_value = 'done'
+                JobStatus.finishedSuccessfully, image="fnndsc/pl-simplefsapp"
+            )
+            mgr.get_job_logs.return_value = "done"
 
             response = self.client.get(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 200)
-        compute = response.json['compute']
-        self.assertEqual(compute['status'], 'finishedSuccessfully')
-        self.assertEqual(compute['logs'], 'done')
+        compute = response.json["compute"]
+        self.assertEqual(compute["status"], "finishedSuccessfully")
+        self.assertEqual(compute["logs"], "done")
         # Called with the job_id directly (no suffix)
         mgr.get_job.assert_called_once_with(job_id)
 
     def test_delete_removes_plugin_container(self):
-        job_id = 'plugin-del-1'
+        job_id = "plugin-del-1"
         with self.app.test_request_context():
-            url = url_for('api.pluginjob', job_id=job_id)
+            url = url_for("api.pluginjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
@@ -789,90 +797,94 @@ class TestPluginJob(NewResourcesTestBase):
 
 
 class TestPluginJobFile(NewResourcesTestBase):
-
     def test_get_returns_metadata_for_fslink(self):
-        job_id = 'pluginfile-1'
+        job_id = "pluginfile-1"
 
         # Create output files
-        output_path = os.path.join(self.tmpdir, 'home/foo/feed/output')
-        os.makedirs(os.path.join(output_path, 'results'), exist_ok=True)
-        with open(os.path.join(output_path, 'results', 'out.txt'), 'w') as f:
-            f.write('output')
+        output_path = os.path.join(self.tmpdir, "home/foo/feed/output")
+        os.makedirs(os.path.join(output_path, "results"), exist_ok=True)
+        with open(os.path.join(output_path, "results", "out.txt"), "w") as f:
+            f.write("output")
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjobfile', job_id=job_id)
+            url = url_for("api.pluginjobfile", job_id=job_id)
 
         response = self.client.get(
             url,
-            query_string={'job_output_path': 'home/foo/feed/output'},
-            headers=self.headers)
+            query_string={"job_output_path": "home/foo/feed/output"},
+            headers=self.headers,
+        )
 
         self.assertEqual(response.status_code, 200)
         content = json.loads(response.data.decode())
-        self.assertEqual(content['job_output_path'], 'home/foo/feed/output')
-        self.assertIn('results/out.txt', content['rel_file_paths'])
+        self.assertEqual(content["job_output_path"], "home/foo/feed/output")
+        self.assertIn("results/out.txt", content["rel_file_paths"])
 
     def test_get_strips_plugin_chrislink_files_for_fslink(self):
         """A plugin-written .chrislink file in the outgoing dir must be
         removed from disk and excluded from the returned listing, so it
-        cannot be re-expanded by any later fslink job."""
-        job_id = 'pluginfile-chrislink-1'
+        cannot be re-expanded by any later fslink job.
+        """
+        job_id = "pluginfile-chrislink-1"
 
-        output_path = os.path.join(self.tmpdir, 'home/foo/feed/output')
-        os.makedirs(os.path.join(output_path, 'subdir'), exist_ok=True)
-        with open(os.path.join(output_path, 'legit.txt'), 'w') as f:
-            f.write('legitimate output')
-        evil_top = os.path.join(output_path, 'evil.chrislink')
-        with open(evil_top, 'w') as f:
-            f.write('home/victim/private')
-        evil_nested = os.path.join(output_path, 'subdir', 'evil.chrislink')
-        with open(evil_nested, 'w') as f:
-            f.write('home/victim/private')
+        output_path = os.path.join(self.tmpdir, "home/foo/feed/output")
+        os.makedirs(os.path.join(output_path, "subdir"), exist_ok=True)
+        with open(os.path.join(output_path, "legit.txt"), "w") as f:
+            f.write("legitimate output")
+        evil_top = os.path.join(output_path, "evil.chrislink")
+        with open(evil_top, "w") as f:
+            f.write("home/victim/private")
+        evil_nested = os.path.join(output_path, "subdir", "evil.chrislink")
+        with open(evil_nested, "w") as f:
+            f.write("home/victim/private")
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjobfile', job_id=job_id)
+            url = url_for("api.pluginjobfile", job_id=job_id)
 
         response = self.client.get(
             url,
-            query_string={'job_output_path': 'home/foo/feed/output'},
-            headers=self.headers)
+            query_string={"job_output_path": "home/foo/feed/output"},
+            headers=self.headers,
+        )
 
         self.assertEqual(response.status_code, 200)
         content = json.loads(response.data.decode())
-        self.assertIn('legit.txt', content['rel_file_paths'])
-        self.assertNotIn('evil.chrislink', content['rel_file_paths'])
-        self.assertNotIn('subdir/evil.chrislink', content['rel_file_paths'])
+        self.assertIn("legit.txt", content["rel_file_paths"])
+        self.assertNotIn("evil.chrislink", content["rel_file_paths"])
+        self.assertNotIn("subdir/evil.chrislink", content["rel_file_paths"])
         self.assertFalse(os.path.exists(evil_top))
         self.assertFalse(os.path.exists(evil_nested))
 
     def test_get_without_query_param_returns_400(self):
-        job_id = 'pluginfile-2'
+        job_id = "pluginfile-2"
         with self.app.test_request_context():
-            url = url_for('api.pluginjobfile', job_id=job_id)
+            url = url_for("api.pluginjobfile", job_id=job_id)
 
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 400)
 
     def test_get_does_not_schedule_upload(self):
         """PluginJobFile.get must NOT schedule an upload container
-        (unlike the legacy JobFile)."""
-        job_id = 'pluginfile-noupload'
+        (unlike the legacy JobFile).
+        """
+        job_id = "pluginfile-noupload"
 
-        output_path = os.path.join(self.tmpdir, 'home/foo/feed/output')
+        output_path = os.path.join(self.tmpdir, "home/foo/feed/output")
         os.makedirs(output_path, exist_ok=True)
-        with open(os.path.join(output_path, 'test.txt'), 'w') as f:
-            f.write('data')
+        with open(os.path.join(output_path, "test.txt"), "w") as f:
+            f.write("data")
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjobfile', job_id=job_id)
+            url = url_for("api.pluginjobfile", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
 
             response = self.client.get(
                 url,
-                query_string={'job_output_path': 'home/foo/feed/output'},
-                headers=self.headers)
+                query_string={"job_output_path": "home/foo/feed/output"},
+                headers=self.headers,
+            )
 
         self.assertEqual(response.status_code, 200)
         # schedule_job must not have been called
@@ -883,152 +895,157 @@ class TestPluginJobFile(NewResourcesTestBase):
 # UploadJobList / UploadJob tests
 # ---------------------------------------------------------------------------
 
-class TestUploadJobList(NewResourcesTestBase):
 
+class TestUploadJobList(NewResourcesTestBase):
     def test_post_noop_for_fslink(self):
         """Upload is a no-op for fslink storage."""
         with self.app.test_request_context():
-            url = url_for('api.uploadjoblist')
+            url = url_for("api.uploadjoblist")
         data = {
-            'jid': 'upload-noop-1',
-            'job_output_path': 'foo/output',
+            "jid": "upload-noop-1",
+            "job_output_path": "foo/output",
         }
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'],
-                         'finishedSuccessfully')
-        self.assertEqual(response.json['compute']['message'],
-                         'uploadSkipped')
+        self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+        self.assertEqual(response.json["compute"]["message"], "uploadSkipped")
 
     def test_post_schedules_upload_for_swift(self):
         """Upload container is scheduled for swift storage."""
-        self.app.config['STORAGE_ENV'] = 'swift'
-        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
-            'user': 'u', 'key': 'k', 'authurl': 'http://swift:8080/auth/v1.0'
-        })
-        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
+        self.app.config["STORAGE_ENV"] = "swift"
+        self.app.config.setdefault(
+            "SWIFT_CONNECTION_PARAMS",
+            {"user": "u", "key": "k", "authurl": "http://swift:8080/auth/v1.0"},
+        )
+        self.app.config.setdefault("SWIFT_CONTAINER_NAME", "users")
 
-        job_id = 'upload-swift-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
+        job_id = "upload-swift-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
         os.makedirs(key_dir, exist_ok=True)
 
         try:
             with self.app.test_request_context():
-                url = url_for('api.uploadjoblist')
+                url = url_for("api.uploadjoblist")
 
             data = {
-                'jid': job_id,
-                'job_output_path': 'foo/output',
+                "jid": job_id,
+                "job_output_path": "foo/output",
             }
 
             upload_info = _make_job_info(JobStatus.notStarted)
 
-            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = [
-                    'mock_plugin_job',  # plugin guard
-                    ManagerException('not found', status_code=404),  # idempotency
+                    "mock_plugin_job",  # plugin guard
+                    ManagerException("not found", status_code=404),  # idempotency
                 ]
-                mgr.schedule_job.return_value = 'mock_upload_job'
+                mgr.schedule_job.return_value = "mock_upload_job"
                 mgr.get_job_info.side_effect = [
                     _make_job_info(JobStatus.finishedSuccessfully),  # plugin guard
                     upload_info,  # schedule response
                 ]
 
-                with mock.patch('pfcon.base_resources.get_pfcon_networks',
-                                return_value=['pfcon_remote']):
-                    response = self.client.post(url, data=data,
-                                                headers=self.headers)
+                with mock.patch(
+                    "pfcon.base_resources.get_pfcon_networks",
+                    return_value=["pfcon_remote"],
+                ):
+                    response = self.client.post(url, data=data, headers=self.headers)
 
             self.assertEqual(response.status_code, 201)
             scheduled_name = mgr.schedule_job.call_args[0][2]
-            self.assertEqual(scheduled_name, job_id + '-upload')
+            self.assertEqual(scheduled_name, job_id + "-upload")
 
             # it joins pfcon's networks before it starts, to reach Swift
-            self.assertEqual(mgr.schedule_job.call_args.kwargs['networks'],
-                             ['pfcon_remote'])
+            self.assertEqual(
+                mgr.schedule_job.call_args.kwargs["networks"], ["pfcon_remote"]
+            )
 
             # upload worker needs no input mount
             mounts = mgr.schedule_job.call_args[0][7]
-            self.assertIsNone(mounts['inputdir_source'])
+            self.assertIsNone(mounts["inputdir_source"])
 
             # upload_params.json should exist
-            params_file = os.path.join(key_dir, 'upload_params.json')
+            params_file = os.path.join(key_dir, "upload_params.json")
             self.assertTrue(os.path.isfile(params_file))
         finally:
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_post_idempotent_existing_upload(self):
         """If upload container already exists and is running, return
-        its status without scheduling a new one."""
-        self.app.config['STORAGE_ENV'] = 'swift'
-        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
-            'user': 'u', 'key': 'k', 'authurl': 'http://swift:8080/auth/v1.0'
-        })
-        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
+        its status without scheduling a new one.
+        """
+        self.app.config["STORAGE_ENV"] = "swift"
+        self.app.config.setdefault(
+            "SWIFT_CONNECTION_PARAMS",
+            {"user": "u", "key": "k", "authurl": "http://swift:8080/auth/v1.0"},
+        )
+        self.app.config.setdefault("SWIFT_CONTAINER_NAME", "users")
 
-        job_id = 'upload-idemp-1'
+        job_id = "upload-idemp-1"
 
         try:
             with self.app.test_request_context():
-                url = url_for('api.uploadjoblist')
+                url = url_for("api.uploadjoblist")
 
             data = {
-                'jid': job_id,
-                'job_output_path': 'foo/output',
+                "jid": job_id,
+                "job_output_path": "foo/output",
             }
 
-            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = [
-                    'mock_plugin_job',  # plugin guard
-                    'existing_upload',  # idempotency: found running
+                    "mock_plugin_job",  # plugin guard
+                    "existing_upload",  # idempotency: found running
                 ]
                 mgr.get_job_info.side_effect = [
                     _make_job_info(JobStatus.finishedSuccessfully),  # plugin guard
-                    _make_job_info(JobStatus.started, image='pfconopjob'),  # idempotency
+                    _make_job_info(
+                        JobStatus.started, image="pfconopjob"
+                    ),  # idempotency
                 ]
-                mgr.get_job_logs.return_value = ''
+                mgr.get_job_logs.return_value = ""
 
-                response = self.client.post(url, data=data,
-                                            headers=self.headers)
+                response = self.client.post(url, data=data, headers=self.headers)
 
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json['compute']['status'], 'started')
+            self.assertEqual(response.json["compute"]["status"], "started")
             # schedule_job NOT called (idempotent)
             mgr.schedule_job.assert_not_called()
         finally:
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_post_reschedules_failed_upload(self):
         """If previous upload failed, remove it and re-schedule."""
-        self.app.config['STORAGE_ENV'] = 'swift'
-        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
-            'user': 'u', 'key': 'k', 'authurl': 'http://swift:8080/auth/v1.0'
-        })
-        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
+        self.app.config["STORAGE_ENV"] = "swift"
+        self.app.config.setdefault(
+            "SWIFT_CONNECTION_PARAMS",
+            {"user": "u", "key": "k", "authurl": "http://swift:8080/auth/v1.0"},
+        )
+        self.app.config.setdefault("SWIFT_CONTAINER_NAME", "users")
 
-        job_id = 'upload-resched-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
+        job_id = "upload-resched-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
         os.makedirs(key_dir, exist_ok=True)
 
         try:
             with self.app.test_request_context():
-                url = url_for('api.uploadjoblist')
+                url = url_for("api.uploadjoblist")
 
             data = {
-                'jid': job_id,
-                'job_output_path': 'foo/output',
+                "jid": job_id,
+                "job_output_path": "foo/output",
             }
 
             failed_info = _make_job_info(JobStatus.finishedWithError)
             new_info = _make_job_info(JobStatus.notStarted)
 
-            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mock_failed = mock.MagicMock()
                 mgr.get_job.side_effect = [
-                    'mock_plugin_job',  # plugin guard
+                    "mock_plugin_job",  # plugin guard
                     mock_failed,  # idempotency: found failed
                 ]
                 mgr.get_job_info.side_effect = [
@@ -1036,12 +1053,13 @@ class TestUploadJobList(NewResourcesTestBase):
                     failed_info,  # idempotency → remove
                     new_info,  # schedule response
                 ]
-                mgr.schedule_job.return_value = 'new_upload_job'
+                mgr.schedule_job.return_value = "new_upload_job"
 
-                with mock.patch('pfcon.base_resources.get_pfcon_networks',
-                                return_value=['pfcon_remote']):
-                    response = self.client.post(url, data=data,
-                                                headers=self.headers)
+                with mock.patch(
+                    "pfcon.base_resources.get_pfcon_networks",
+                    return_value=["pfcon_remote"],
+                ):
+                    response = self.client.post(url, data=data, headers=self.headers)
 
             self.assertEqual(response.status_code, 201)
             # Old upload was removed
@@ -1049,45 +1067,45 @@ class TestUploadJobList(NewResourcesTestBase):
             # New upload was scheduled
             mgr.schedule_job.assert_called_once()
         finally:
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["STORAGE_ENV"] = "fslink"
 
 
 class TestUploadJob(NewResourcesTestBase):
-
     def test_get_returns_upload_status(self):
-        job_id = 'upload-get-1'
+        job_id = "upload-get-1"
         with self.app.test_request_context():
-            url = url_for('api.uploadjob', job_id=job_id)
+            url = url_for("api.uploadjob", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'mock_upload'
+            mgr.get_job.return_value = "mock_upload"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully)
-            mgr.get_job_logs.return_value = 'upload done'
+                JobStatus.finishedSuccessfully
+            )
+            mgr.get_job_logs.return_value = "upload done"
 
             response = self.client.get(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 200)
-        compute = response.json['compute']
-        self.assertEqual(compute['jid'], job_id)
-        self.assertEqual(compute['status'], 'finishedSuccessfully')
-        mgr.get_job.assert_called_once_with(job_id + '-upload')
+        compute = response.json["compute"]
+        self.assertEqual(compute["jid"], job_id)
+        self.assertEqual(compute["status"], "finishedSuccessfully")
+        mgr.get_job.assert_called_once_with(job_id + "-upload")
 
     def test_delete_removes_upload_container(self):
-        job_id = 'upload-del-1'
+        job_id = "upload-del-1"
         with self.app.test_request_context():
-            url = url_for('api.uploadjob', job_id=job_id)
+            url = url_for("api.uploadjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
             response = self.client.delete(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 204)
-        mgr.get_job.assert_called_once_with(job_id + '-upload')
+        mgr.get_job.assert_called_once_with(job_id + "-upload")
         mgr.remove_job.assert_called_once_with(mock_job)
 
 
@@ -1095,21 +1113,21 @@ class TestUploadJob(NewResourcesTestBase):
 # DeleteJobList / DeleteJob tests
 # ---------------------------------------------------------------------------
 
-class TestDeleteJobList(NewResourcesTestBase):
 
+class TestDeleteJobList(NewResourcesTestBase):
     def test_post_schedules_delete_container(self):
-        job_id = 'del-test-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "del-test-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
         del_info = _make_job_info(JobStatus.notStarted)
 
-        not_found = ManagerException('not found', status_code=404)
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        not_found = ManagerException("not found", status_code=404)
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 not_found,  # copy guard
@@ -1117,106 +1135,102 @@ class TestDeleteJobList(NewResourcesTestBase):
                 not_found,  # upload guard
                 not_found,  # idempotency
             ]
-            mgr.schedule_job.return_value = 'mock_del_job'
+            mgr.schedule_job.return_value = "mock_del_job"
             mgr.get_job_info.return_value = del_info
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertIn('compute', response.json)
+        self.assertIn("compute", response.json)
 
         # delete_params.json must exist
-        params_file = os.path.join(key_dir, 'delete_params.json')
+        params_file = os.path.join(key_dir, "delete_params.json")
         self.assertTrue(os.path.isfile(params_file))
         with open(params_file) as f:
             saved = json.load(f)
-        self.assertEqual(saved['jid'], job_id)
+        self.assertEqual(saved["jid"], job_id)
 
         # Scheduled with '-delete' suffix
         scheduled_name = mgr.schedule_job.call_args[0][2]
-        self.assertEqual(scheduled_name, job_id + '-delete')
+        self.assertEqual(scheduled_name, job_id + "-delete")
 
         # delete worker needs no input mount
         mounts = mgr.schedule_job.call_args[0][7]
-        self.assertIsNone(mounts['inputdir_source'])
+        self.assertIsNone(mounts["inputdir_source"])
 
     def test_post_noop_when_no_key_dir(self):
         """If the key directory doesn't exist, return success immediately."""
-        job_id = 'del-noop-1'
+        job_id = "del-noop-1"
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'],
-                         'finishedSuccessfully')
-        self.assertEqual(response.json['compute']['message'],
-                         'deleteSkipped')
-
+        self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+        self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
 
     def test_post_idempotent_existing_delete(self):
         """If delete container already exists and is running, return
-        its status without scheduling a new one."""
-        job_id = 'del-idemp-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        its status without scheduling a new one.
+        """
+        job_id = "del-idemp-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
 
-        not_found = ManagerException('not found', status_code=404)
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        not_found = ManagerException("not found", status_code=404)
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
-                not_found,           # copy guard
-                not_found,           # plugin guard
-                not_found,           # upload guard
-                'existing_delete',   # idempotency: found running
+                not_found,  # copy guard
+                not_found,  # plugin guard
+                not_found,  # upload guard
+                "existing_delete",  # idempotency: found running
             ]
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started, image='pfconopjob')
-            mgr.get_job_logs.return_value = ''
+                JobStatus.started, image="pfconopjob"
+            )
+            mgr.get_job_logs.return_value = ""
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'], 'started')
+        self.assertEqual(response.json["compute"]["status"], "started")
         mgr.schedule_job.assert_not_called()
 
     def test_post_reschedules_failed_delete(self):
         """If previous delete failed, remove it and re-schedule."""
-        job_id = 'del-resched-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "del-resched-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
 
         failed_info = _make_job_info(JobStatus.finishedWithError)
         new_info = _make_job_info(JobStatus.notStarted)
 
-        not_found = ManagerException('not found', status_code=404)
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        not_found = ManagerException("not found", status_code=404)
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
             mgr.get_job.side_effect = [
-                not_found,     # copy guard
-                not_found,     # plugin guard
-                not_found,     # upload guard
-                mock_failed,   # idempotency: found failed
+                not_found,  # copy guard
+                not_found,  # plugin guard
+                not_found,  # upload guard
+                mock_failed,  # idempotency: found failed
             ]
             mgr.get_job_info.side_effect = [failed_info, new_info]
-            mgr.schedule_job.return_value = 'new_del_job'
+            mgr.schedule_job.return_value = "new_del_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.remove_job.assert_called_once_with(mock_failed)
@@ -1224,33 +1238,32 @@ class TestDeleteJobList(NewResourcesTestBase):
 
     def test_post_reschedules_undefined_delete(self):
         """If previous delete has undefined status, remove and re-schedule."""
-        job_id = 'del-undef-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "del-undef-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
 
         undef_info = _make_job_info(JobStatus.undefined)
         new_info = _make_job_info(JobStatus.notStarted)
 
-        not_found = ManagerException('not found', status_code=404)
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        not_found = ManagerException("not found", status_code=404)
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
             mgr.get_job.side_effect = [
-                not_found,    # copy guard
-                not_found,    # plugin guard
-                not_found,    # upload guard
-                mock_undef,   # idempotency: found undefined
+                not_found,  # copy guard
+                not_found,  # plugin guard
+                not_found,  # upload guard
+                mock_undef,  # idempotency: found undefined
             ]
             mgr.get_job_info.side_effect = [undef_info, new_info]
-            mgr.schedule_job.return_value = 'new_del_job'
+            mgr.schedule_job.return_value = "new_del_job"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         mgr.remove_job.assert_called_once_with(mock_undef)
@@ -1258,67 +1271,66 @@ class TestDeleteJobList(NewResourcesTestBase):
 
     def test_post_idempotent_finished_delete(self):
         """If delete container finished successfully, return its status."""
-        job_id = 'del-done-1'
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
-        os.makedirs(os.path.join(key_dir, 'incoming'), exist_ok=True)
+        job_id = "del-done-1"
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
+        os.makedirs(os.path.join(key_dir, "incoming"), exist_ok=True)
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'existing_delete'
+            mgr.get_job.return_value = "existing_delete"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully, image='pfconopjob')
-            mgr.get_job_logs.return_value = 'deleted'
+                JobStatus.finishedSuccessfully, image="pfconopjob"
+            )
+            mgr.get_job_logs.return_value = "deleted"
 
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'],
-                         'finishedSuccessfully')
+        self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
         mgr.schedule_job.assert_not_called()
 
 
 class TestDeleteJob(NewResourcesTestBase):
-
     def test_get_returns_delete_status(self):
-        job_id = 'del-get-1'
+        job_id = "del-get-1"
         with self.app.test_request_context():
-            url = url_for('api.deletejob', job_id=job_id)
+            url = url_for("api.deletejob", job_id=job_id)
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
-            mgr.get_job.return_value = 'mock_del'
+            mgr.get_job.return_value = "mock_del"
             mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully)
-            mgr.get_job_logs.return_value = 'deleted'
+                JobStatus.finishedSuccessfully
+            )
+            mgr.get_job_logs.return_value = "deleted"
 
             response = self.client.get(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 200)
-        compute = response.json['compute']
-        self.assertEqual(compute['jid'], job_id)
-        self.assertEqual(compute['status'], 'finishedSuccessfully')
-        mgr.get_job.assert_called_once_with(job_id + '-delete')
+        compute = response.json["compute"]
+        self.assertEqual(compute["jid"], job_id)
+        self.assertEqual(compute["status"], "finishedSuccessfully")
+        mgr.get_job.assert_called_once_with(job_id + "-delete")
 
     def test_delete_removes_delete_container(self):
-        job_id = 'del-del-1'
+        job_id = "del-del-1"
         with self.app.test_request_context():
-            url = url_for('api.deletejob', job_id=job_id)
+            url = url_for("api.deletejob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
             response = self.client.delete(url, headers=self.headers)
 
         self.assertEqual(response.status_code, 204)
-        mgr.get_job.assert_called_once_with(job_id + '-delete')
+        mgr.get_job.assert_called_once_with(job_id + "-delete")
         mgr.remove_job.assert_called_once_with(mock_job)
 
 
@@ -1326,40 +1338,41 @@ class TestDeleteJob(NewResourcesTestBase):
 # Job safeguard tests
 # ---------------------------------------------------------------------------
 
+
 class TestPluginJobCopyGuard(NewResourcesTestBase):
     """Safeguard: plugin job requires a successfully completed copy job
-    in fslink/swift in-network mode."""
+    in fslink/swift in-network mode.
+    """
 
     _plugin_data = {
-        'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-        'args': ['--dir', '/share/incoming'],
-        'auid': 'cube',
-        'number_of_workers': '1',
-        'cpu_limit': '1000',
-        'memory_limit': '200',
-        'gpu_limit': '0',
-        'image': 'fnndsc/pl-simplefsapp',
-        'type': 'fs',
-        'input_dirs': ['home/foo/feed/input'],
-        'output_dir': 'home/foo/feed/output',
+        "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+        "args": ["--dir", "/share/incoming"],
+        "auid": "cube",
+        "number_of_workers": "1",
+        "cpu_limit": "1000",
+        "memory_limit": "200",
+        "gpu_limit": "0",
+        "image": "fnndsc/pl-simplefsapp",
+        "type": "fs",
+        "input_dirs": ["home/foo/feed/input"],
+        "output_dir": "home/foo/feed/output",
     }
 
     def _post_plugin(self, job_id, mgr_setup):
         data = dict(self._plugin_data, jid=job_id)
 
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
         return response
 
     def test_rejected_when_no_copy_job(self):
         """409 when no copy job exists."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
@@ -1367,84 +1380,79 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
                 not_found,  # copy guard: not found
             ]
 
-        response = self._post_plugin('guard-nocopy', setup)
+        response = self._post_plugin("guard-nocopy", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('No copy job found', response.json['message'])
+        self.assertIn("No copy job found", response.json["message"])
 
     def test_rejected_when_copy_started(self):
         """409 when copy job is still running."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,        # idempotency
-                'mock_copy_job',  # copy guard
+                not_found,  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.started)
 
-        response = self._post_plugin('guard-copyrun', setup)
+        response = self._post_plugin("guard-copyrun", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('started', response.json['message'])
-        self.assertIn('copy job', response.json['message'].lower())
+        self.assertIn("started", response.json["message"])
+        self.assertIn("copy job", response.json["message"].lower())
 
     def test_rejected_when_copy_not_started(self):
         """409 when copy job hasn't started yet."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,        # idempotency
-                'mock_copy_job',  # copy guard
+                not_found,  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.notStarted)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
 
-        response = self._post_plugin('guard-copyns', setup)
+        response = self._post_plugin("guard-copyns", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('notStarted', response.json['message'])
+        self.assertIn("notStarted", response.json["message"])
 
     def test_rejected_when_copy_failed(self):
         """409 when copy job finished with error."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,        # idempotency
-                'mock_copy_job',  # copy guard
+                not_found,  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedWithError)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.finishedWithError)
 
-        response = self._post_plugin('guard-copyfail', setup)
+        response = self._post_plugin("guard-copyfail", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('finishedWithError', response.json['message'])
+        self.assertIn("finishedWithError", response.json["message"])
 
     def test_rejected_when_copy_undefined(self):
         """409 when copy job has undefined status."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,        # idempotency
-                'mock_copy_job',  # copy guard
+                not_found,  # idempotency
+                "mock_copy_job",  # copy guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.undefined)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.undefined)
 
-        response = self._post_plugin('guard-copyundef', setup)
+        response = self._post_plugin("guard-copyundef", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('undefined', response.json['message'])
+        self.assertIn("undefined", response.json["message"])
 
     def test_no_guard_for_zipfile_storage(self):
         """Copy guard does not apply for out-of-network zipfile mode."""
-        self.app.config['PFCON_INNETWORK'] = False
-        self.app.config['STORAGE_ENV'] = 'zipfile'
+        self.app.config["PFCON_INNETWORK"] = False
+        self.app.config["STORAGE_ENV"] = "zipfile"
 
         try:
-            job_id = 'guard-zipfile'
-            incoming = os.path.join(self.tmpdir, 'key-' + job_id,
-                                    'incoming')
+            job_id = "guard-zipfile"
+            incoming = os.path.join(self.tmpdir, "key-" + job_id, "incoming")
             os.makedirs(incoming, exist_ok=True)
 
             data = dict(self._plugin_data, jid=job_id)
@@ -1452,253 +1460,258 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
             # Create a minimal zip file for zipfile storage
             import io
             import zipfile
+
             zip_buf = io.BytesIO()
-            with zipfile.ZipFile(zip_buf, 'w') as zf:
-                zf.writestr('test.txt', 'test')
+            with zipfile.ZipFile(zip_buf, "w") as zf:
+                zf.writestr("test.txt", "test")
             zip_buf.seek(0)
 
             with self.app.test_request_context():
-                url = url_for('api.pluginjoblist')
+                url = url_for("api.pluginjoblist")
 
-            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
-                mgr.get_job.side_effect = ManagerException(
-                    'not found', status_code=404)
-                mgr.schedule_job.return_value = 'mock_plugin'
-                mgr.get_job_info.return_value = _make_job_info(
-                    JobStatus.notStarted)
+                mgr.get_job.side_effect = ManagerException("not found", status_code=404)
+                mgr.schedule_job.return_value = "mock_plugin"
+                mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
 
                 response = self.client.post(
                     url,
-                    data={**data, 'data_file': (zip_buf, 'data.zip')},
+                    data={**data, "data_file": (zip_buf, "data.zip")},
                     headers=self.headers,
-                    content_type='multipart/form-data')
+                    content_type="multipart/form-data",
+                )
 
             self.assertEqual(response.status_code, 201)
             mgr.schedule_job.assert_called_once()
         finally:
-            self.app.config['PFCON_INNETWORK'] = True
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["PFCON_INNETWORK"] = True
+            self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_bad_zip_file_is_refused(self):
         """A data_file that is not a zip gets a 400, and no job is scheduled."""
         import io
 
-        self.app.config['PFCON_INNETWORK'] = False
-        self.app.config['STORAGE_ENV'] = 'zipfile'
+        self.app.config["PFCON_INNETWORK"] = False
+        self.app.config["STORAGE_ENV"] = "zipfile"
         try:
-            data = dict(self._plugin_data, jid='bad-zipfile',
-                        data_file=(io.BytesIO(b'not a zip file'), 'data.zip'))
+            data = dict(
+                self._plugin_data,
+                jid="bad-zipfile",
+                data_file=(io.BytesIO(b"not a zip file"), "data.zip"),
+            )
             with self.app.test_request_context():
-                url = url_for('api.pluginjoblist')
-            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+                url = url_for("api.pluginjoblist")
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
-                mgr.get_job.side_effect = ManagerException(
-                    'not found', status_code=404)
+                mgr.get_job.side_effect = ManagerException("not found", status_code=404)
                 response = self.client.post(
-                    url, data=data, headers=self.headers,
-                    content_type='multipart/form-data')
+                    url,
+                    data=data,
+                    headers=self.headers,
+                    content_type="multipart/form-data",
+                )
             self.assertEqual(response.status_code, 400)
-            self.assertIn('Bad zip file', response.json['message'])
+            self.assertIn("Bad zip file", response.json["message"])
             mgr.schedule_job.assert_not_called()
         finally:
-            self.app.config['PFCON_INNETWORK'] = True
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["PFCON_INNETWORK"] = True
+            self.app.config["STORAGE_ENV"] = "fslink"
 
 
 class TestUploadJobPluginGuard(NewResourcesTestBase):
     """Safeguard: upload job requires a successfully completed plugin job
-    in swift in-network mode."""
+    in swift in-network mode.
+    """
 
     def setUp(self):
         super().setUp()
-        self.app.config['STORAGE_ENV'] = 'swift'
-        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
-            'user': 'u', 'key': 'k',
-            'authurl': 'http://swift:8080/auth/v1.0',
-        })
-        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
+        self.app.config["STORAGE_ENV"] = "swift"
+        self.app.config.setdefault(
+            "SWIFT_CONNECTION_PARAMS",
+            {
+                "user": "u",
+                "key": "k",
+                "authurl": "http://swift:8080/auth/v1.0",
+            },
+        )
+        self.app.config.setdefault("SWIFT_CONTAINER_NAME", "users")
 
     def tearDown(self):
-        self.app.config['STORAGE_ENV'] = 'fslink'
+        self.app.config["STORAGE_ENV"] = "fslink"
         super().tearDown()
 
     def _post_upload(self, job_id, mgr_setup):
-        data = {'jid': job_id, 'job_output_path': 'foo/output'}
+        data = {"jid": job_id, "job_output_path": "foo/output"}
 
         with self.app.test_request_context():
-            url = url_for('api.uploadjoblist')
+            url = url_for("api.uploadjoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
         return response
 
     def test_rejected_when_no_plugin_job(self):
         """409 when no plugin job exists."""
-        def setup(mgr):
-            mgr.get_job.side_effect = ManagerException(
-                'not found', status_code=404)
 
-        response = self._post_upload('guard-noplugin', setup)
+        def setup(mgr):
+            mgr.get_job.side_effect = ManagerException("not found", status_code=404)
+
+        response = self._post_upload("guard-noplugin", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('No plugin job found', response.json['message'])
+        self.assertIn("No plugin job found", response.json["message"])
 
     def test_rejected_when_plugin_started(self):
         """409 when plugin job is still running."""
-        def setup(mgr):
-            mgr.get_job.return_value = 'mock_plugin'
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started)
 
-        response = self._post_upload('guard-plugrun', setup)
+        def setup(mgr):
+            mgr.get_job.return_value = "mock_plugin"
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.started)
+
+        response = self._post_upload("guard-plugrun", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('started', response.json['message'])
-        self.assertIn('plugin job', response.json['message'].lower())
+        self.assertIn("started", response.json["message"])
+        self.assertIn("plugin job", response.json["message"].lower())
 
     def test_rejected_when_plugin_not_started(self):
         """409 when plugin job hasn't started yet."""
-        def setup(mgr):
-            mgr.get_job.return_value = 'mock_plugin'
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.notStarted)
 
-        response = self._post_upload('guard-plugns', setup)
+        def setup(mgr):
+            mgr.get_job.return_value = "mock_plugin"
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
+
+        response = self._post_upload("guard-plugns", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('notStarted', response.json['message'])
+        self.assertIn("notStarted", response.json["message"])
 
     def test_rejected_when_plugin_undefined(self):
         """409 when plugin job has undefined status."""
-        def setup(mgr):
-            mgr.get_job.return_value = 'mock_plugin'
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.undefined)
 
-        response = self._post_upload('guard-plugundef', setup)
+        def setup(mgr):
+            mgr.get_job.return_value = "mock_plugin"
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.undefined)
+
+        response = self._post_upload("guard-plugundef", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('undefined', response.json['message'])
+        self.assertIn("undefined", response.json["message"])
 
     def test_noop_skips_guard_for_fslink(self):
         """Upload guard does not apply for fslink (upload is a no-op)."""
-        self.app.config['STORAGE_ENV'] = 'fslink'
+        self.app.config["STORAGE_ENV"] = "fslink"
 
-        data = {'jid': 'guard-fslink', 'job_output_path': 'foo/output'}
+        data = {"jid": "guard-fslink", "job_output_path": "foo/output"}
         with self.app.test_request_context():
-            url = url_for('api.uploadjoblist')
+            url = url_for("api.uploadjoblist")
         response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['message'],
-                         'uploadSkipped')
+        self.assertEqual(response.json["compute"]["message"], "uploadSkipped")
 
 
 class TestDeleteJobSiblingGuard(NewResourcesTestBase):
     """Safeguard: delete job requires all sibling jobs (copy, plugin,
-    upload) to be in a terminal state or not exist."""
+    upload) to be in a terminal state or not exist.
+    """
 
     def _post_delete(self, job_id, mgr_setup):
         # Ensure key dir exists (delete skips if missing)
-        key_dir = os.path.join(self.tmpdir, 'key-' + job_id)
+        key_dir = os.path.join(self.tmpdir, "key-" + job_id)
         os.makedirs(key_dir, exist_ok=True)
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
 
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
-        with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
-            response = self.client.post(url, data=data,
-                                        headers=self.headers)
+            response = self.client.post(url, data=data, headers=self.headers)
         return response
 
     def test_rejected_when_copy_running(self):
         """409 when copy job is still running."""
-        def setup(mgr):
-            mgr.get_job.return_value = 'mock_copy'
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started)
 
-        response = self._post_delete('guard-delcopy', setup)
+        def setup(mgr):
+            mgr.get_job.return_value = "mock_copy"
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.started)
+
+        response = self._post_delete("guard-delcopy", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('copy', response.json['message'])
-        self.assertIn('started', response.json['message'])
+        self.assertIn("copy", response.json["message"])
+        self.assertIn("started", response.json["message"])
 
     def test_rejected_when_copy_not_started(self):
         """409 when copy job hasn't started yet."""
-        def setup(mgr):
-            mgr.get_job.return_value = 'mock_copy'
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.notStarted)
 
-        response = self._post_delete('guard-delcopyns', setup)
+        def setup(mgr):
+            mgr.get_job.return_value = "mock_copy"
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
+
+        response = self._post_delete("guard-delcopyns", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('copy', response.json['message'])
-        self.assertIn('notStarted', response.json['message'])
+        self.assertIn("copy", response.json["message"])
+        self.assertIn("notStarted", response.json["message"])
 
     def test_rejected_when_plugin_running(self):
         """409 when plugin job is still running."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,       # copy guard: not found → pass
-                'mock_plugin',   # plugin guard
+                not_found,  # copy guard: not found → pass
+                "mock_plugin",  # plugin guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.started)
 
-        response = self._post_delete('guard-delplug', setup)
+        response = self._post_delete("guard-delplug", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('plugin', response.json['message'])
+        self.assertIn("plugin", response.json["message"])
 
     def test_rejected_when_plugin_not_started(self):
         """409 when plugin job hasn't started yet."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,       # copy guard: not found → pass
-                'mock_plugin',   # plugin guard
+                not_found,  # copy guard: not found → pass
+                "mock_plugin",  # plugin guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.notStarted)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
 
-        response = self._post_delete('guard-delplugns', setup)
+        response = self._post_delete("guard-delplugns", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('plugin', response.json['message'])
+        self.assertIn("plugin", response.json["message"])
 
     def test_rejected_when_upload_running(self):
         """409 when upload job is still running."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                not_found,       # copy guard: not found → pass
-                not_found,       # plugin guard: not found → pass
-                'mock_upload',   # upload guard
+                not_found,  # copy guard: not found → pass
+                not_found,  # plugin guard: not found → pass
+                "mock_upload",  # upload guard
             ]
-            mgr.get_job_info.return_value = _make_job_info(
-                JobStatus.started)
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.started)
 
-        response = self._post_delete('guard-delupload', setup)
+        response = self._post_delete("guard-delupload", setup)
         self.assertEqual(response.status_code, 409)
-        self.assertIn('upload', response.json['message'])
+        self.assertIn("upload", response.json["message"])
 
     def test_allowed_when_all_siblings_terminal(self):
         """201 when all sibling jobs are in terminal states."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
         del_info = _make_job_info(JobStatus.notStarted)
 
         def setup(mgr):
             mgr.get_job.side_effect = [
-                'mock_copy',     # copy guard: finishedSuccessfully
-                'mock_plugin',   # plugin guard: finishedWithError
-                'mock_upload',   # upload guard: undefined
-                not_found,       # idempotency: not found
+                "mock_copy",  # copy guard: finishedSuccessfully
+                "mock_plugin",  # plugin guard: finishedWithError
+                "mock_upload",  # upload guard: undefined
+                not_found,  # idempotency: not found
             ]
             mgr.get_job_info.side_effect = [
                 _make_job_info(JobStatus.finishedSuccessfully),
@@ -1706,14 +1719,14 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
                 _make_job_info(JobStatus.undefined),
                 del_info,  # schedule response
             ]
-            mgr.schedule_job.return_value = 'mock_del_job'
+            mgr.schedule_job.return_value = "mock_del_job"
 
-        response = self._post_delete('guard-delok', setup)
+        response = self._post_delete("guard-delok", setup)
         self.assertEqual(response.status_code, 201)
 
     def test_allowed_when_no_sibling_jobs(self):
         """201 when no sibling jobs exist at all."""
-        not_found = ManagerException('not found', status_code=404)
+        not_found = ManagerException("not found", status_code=404)
         del_info = _make_job_info(JobStatus.notStarted)
 
         def setup(mgr):
@@ -1723,30 +1736,30 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
                 not_found,  # upload guard
                 not_found,  # idempotency
             ]
-            mgr.schedule_job.return_value = 'mock_del_job'
+            mgr.schedule_job.return_value = "mock_del_job"
             mgr.get_job_info.return_value = del_info
 
-        response = self._post_delete('guard-delnone', setup)
+        response = self._post_delete("guard-delnone", setup)
         self.assertEqual(response.status_code, 201)
 
     def test_noop_skips_guard_when_no_key_dir(self):
         """Delete skips all guards if key directory doesn't exist."""
-        job_id = 'guard-nodir'
+        job_id = "guard-nodir"
         # Do NOT create key dir
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
 
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['message'],
-                         'deleteSkipped')
+        self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
 
 
 # ---------------------------------------------------------------------------
 # End-to-end kubernetes_pvc volume mount tests
 # ---------------------------------------------------------------------------
+
 
 class TestKubernetesPvcSubPathE2E(TestCase):
     """End-to-end regression tests for FNNDSC/pfcon#162.
@@ -1764,6 +1777,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         from datetime import datetime
         from kubernetes import client as k_client
         from kubernetes.client.rest import ApiException
+
         self._k_client = k_client
         self._ApiException = ApiException
         self._datetime = datetime
@@ -1774,42 +1788,45 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         # Patch kubernetes API for the lifetime of the test so importing
         # KubernetesManager and instantiating it does not require a cluster.
         patch_targets = (
-            'pfcon.compute.kubernetesmgr.k_config.load_incluster_config',
-            'pfcon.compute.kubernetesmgr.k_client.CoreV1Api',
-            'pfcon.compute.kubernetesmgr.k_client.BatchV1Api',
+            "pfcon.compute.kubernetesmgr.k_config.load_incluster_config",
+            "pfcon.compute.kubernetesmgr.k_client.CoreV1Api",
+            "pfcon.compute.kubernetesmgr.k_client.BatchV1Api",
         )
         self._k_patches = [mock.patch(t) for t in patch_targets]
-        (self._mock_k_config,
-         self._mock_core_api,
-         self._mock_batch_api) = [p.start() for p in self._k_patches]
+        (self._mock_k_config, self._mock_core_api, self._mock_batch_api) = [
+            p.start() for p in self._k_patches
+        ]
         for p in self._k_patches:
             self.addCleanup(p.stop)
 
         env_patch = {
-            'APPLICATION_MODE': 'dev',
-            'CONTAINER_ENV': 'kubernetes',
-            'COMPUTE_VOLUME_TYPE': 'kubernetes_pvc',
-            'VOLUME_NAME': 'storebase-pvc',
-            'JOB_NAMESPACE': 'test-ns',
-            'STOREBASE_MOUNT': self.tmpdir,
+            "APPLICATION_MODE": "dev",
+            "CONTAINER_ENV": "kubernetes",
+            "COMPUTE_VOLUME_TYPE": "kubernetes_pvc",
+            "VOLUME_NAME": "storebase-pvc",
+            "JOB_NAMESPACE": "test-ns",
+            "STOREBASE_MOUNT": self.tmpdir,
         }
         with mock.patch.dict(os.environ, env_patch):
-            self.app = create_app({
-                'PFCON_INNETWORK': True,
-                'STORAGE_ENV': 'fslink',
-                'PFCON_OP_IMAGE': 'ghcr.io/fnndsc/pfconopjob:test',
-            })
+            self.app = create_app(
+                {
+                    "PFCON_INNETWORK": True,
+                    "STORAGE_ENV": "fslink",
+                    "PFCON_OP_IMAGE": "ghcr.io/fnndsc/pfconopjob:test",
+                }
+            )
 
         self.client = self.app.test_client()
         with self.app.test_request_context():
-            url = url_for('api.auth')
+            url = url_for("api.auth")
             creds = {
-                'pfcon_user': self.app.config.get('PFCON_USER'),
-                'pfcon_password': self.app.config.get('PFCON_PASSWORD'),
+                "pfcon_user": self.app.config.get("PFCON_USER"),
+                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
             }
-            r = self.client.post(url, data=json.dumps(creds),
-                                 content_type='application/json')
-            self.headers = {'Authorization': 'Bearer ' + r.json['token']}
+            r = self.client.post(
+                url, data=json.dumps(creds), content_type="application/json"
+            )
+            self.headers = {"Authorization": "Bearer " + r.json["token"]}
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -1817,15 +1834,19 @@ class TestKubernetesPvcSubPathE2E(TestCase):
 
     def _finished_v1job(self, name):
         """Build a real V1Job in finishedSuccessfully state. Used so
-        get_job_info() can read status off it without further mocking."""
+        get_job_info() can read status off it without further mocking.
+        """
         return self._k_client.V1Job(
             metadata=self._k_client.V1ObjectMeta(name=name),
             spec=self._k_client.V1JobSpec(
                 template=self._k_client.V1PodTemplateSpec(
                     spec=self._k_client.V1PodSpec(
-                        restart_policy='Never',
-                        containers=[self._k_client.V1Container(
-                            name=name, image='img', command=['cmd'])],
+                        restart_policy="Never",
+                        containers=[
+                            self._k_client.V1Container(
+                                name=name, image="img", command=["cmd"]
+                            )
+                        ],
                     ),
                 ),
             ),
@@ -1852,6 +1873,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         def _create(body, namespace):
             body.status = k_client.V1JobStatus()
             return body
+
         batch_client.create_namespaced_job.side_effect = _create
         self._mock_batch_api.return_value = batch_client
 
@@ -1862,7 +1884,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         return batch_client
 
     def _captured_v1job(self, batch_client):
-        return batch_client.create_namespaced_job.call_args.kwargs['body']
+        return batch_client.create_namespaced_job.call_args.kwargs["body"]
 
     def _mount_by_path(self, v1job, path):
         for m in v1job.spec.template.spec.containers[0].volume_mounts:
@@ -1871,147 +1893,163 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         return None
 
     def test_copy_job_kubernetes_pvc_sub_path(self):
-        """fslink + kubernetes_pvc copy job: output mount must have
+        """Fslink + kubernetes_pvc copy job: output mount must have
         sub_path=key-<jid>, input mount must mount the PVC root
-        (sub_path=None)."""
-        not_found = self._ApiException(status=404, reason='Not Found')
+        (sub_path=None).
+        """
+        not_found = self._ApiException(status=404, reason="Not Found")
         batch_client = self._setup_batch_api([not_found])  # idempotency check
 
-        job_id = 'k8s-copy-1'
+        job_id = "k8s-copy-1"
         data = {
-            'jid': job_id,
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
         response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         v1job = self._captured_v1job(batch_client)
 
-        out = self._mount_by_path(v1job, '/share/outgoing')
+        out = self._mount_by_path(v1job, "/share/outgoing")
         self.assertIsNotNone(out)
-        self.assertEqual(out.sub_path, 'key-' + job_id,
-                         'copy worker output mount must have sub_path=key-<jid>')
-        self.assertEqual(out.name, 'storebase')
+        self.assertEqual(
+            out.sub_path,
+            "key-" + job_id,
+            "copy worker output mount must have sub_path=key-<jid>",
+        )
+        self.assertEqual(out.name, "storebase")
 
-        in_ = self._mount_by_path(v1job, '/share/incoming')
-        self.assertIsNotNone(in_, 'fslink copy needs an input mount')
-        self.assertIsNone(in_.sub_path,
-                          'fslink copy input mount must be PVC root')
+        in_ = self._mount_by_path(v1job, "/share/incoming")
+        self.assertIsNotNone(in_, "fslink copy needs an input mount")
+        self.assertIsNone(in_.sub_path, "fslink copy input mount must be PVC root")
 
     def test_delete_job_kubernetes_pvc_sub_path(self):
-        """delete job: output mount must have sub_path=key-<jid> and there
-        must be no input mount."""
-        not_found = self._ApiException(status=404, reason='Not Found')
+        """Delete job: output mount must have sub_path=key-<jid> and there
+        must be no input mount.
+        """
+        not_found = self._ApiException(status=404, reason="Not Found")
         # 4 read_namespaced_job calls: copy/plugin/upload sibling guards,
         # then idempotency. All return 404.
         batch_client = self._setup_batch_api([not_found] * 4)
 
-        job_id = 'k8s-del-1'
+        job_id = "k8s-del-1"
         # Delete is skipped if key dir doesn't exist
-        os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'incoming'),
-                    exist_ok=True)
+        os.makedirs(
+            os.path.join(self.tmpdir, "key-" + job_id, "incoming"), exist_ok=True
+        )
 
-        data = {'jid': job_id}
+        data = {"jid": job_id}
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
+            url = url_for("api.deletejoblist")
         response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         v1job = self._captured_v1job(batch_client)
 
-        out = self._mount_by_path(v1job, '/share/outgoing')
+        out = self._mount_by_path(v1job, "/share/outgoing")
         self.assertIsNotNone(out)
-        self.assertEqual(out.sub_path, 'key-' + job_id)
-        self.assertIsNone(self._mount_by_path(v1job, '/share/incoming'),
-                          'delete worker must not have an input mount')
+        self.assertEqual(out.sub_path, "key-" + job_id)
+        self.assertIsNone(
+            self._mount_by_path(v1job, "/share/incoming"),
+            "delete worker must not have an input mount",
+        )
 
     def test_upload_job_kubernetes_pvc_sub_path(self):
-        """swift + kubernetes_pvc upload job: output mount must have
-        sub_path=key-<jid> and there must be no input mount."""
+        """Swift + kubernetes_pvc upload job: output mount must have
+        sub_path=key-<jid> and there must be no input mount.
+        """
         # Swap to swift for this test (upload is a no-op for fslink).
-        self.app.config['STORAGE_ENV'] = 'swift'
-        self.app.config['SWIFT_CONNECTION_PARAMS'] = {
-            'user': 'u', 'key': 'k',
-            'authurl': 'http://swift:8080/auth/v1.0',
+        self.app.config["STORAGE_ENV"] = "swift"
+        self.app.config["SWIFT_CONNECTION_PARAMS"] = {
+            "user": "u",
+            "key": "k",
+            "authurl": "http://swift:8080/auth/v1.0",
         }
-        self.app.config['SWIFT_CONTAINER_NAME'] = 'users'
+        self.app.config["SWIFT_CONTAINER_NAME"] = "users"
 
         try:
-            not_found = self._ApiException(status=404, reason='Not Found')
-            job_id = 'k8s-upload-1'
+            not_found = self._ApiException(status=404, reason="Not Found")
+            job_id = "k8s-upload-1"
             # upload first reads the plugin job (must exist + finished),
             # then reads the upload job for idempotency (404 = schedule fresh).
-            batch_client = self._setup_batch_api([
-                self._finished_v1job(job_id),
-                not_found,
-            ])
+            batch_client = self._setup_batch_api(
+                [
+                    self._finished_v1job(job_id),
+                    not_found,
+                ]
+            )
 
-            os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id),
-                        exist_ok=True)
+            os.makedirs(os.path.join(self.tmpdir, "key-" + job_id), exist_ok=True)
 
-            data = {'jid': job_id, 'job_output_path': 'foo/output'}
+            data = {"jid": job_id, "job_output_path": "foo/output"}
             with self.app.test_request_context():
-                url = url_for('api.uploadjoblist')
+                url = url_for("api.uploadjoblist")
             response = self.client.post(url, data=data, headers=self.headers)
 
             self.assertEqual(response.status_code, 201)
             v1job = self._captured_v1job(batch_client)
 
-            out = self._mount_by_path(v1job, '/share/outgoing')
+            out = self._mount_by_path(v1job, "/share/outgoing")
             self.assertIsNotNone(out)
-            self.assertEqual(out.sub_path, 'key-' + job_id)
-            self.assertIsNone(self._mount_by_path(v1job, '/share/incoming'),
-                              'upload worker must not have an input mount')
+            self.assertEqual(out.sub_path, "key-" + job_id)
+            self.assertIsNone(
+                self._mount_by_path(v1job, "/share/incoming"),
+                "upload worker must not have an input mount",
+            )
         finally:
-            self.app.config['STORAGE_ENV'] = 'fslink'
+            self.app.config["STORAGE_ENV"] = "fslink"
 
     def test_plugin_job_kubernetes_pvc_sub_path(self):
-        """fslink plugin job: input mount must point to key-<jid>/incoming
-        and output mount must point to the user-supplied output_dir."""
-        not_found = self._ApiException(status=404, reason='Not Found')
-        job_id = 'k8s-plugin-1'
+        """Fslink plugin job: input mount must point to key-<jid>/incoming
+        and output mount must point to the user-supplied output_dir.
+        """
+        not_found = self._ApiException(status=404, reason="Not Found")
+        job_id = "k8s-plugin-1"
         # plugin POST reads: idempotency (404), then the copy guard
         # (must exist + finished).
-        batch_client = self._setup_batch_api([
-            not_found,
-            self._finished_v1job(job_id + '-copy'),
-        ])
+        batch_client = self._setup_batch_api(
+            [
+                not_found,
+                self._finished_v1job(job_id + "-copy"),
+            ]
+        )
 
         # Pretend the copy already ran
-        os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'incoming'),
-                    exist_ok=True)
+        os.makedirs(
+            os.path.join(self.tmpdir, "key-" + job_id, "incoming"), exist_ok=True
+        )
 
         data = {
-            'jid': job_id,
-            'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-            'args': ['--dir', '/share/incoming'],
-            'auid': 'cube',
-            'number_of_workers': '1',
-            'cpu_limit': '1000',
-            'memory_limit': '200',
-            'gpu_limit': '0',
-            'image': 'fnndsc/pl-simplefsapp',
-            'type': 'fs',
-            'input_dirs': ['home/foo/feed/input'],
-            'output_dir': 'home/foo/feed/output',
+            "jid": job_id,
+            "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+            "args": ["--dir", "/share/incoming"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
         }
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
         response = self.client.post(url, data=data, headers=self.headers)
 
         self.assertEqual(response.status_code, 201)
         v1job = self._captured_v1job(batch_client)
 
-        in_ = self._mount_by_path(v1job, '/share/incoming')
+        in_ = self._mount_by_path(v1job, "/share/incoming")
         self.assertIsNotNone(in_)
-        self.assertEqual(in_.sub_path, 'key-' + job_id + '/incoming')
+        self.assertEqual(in_.sub_path, "key-" + job_id + "/incoming")
 
-        out = self._mount_by_path(v1job, '/share/outgoing')
+        out = self._mount_by_path(v1job, "/share/outgoing")
         self.assertIsNotNone(out)
-        self.assertEqual(out.sub_path, 'home/foo/feed/output')
+        self.assertEqual(out.sub_path, "home/foo/feed/output")
 
 
 class TestConfigValidation(TestCase):
@@ -2027,81 +2065,103 @@ class TestConfigValidation(TestCase):
 
     def _create_app(self, env):
         env_patch = {
-            'APPLICATION_MODE': 'dev',
-            'STOREBASE_MOUNT': self.tmpdir,
+            "APPLICATION_MODE": "dev",
+            "STOREBASE_MOUNT": self.tmpdir,
         }
         env_patch.update(env)
         # Tests set COMPUTE_VOLUME_TYPE explicitly when they want it set;
         # ensure a value inherited from the parent shell doesn't leak in
         # for tests that want it unset.
-        keys_to_clear = ('COMPUTE_VOLUME_TYPE', 'CONTAINER_ENV', 'VOLUME_NAME',
-                         'JOB_NAMESPACE', 'STOREBASE')
-        saved = {k: os.environ.pop(k) for k in keys_to_clear
-                 if k in os.environ and k not in env_patch}
+        keys_to_clear = (
+            "COMPUTE_VOLUME_TYPE",
+            "CONTAINER_ENV",
+            "VOLUME_NAME",
+            "JOB_NAMESPACE",
+            "STOREBASE",
+        )
+        saved = {
+            k: os.environ.pop(k)
+            for k in keys_to_clear
+            if k in os.environ and k not in env_patch
+        }
         try:
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                return create_app({
-                    'PFCON_INNETWORK': True,
-                    'STORAGE_ENV': 'fslink',
-                    'PFCON_OP_IMAGE': 'img:test',
-                })
+                return create_app(
+                    {
+                        "PFCON_INNETWORK": True,
+                        "STORAGE_ENV": "fslink",
+                        "PFCON_OP_IMAGE": "img:test",
+                    }
+                )
         finally:
             os.environ.update(saved)
 
     def test_kubernetes_without_volume_name_raises(self):
         """CONTAINER_ENV=kubernetes auto-defaults COMPUTE_VOLUME_TYPE to
         kubernetes_pvc, but VOLUME_NAME is still required and its absence
-        must crash startup with a clear message."""
+        must crash startup with a clear message.
+        """
         with self.assertRaises(ValueError) as cm:
-            self._create_app({'CONTAINER_ENV': 'kubernetes'})
+            self._create_app({"CONTAINER_ENV": "kubernetes"})
         msg = str(cm.exception)
-        self.assertIn('VOLUME_NAME', msg)
-        self.assertIn('kubernetes_pvc', msg)
+        self.assertIn("VOLUME_NAME", msg)
+        self.assertIn("kubernetes_pvc", msg)
 
     def test_kubernetes_defaults_to_kubernetes_pvc(self):
         """CONTAINER_ENV=kubernetes alone (no COMPUTE_VOLUME_TYPE) must
-        default to kubernetes_pvc once VOLUME_NAME is supplied."""
-        app = self._create_app({
-            'CONTAINER_ENV': 'kubernetes',
-            'VOLUME_NAME': 'storebase-pvc',
-            'JOB_NAMESPACE': 'test-ns',
-        })
-        self.assertEqual(app.config['COMPUTE_VOLUME_TYPE'], 'kubernetes_pvc')
+        default to kubernetes_pvc once VOLUME_NAME is supplied.
+        """
+        app = self._create_app(
+            {
+                "CONTAINER_ENV": "kubernetes",
+                "VOLUME_NAME": "storebase-pvc",
+                "JOB_NAMESPACE": "test-ns",
+            }
+        )
+        self.assertEqual(app.config["COMPUTE_VOLUME_TYPE"], "kubernetes_pvc")
 
     def test_kubernetes_with_host_volume_type_raises(self):
-        """kubernetes + host is invalid (host bind mounts don't apply)."""
+        """Kubernetes + host is invalid (host bind mounts don't apply)."""
         with self.assertRaises(ValueError):
-            self._create_app({
-                'CONTAINER_ENV': 'kubernetes',
-                'COMPUTE_VOLUME_TYPE': 'host',
-            })
+            self._create_app(
+                {
+                    "CONTAINER_ENV": "kubernetes",
+                    "COMPUTE_VOLUME_TYPE": "host",
+                }
+            )
 
     def test_kubernetes_with_kubernetes_pvc_ok(self):
         """The correct config combo must start cleanly."""
-        app = self._create_app({
-            'CONTAINER_ENV': 'kubernetes',
-            'COMPUTE_VOLUME_TYPE': 'kubernetes_pvc',
-            'VOLUME_NAME': 'storebase-pvc',
-            'JOB_NAMESPACE': 'test-ns',
-        })
-        self.assertEqual(app.config['COMPUTE_VOLUME_TYPE'], 'kubernetes_pvc')
+        app = self._create_app(
+            {
+                "CONTAINER_ENV": "kubernetes",
+                "COMPUTE_VOLUME_TYPE": "kubernetes_pvc",
+                "VOLUME_NAME": "storebase-pvc",
+                "JOB_NAMESPACE": "test-ns",
+            }
+        )
+        self.assertEqual(app.config["COMPUTE_VOLUME_TYPE"], "kubernetes_pvc")
 
     def test_swarm_with_pvc_volume_type_raises(self):
-        """swarm must reject kubernetes_pvc."""
+        """Swarm must reject kubernetes_pvc."""
         with self.assertRaises(ValueError):
-            self._create_app({
-                'CONTAINER_ENV': 'swarm',
-                'COMPUTE_VOLUME_TYPE': 'kubernetes_pvc',
-            })
+            self._create_app(
+                {
+                    "CONTAINER_ENV": "swarm",
+                    "COMPUTE_VOLUME_TYPE": "kubernetes_pvc",
+                }
+            )
 
     def test_docker_with_host_ok(self):
-        """docker + COMPUTE_VOLUME_TYPE=host is a valid combination."""
-        app = self._create_app({
-            'CONTAINER_ENV': 'docker',
-            'COMPUTE_VOLUME_TYPE': 'host',
-            'STOREBASE': self.tmpdir,
-        })
-        self.assertEqual(app.config['COMPUTE_VOLUME_TYPE'], 'host')
+        """Docker + COMPUTE_VOLUME_TYPE=host is a valid combination."""
+        app = self._create_app(
+            {
+                "CONTAINER_ENV": "docker",
+                "COMPUTE_VOLUME_TYPE": "host",
+                "STOREBASE": self.tmpdir,
+            }
+        )
+        self.assertEqual(app.config["COMPUTE_VOLUME_TYPE"], "host")
 
 
 # ---------------------------------------------------------------------------
@@ -2110,9 +2170,9 @@ class TestConfigValidation(TestCase):
 # (TestPluginJobFileFsLinkSanitizationFailure).
 # ---------------------------------------------------------------------------
 
+
 class TestPluginJobFileWrappersNonFslink(NewResourcesTestBase):
-    """
-    PluginJobFile.get() wraps its storage call in
+    """PluginJobFile.get() wraps its storage call in
     try/except HTTPException: raise / except Exception -> abort(500) for
     every storage backend. Verify the swift, s3, and zipfile
     (out-of-network) wrappers fire by mocking the storage class to
@@ -2131,44 +2191,44 @@ class TestPluginJobFileWrappersNonFslink(NewResourcesTestBase):
         return restore
 
     def test_swift_get_output_metadata_failure_returns_500(self):
-        job_id = 'wrapper-swift-1'
-        os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'outgoing'))
+        job_id = "wrapper-swift-1"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id, "outgoing"))
 
-        restore = self._set_config(STORAGE_ENV='swift')
+        restore = self._set_config(STORAGE_ENV="swift")
         try:
             with self.app.test_request_context():
-                url = url_for('api.pluginjobfile', job_id=job_id)
+                url = url_for("api.pluginjobfile", job_id=job_id)
 
             mock_storage = mock.MagicMock()
-            mock_storage.get_output_metadata.side_effect = OSError('boom')
-            with mock.patch('pfcon.resources.SwiftStorage',
-                            return_value=mock_storage):
+            mock_storage.get_output_metadata.side_effect = OSError("boom")
+            with mock.patch("pfcon.resources.SwiftStorage", return_value=mock_storage):
                 response = self.client.get(
                     url,
-                    query_string={'job_output_path': 'some/path'},
-                    headers=self.headers)
+                    query_string={"job_output_path": "some/path"},
+                    headers=self.headers,
+                )
 
             self.assertEqual(response.status_code, 500)
         finally:
             restore()
 
     def test_s3_get_output_metadata_failure_returns_500(self):
-        job_id = 'wrapper-s3-1'
-        os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'outgoing'))
+        job_id = "wrapper-s3-1"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id, "outgoing"))
 
-        restore = self._set_config(STORAGE_ENV='s3')
+        restore = self._set_config(STORAGE_ENV="s3")
         try:
             with self.app.test_request_context():
-                url = url_for('api.pluginjobfile', job_id=job_id)
+                url = url_for("api.pluginjobfile", job_id=job_id)
 
             mock_storage = mock.MagicMock()
-            mock_storage.get_output_metadata.side_effect = OSError('boom')
-            with mock.patch('pfcon.resources.S3Storage',
-                            return_value=mock_storage):
+            mock_storage.get_output_metadata.side_effect = OSError("boom")
+            with mock.patch("pfcon.resources.S3Storage", return_value=mock_storage):
                 response = self.client.get(
                     url,
-                    query_string={'job_output_path': 'some/path'},
-                    headers=self.headers)
+                    query_string={"job_output_path": "some/path"},
+                    headers=self.headers,
+                )
 
             self.assertEqual(response.status_code, 500)
         finally:
@@ -2178,19 +2238,19 @@ class TestPluginJobFileWrappersNonFslink(NewResourcesTestBase):
         # Out-of-network zipfile path: PFCON_INNETWORK=False,
         # STORAGE_ENV='zipfile'. The job key dir must exist or the
         # handler short-circuits with 404 before reaching the wrapper.
-        job_id = 'wrapper-zipfile-1'
-        os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'outgoing'))
+        job_id = "wrapper-zipfile-1"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id, "outgoing"))
 
-        restore = self._set_config(PFCON_INNETWORK=False,
-                                   STORAGE_ENV='zipfile')
+        restore = self._set_config(PFCON_INNETWORK=False, STORAGE_ENV="zipfile")
         try:
             with self.app.test_request_context():
-                url = url_for('api.pluginjobfile', job_id=job_id)
+                url = url_for("api.pluginjobfile", job_id=job_id)
 
             mock_storage = mock.MagicMock()
-            mock_storage.get_data.side_effect = OSError('boom')
-            with mock.patch('pfcon.resources.ZipFileStorage',
-                            return_value=mock_storage):
+            mock_storage.get_data.side_effect = OSError("boom")
+            with mock.patch(
+                "pfcon.resources.ZipFileStorage", return_value=mock_storage
+            ):
                 response = self.client.get(url, headers=self.headers)
 
             self.assertEqual(response.status_code, 500)

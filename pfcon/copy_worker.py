@@ -1,5 +1,4 @@
-"""
-Standalone worker script that runs inside a container to perform
+"""Standalone worker script that runs inside a container to perform
 asynchronous file operations for fslink and swift storage modes.
 
 Subcommands:
@@ -33,102 +32,105 @@ from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.delete_worker import do_delete
 
 
-logging.basicConfig(level=logging.INFO,
-                    format='[%(asctime)s] [%(levelname)s] %(message)s')
+logging.basicConfig(
+    level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
+)
 logger = logging.getLogger(__name__)
 
 
 def _get_swift_config():
     """Build a Swift config dict from environment variables."""
     return {
-        'SWIFT_CONTAINER_NAME': os.environ['SWIFT_CONTAINER_NAME'],
-        'SWIFT_CONNECTION_PARAMS': {
-            'user': os.environ['SWIFT_USERNAME'],
-            'key': os.environ['SWIFT_KEY'],
-            'authurl': os.environ['SWIFT_AUTH_URL'],
-        }
+        "SWIFT_CONTAINER_NAME": os.environ["SWIFT_CONTAINER_NAME"],
+        "SWIFT_CONNECTION_PARAMS": {
+            "user": os.environ["SWIFT_USERNAME"],
+            "key": os.environ["SWIFT_KEY"],
+            "authurl": os.environ["SWIFT_AUTH_URL"],
+        },
     }
 
 
 def _get_s3_config():
     """Build an S3 config dict from environment variables."""
     return {
-        'S3_BUCKET_NAME': os.environ['S3_BUCKET_NAME'],
-        'S3_CONNECTION_PARAMS': {
-            'endpoint_url': os.environ['S3_ENDPOINT_URL'],
-            'access_key': os.environ['S3_ACCESS_KEY'],
-            'secret_key': os.environ['S3_SECRET_KEY'],
-            'region_name': os.environ.get('S3_REGION_NAME', 'us-east-1'),
-        }
+        "S3_BUCKET_NAME": os.environ["S3_BUCKET_NAME"],
+        "S3_CONNECTION_PARAMS": {
+            "endpoint_url": os.environ["S3_ENDPOINT_URL"],
+            "access_key": os.environ["S3_ACCESS_KEY"],
+            "secret_key": os.environ["S3_SECRET_KEY"],
+            "region_name": os.environ.get("S3_REGION_NAME", "us-east-1"),
+        },
     }
 
 
 def do_copy(key_dir):
     """Fetch input files into the storebase key directory."""
-    params_file = os.path.join(key_dir, 'job_params.json')
+    params_file = os.path.join(key_dir, "job_params.json")
 
     with open(params_file) as f:
         params = json.load(f)
 
-    job_id = params['jid']
-    input_dirs = params['input_dirs']
-    storage_env = params['storage_env']
-    job_output_path = params['output_dir'].strip('/')
+    job_id = params["jid"]
+    input_dirs = params["input_dirs"]
+    storage_env = params["storage_env"]
+    job_output_path = params["output_dir"].strip("/")
 
-    incoming_dir = os.path.join(key_dir, 'incoming')
+    incoming_dir = os.path.join(key_dir, "incoming")
     os.makedirs(incoming_dir, exist_ok=True)
 
-    logger.info(f'Starting file fetch ({storage_env}) for job {job_id}')
+    logger.info(f"Starting file fetch ({storage_env}) for job {job_id}")
 
-    if storage_env == 'fslink':
-        config = {'STOREBASE_MOUNT': '/share/incoming'}
+    if storage_env == "fslink":
+        config = {"STOREBASE_MOUNT": "/share/incoming"}
         storage = FSLinkStorage(config)
-        d_info = storage.store_data(job_id, incoming_dir, input_dirs,
-                                    job_output_path=job_output_path)
-    elif storage_env == 'swift':
+        d_info = storage.store_data(
+            job_id, incoming_dir, input_dirs, job_output_path=job_output_path
+        )
+    elif storage_env == "swift":
         from pfcon.storage.swift_storage import SwiftStorage
 
         config = _get_swift_config()
         storage = SwiftStorage(config)
-        d_info = storage.store_data(job_id, incoming_dir, input_dirs,
-                                    job_output_path=job_output_path)
+        d_info = storage.store_data(
+            job_id, incoming_dir, input_dirs, job_output_path=job_output_path
+        )
 
-        outgoing_dir = os.path.join(key_dir, 'outgoing')
+        outgoing_dir = os.path.join(key_dir, "outgoing")
         os.makedirs(outgoing_dir, exist_ok=True)
-    elif storage_env == 's3':
+    elif storage_env == "s3":
         from pfcon.storage.s3_storage import S3Storage
 
         config = _get_s3_config()
         storage = S3Storage(config)
-        d_info = storage.store_data(job_id, incoming_dir, input_dirs,
-                                    job_output_path=job_output_path)
+        d_info = storage.store_data(
+            job_id, incoming_dir, input_dirs, job_output_path=job_output_path
+        )
 
-        outgoing_dir = os.path.join(key_dir, 'outgoing')
+        outgoing_dir = os.path.join(key_dir, "outgoing")
         os.makedirs(outgoing_dir, exist_ok=True)
     else:
-        logger.error(f'Unsupported storage_env: {storage_env}')
+        logger.error(f"Unsupported storage_env: {storage_env}")
         sys.exit(1)
 
-    logger.info(f'File fetch completed for job {job_id}: {d_info}')
+    logger.info(f"File fetch completed for job {job_id}: {d_info}")
 
 
 def do_upload(key_dir):
     """Upload output files from the storebase key directory to object storage."""
-    params_file = os.path.join(key_dir, 'upload_params.json')
+    params_file = os.path.join(key_dir, "upload_params.json")
 
     with open(params_file) as f:
         params = json.load(f)
 
-    job_id = params['jid']
-    job_output_path = params['job_output_path']
-    storage_env = params.get('storage_env', 'swift')
+    job_id = params["jid"]
+    job_output_path = params["job_output_path"]
+    storage_env = params.get("storage_env", "swift")
 
-    outgoing_dir = os.path.join(key_dir, 'outgoing')
+    outgoing_dir = os.path.join(key_dir, "outgoing")
 
-    logger.info(f'Starting {storage_env} upload for job {job_id} to '
-                f'{job_output_path}')
+    logger.info(f"Starting {storage_env} upload for job {job_id} to {job_output_path}")
 
-    if storage_env == 's3':
+    if storage_env == "s3":
         from pfcon.storage.s3_storage import S3Storage
 
         config = _get_s3_config()
@@ -141,39 +143,38 @@ def do_upload(key_dir):
 
     storage.upload_data(job_id, outgoing_dir, job_output_path=job_output_path)
 
-    logger.info(f'{storage_env} upload completed for job {job_id}')
+    logger.info(f"{storage_env} upload completed for job {job_id}")
 
 
 def main():
     args = sys.argv[1:]
 
     if not args:
-        print(f'Usage: {sys.argv[0]} [copy|upload] <key_dir>', file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [copy|upload] <key_dir>", file=sys.stderr)
         sys.exit(1)
 
     # If first arg is a subcommand, use it; otherwise default to 'copy'
-    if args[0] in ('copy', 'upload', 'delete'):
+    if args[0] in ("copy", "upload", "delete"):
         subcommand = args[0]
         if len(args) < 2:
-            print(f'Usage: {sys.argv[0]} {subcommand} <key_dir>',
-                  file=sys.stderr)
+            print(f"Usage: {sys.argv[0]} {subcommand} <key_dir>", file=sys.stderr)
             sys.exit(1)
         key_dir = args[1]
     else:
-        subcommand = 'copy'
+        subcommand = "copy"
         key_dir = args[0]
 
-    if subcommand == 'copy':
+    if subcommand == "copy":
         try:
             do_copy(key_dir)
         except Exception:
-            logger.exception(f'Copy worker failed for {key_dir}')
+            logger.exception(f"Copy worker failed for {key_dir}")
             sys.exit(1)
-    elif subcommand == 'upload':
+    elif subcommand == "upload":
         do_upload(key_dir)
-    elif subcommand == 'delete':
+    elif subcommand == "delete":
         do_delete(key_dir)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

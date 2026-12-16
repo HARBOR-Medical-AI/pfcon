@@ -5,16 +5,16 @@ from pfcon.compute.container_user import ContainerUser
 
 
 @pytest.mark.parametrize(
-    'value, expected',
+    "value, expected",
     [
         (None, ContainerUser(uid=None, gid=None)),
-        ('', ContainerUser(uid=None, gid=None)),
-        (':', ContainerUser(uid=None, gid=None)),
-        ('1000:', ContainerUser(uid=1000, gid=None)),
-        ('1000-1234:', ContainerUser(uid=(1000, 1234), gid=None)),
-        ('1000-1234:5678', ContainerUser(uid=(1000, 1234), gid=5678)),
-        ('1000-1234:5678-12345', ContainerUser(uid=(1000, 1234), gid=(5678,12345))),
-    ]
+        ("", ContainerUser(uid=None, gid=None)),
+        (":", ContainerUser(uid=None, gid=None)),
+        ("1000:", ContainerUser(uid=1000, gid=None)),
+        ("1000-1234:", ContainerUser(uid=(1000, 1234), gid=None)),
+        ("1000-1234:5678", ContainerUser(uid=(1000, 1234), gid=5678)),
+        ("1000-1234:5678-12345", ContainerUser(uid=(1000, 1234), gid=(5678, 12345))),
+    ],
 )
 def test_parse_container_user(value: str, expected: ContainerUser):
     assert ContainerUser.parse(value) == expected

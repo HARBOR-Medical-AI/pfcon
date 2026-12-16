@@ -157,7 +157,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
 
     def test_logs_come_back_verbatim(self):
         """A log that looks like JSON stays text, and an OOM kill follows it. The pods
-        are those of the job, and the log is its tail."""
+        are those of the job, and the log is its tail.
+        """
         self.server.route("GET", JOB_PATH, 200, job({"failed": 1}))
         oom_killed = {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
         self.server.route("GET", "/pods?", 200, pod("Failed", oom_killed))

@@ -1,4 +1,3 @@
-
 from abc import ABC, abstractmethod
 from typing import Generic, TypeVar, NewType, Optional, TypedDict, AnyStr, List
 from dataclasses import dataclass
@@ -7,26 +6,26 @@ from enum import Enum
 
 class ManagerException(Exception):
     def __init__(self, msg, **kwargs):
-        self.status_code = kwargs.get('status_code')
+        self.status_code = kwargs.get("status_code")
         super().__init__(msg)
 
 
 class JobStatus(Enum):
-    notStarted = 'notStarted'
-    started = 'started'
-    finishedSuccessfully = 'finishedSuccessfully'
-    finishedWithError = 'finishedWithError'
-    undefined = 'undefined'
+    notStarted = "notStarted"
+    started = "started"
+    finishedSuccessfully = "finishedSuccessfully"
+    finishedWithError = "finishedWithError"
+    undefined = "undefined"
 
 
-JobName = NewType('JobName', str)
+JobName = NewType("JobName", str)
 """An identifying string which ``pfcon`` can be queried for to retrieve a submitted job."""
-Image = NewType('Image', str)
+Image = NewType("Image", str)
 """An OCI container image tag, e.g. ``docker.io/fnndsc/pl-simpledsapp:2.0.1``"""
-TimeStamp = NewType('TimeStamp', str)
+TimeStamp = NewType("TimeStamp", str)
 """A time and date in ISO format."""
 
-J = TypeVar('J')
+J = TypeVar("J")
 """
 ``J`` is an object representing a job. Its real type depends
 on what is returned by the client library for the specific backend.
@@ -97,8 +96,7 @@ class MountsDict(TypedDict):
 
 
 class AbstractManager(ABC, Generic[J]):
-    """
-    An ``AbstractManager`` is an API to a service which can schedule
+    """An ``AbstractManager`` is an API to a service which can schedule
     (and eventually run) *ChRIS* plugin instances, and maintains persistent
     information about previously scheduled plugin instances.
     """
@@ -115,8 +113,7 @@ class AbstractManager(ABC, Generic[J]):
         self.config = config_dict
 
     def translate_labels(self, labels: Optional[dict]) -> dict:
-        """
-        Translate a dict of semantic labels (e.g. ``{'job_type': 'plugin'}``)
+        """Translate a dict of semantic labels (e.g. ``{'job_type': 'plugin'}``)
         into the concrete label keys for this backend. Unknown keys are
         passed through unchanged.
         """
@@ -125,14 +122,20 @@ class AbstractManager(ABC, Generic[J]):
         return {self.LABEL_KEYS.get(k, k): v for k, v in labels.items()}
 
     @abstractmethod
-    def schedule_job(self, image: Image, command: List[str], name: JobName,
-                     resources_dict: ResourcesDict, env: List[str],
-                     uid: Optional[int], gid: Optional[int],
-                     mounts_dict: MountsDict,
-                     extra_labels: Optional[dict] = None,
-                     networks: Optional[List[str]] = None) -> J:
-        """
-        Schedule a new job and return the job object.
+    def schedule_job(
+        self,
+        image: Image,
+        command: List[str],
+        name: JobName,
+        resources_dict: ResourcesDict,
+        env: List[str],
+        uid: Optional[int],
+        gid: Optional[int],
+        mounts_dict: MountsDict,
+        extra_labels: Optional[dict] = None,
+        networks: Optional[List[str]] = None,
+    ) -> J:
+        """Schedule a new job and return the job object.
 
         :param networks: names of the networks the job joins before it starts, so that
                          its first request can reach the services on them. Docker and
@@ -143,15 +146,12 @@ class AbstractManager(ABC, Generic[J]):
 
     @abstractmethod
     def get_job(self, name: JobName) -> J:
-        """
-        Get a previously scheduled job object.
-        """
+        """Get a previously scheduled job object."""
         ...
 
     @abstractmethod
     def get_job_logs(self, job: J, tail: int) -> AnyStr:
-        """
-        Get the logs (combined stdout+stdin) from a previously scheduled job object.
+        """Get the logs (combined stdout+stdin) from a previously scheduled job object.
 
         :param job: the job which to get the logs for
         :param tail: how many bytes to read from the end of the logs.
@@ -160,14 +160,10 @@ class AbstractManager(ABC, Generic[J]):
 
     @abstractmethod
     def get_job_info(self, job: J) -> JobInfo:
-        """
-        Get the job's info dictionary for a previously scheduled job object.
-        """
+        """Get the job's info dictionary for a previously scheduled job object."""
         ...
 
     @abstractmethod
     def remove_job(self, job: J):
-        """
-        Remove a previously scheduled job.
-        """
+        """Remove a previously scheduled job."""
         ...

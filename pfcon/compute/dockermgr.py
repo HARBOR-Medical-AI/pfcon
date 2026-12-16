@@ -1,4 +1,3 @@
-
 import logging
 import shlex
 from typing import List, Optional, AnyStr
@@ -8,74 +7,93 @@ from docker.types import DeviceRequest
 from docker.models.containers import Container
 import docker
 
-from .abstractmgr import (AbstractManager, Image, JobName, ResourcesDict,
-                          MountsDict, JobInfo, TimeStamp, ManagerException, JobStatus)
+from .abstractmgr import (
+    AbstractManager,
+    Image,
+    JobName,
+    ResourcesDict,
+    MountsDict,
+    JobInfo,
+    TimeStamp,
+    ManagerException,
+    JobStatus,
+)
 
 
 logger = logging.getLogger(__name__)
 
 
 class DockerManager(AbstractManager[Container]):
-    """
-    Interface between pfcon and Docker Engine or Podman API.
-    """
+    """Interface between pfcon and Docker Engine or Podman API."""
 
-    LABEL_KEYS = {'job_type': 'org.chrisproject.job_type'}
+    LABEL_KEYS = {"job_type": "org.chrisproject.job_type"}
 
     def __init__(self, config_dict=None, docker_client: DockerClient = None):
         super().__init__(config_dict)
 
         # these should be part of the AbstractManager.schedule_job signature,
         # but I'm putting it here to keep the PR diff small
-        self.job_labels = config_dict.get('JOB_LABELS')
-        self.ignore_limits = config_dict.get('IGNORE_LIMITS')
+        self.job_labels = config_dict.get("JOB_LABELS")
+        self.ignore_limits = config_dict.get("IGNORE_LIMITS")
 
         if docker_client is not None:
             self.__docker = docker_client
         else:
             self.__docker = docker.from_env()
 
-    def schedule_job(self, image: Image, command: List[str], name: JobName,
-                     resources_dict: ResourcesDict, env: List[str], uid: Optional[int],
-                     gid: Optional[int], mounts_dict: MountsDict,
-                     extra_labels: Optional[dict] = None,
-                     networks: Optional[List[str]] = None) -> Container:
+    def schedule_job(
+        self,
+        image: Image,
+        command: List[str],
+        name: JobName,
+        resources_dict: ResourcesDict,
+        env: List[str],
+        uid: Optional[int],
+        gid: Optional[int],
+        mounts_dict: MountsDict,
+        extra_labels: Optional[dict] = None,
+        networks: Optional[List[str]] = None,
+    ) -> Container:
 
-        if resources_dict['number_of_workers'] != 1:
+        if resources_dict["number_of_workers"] != 1:
             raise ManagerException(
-                'Compute environment only supports number_of_workers=1, '
-                'got number_of_workers=' + str(resources_dict['number_of_workers']),
-                status_code=400
+                "Compute environment only supports number_of_workers=1, "
+                "got number_of_workers=" + str(resources_dict["number_of_workers"]),
+                status_code=400,
             )
 
         vol = {
-            mounts_dict['outputdir_source']: {'bind': mounts_dict['outputdir_target'],
-                                              'mode': 'rw'},
+            mounts_dict["outputdir_source"]: {
+                "bind": mounts_dict["outputdir_target"],
+                "mode": "rw",
+            },
         }
-        if mounts_dict['inputdir_source']:  # None or '' => no input mount
-            vol[mounts_dict['inputdir_source']] = {
-                'bind': mounts_dict['inputdir_target'], 'mode': 'ro'}
-        volumes = {'volumes': vol}
+        if mounts_dict["inputdir_source"]:  # None or '' => no input mount
+            vol[mounts_dict["inputdir_source"]] = {
+                "bind": mounts_dict["inputdir_target"],
+                "mode": "ro",
+            }
+        volumes = {"volumes": vol}
 
         limits = {}
         if not self.ignore_limits:
-            limits['nano_cpus'] = int(resources_dict['cpu_limit'] * 1e6)
-            limits['mem_reservation'] = resources_dict['memory_limit'] * 1024 * 1024
+            limits["nano_cpus"] = int(resources_dict["cpu_limit"] * 1e6)
+            limits["mem_reservation"] = resources_dict["memory_limit"] * 1024 * 1024
 
-        if resources_dict['gpu_limit'] > 0:
-            limits['device_requests'] = [
-                DeviceRequest(count=resources_dict['gpu_limit'], capabilities=[['gpu']])
+        if resources_dict["gpu_limit"] > 0:
+            limits["device_requests"] = [
+                DeviceRequest(count=resources_dict["gpu_limit"], capabilities=[["gpu"]])
             ]
 
         user_spec = {}
         if uid is not None:
-            user_spec['user'] = uid
+            user_spec["user"] = uid
         if gid is not None:
-            user_spec['group_add'] = [gid]
+            user_spec["group_add"] = [gid]
 
         shm_size = {}
-        if (s := self.config.get('SHM_SIZE')) is not None:
-            shm_size['shm_size'] = s.as_mb()
+        if (s := self.config.get("SHM_SIZE")) is not None:
+            shm_size["shm_size"] = s.as_mb()
 
         labels = {**self.job_labels, **self.translate_labels(extra_labels)}
 
@@ -87,14 +105,14 @@ class DockerManager(AbstractManager[Container]):
             command=command,
             name=name,
             environment=env,
-            restart_policy = {'Name': 'no', 'MaximumRetryCount': 0},
+            restart_policy={"Name": "no", "MaximumRetryCount": 0},
             detach=True,
             labels=labels,
             network=first_network,
             **limits,
             **user_spec,
             **shm_size,
-            **volumes
+            **volumes,
         )
         try:
             for network in other_networks:
@@ -102,8 +120,9 @@ class DockerManager(AbstractManager[Container]):
             job.start()
         except docker.errors.APIError as e:
             self._remove_unstarted(job)
-            raise ManagerException(f'Could not start job {name}: {e}',
-                                   status_code=500) from e
+            raise ManagerException(
+                f"Could not start job {name}: {e}", status_code=500
+            ) from e
         except Exception:
             self._remove_unstarted(job)
             raise
@@ -111,20 +130,19 @@ class DockerManager(AbstractManager[Container]):
 
     @staticmethod
     def _remove_unstarted(job: Container) -> None:
-        """
-        Remove a job that could not start: left behind, it would block its
+        """Remove a job that could not start: left behind, it would block its
         rescheduling. A failure here is logged, so that it does not hide the
         cause.
         """
         try:
             job.remove(force=True)
         except docker.errors.APIError as e:
-            logger.warning('Could not remove job %s, which did not start: %s',
-                           job.name, e)
+            logger.warning(
+                "Could not remove job %s, which did not start: %s", job.name, e
+            )
 
     def _create_container(self, image: Image, **kwargs) -> Container:
-        """
-        Create a container, pulling its image if it is missing, as
+        """Create a container, pulling its image if it is missing, as
         ``containers.run`` does.
         """
         try:
@@ -145,11 +163,11 @@ class DockerManager(AbstractManager[Container]):
     def get_job_info(self, job: Container) -> JobInfo:
         return JobInfo(
             name=JobName(job.name),
-            image=Image(job.attrs['Config']['Image']),
-            cmd=shlex.join(job.attrs['Config']['Cmd']),
+            image=Image(job.attrs["Config"]["Image"]),
+            cmd=shlex.join(job.attrs["Config"]["Cmd"]),
             timestamp=_get_timestamp_from(job),
-            message=job.attrs['State']['Status'],
-            status=_get_status_from(job)
+            message=job.attrs["State"]["Status"],
+            status=_get_status_from(job),
         )
 
     def remove_job(self, job: Container):
@@ -157,23 +175,23 @@ class DockerManager(AbstractManager[Container]):
 
 
 def _get_timestamp_from(c: Container) -> TimeStamp:
-    state = c.attrs['State']
-    if state['FinishedAt'] != '0001-01-01T00:00:00Z':
-        return state['FinishedAt']
-    return state['StartedAt']
+    state = c.attrs["State"]
+    if state["FinishedAt"] != "0001-01-01T00:00:00Z":
+        return state["FinishedAt"]
+    return state["StartedAt"]
 
 
 def _get_status_from(c: Container) -> JobStatus:
     # see https://docs.docker.com/engine/api/v1.42/#tag/Container/operation/ContainerInspect
-    state = c.attrs['State']
-    if state['Running'] or state['Paused']:
+    state = c.attrs["State"]
+    if state["Running"] or state["Paused"]:
         return JobStatus.started
-    if state['Status'] == 'created':
+    if state["Status"] == "created":
         return JobStatus.notStarted
-    if state['OOMKilled'] or state['Dead']:
+    if state["OOMKilled"] or state["Dead"]:
         return JobStatus.finishedWithError
-    if state['Status'] == 'exited':
-        if state['ExitCode'] == 0:
+    if state["Status"] == "exited":
+        if state["ExitCode"] == 0:
             return JobStatus.finishedSuccessfully
         return JobStatus.finishedWithError
     return JobStatus.undefined

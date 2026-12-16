@@ -1,7 +1,7 @@
-"""
-Kubernetes cluster manager module that provides functionality to schedule jobs as well
+"""Kubernetes cluster manager module that provides functionality to schedule jobs as well
 as manage their state in the cluster.
 """
+
 import json
 from typing import AnyStr, Optional
 import logging
@@ -13,8 +13,14 @@ from kubernetes.client.models.v1_job import V1Job
 from kubernetes.client.models.v1_local_object_reference import V1LocalObjectReference
 from kubernetes.client.rest import ApiException
 
-from .abstractmgr import (AbstractManager, ManagerException, JobInfo, JobStatus,
-                          TimeStamp, JobName)
+from .abstractmgr import (
+    AbstractManager,
+    ManagerException,
+    JobInfo,
+    JobStatus,
+    TimeStamp,
+    JobName,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -25,8 +31,7 @@ def str_to_v1_local_object_reference(image_pull_secret: str):
 
 
 class KubernetesManager(AbstractManager[V1Job]):
-
-    LABEL_KEYS = {'job_type': 'chrisproject.org/job-type'}
+    LABEL_KEYS = {"job_type": "chrisproject.org/job-type"}
 
     def __init__(self, config_dict=None):
         super().__init__(config_dict)
@@ -35,22 +40,39 @@ class KubernetesManager(AbstractManager[V1Job]):
         self.kube_client = k_client.CoreV1Api()
         self.kube_v1_batch_client = k_client.BatchV1Api()
 
-    def schedule_job(self, image, command, name, resources_dict, env, uid, gid,
-                     mounts_dict, extra_labels=None, networks=None) -> V1Job:
-        """
-        Schedule a new job and return the job object. ``networks`` is ignored: the
+    def schedule_job(
+        self,
+        image,
+        command,
+        name,
+        resources_dict,
+        env,
+        uid,
+        gid,
+        mounts_dict,
+        extra_labels=None,
+        networks=None,
+    ) -> V1Job:
+        """Schedule a new job and return the job object. ``networks`` is ignored: the
         job's pod shares the cluster's network.
         """
-        job_instance = self.create_job(image, command, name, resources_dict, env, uid,
-                                       gid, mounts_dict, extra_labels=extra_labels)
+        job_instance = self.create_job(
+            image,
+            command,
+            name,
+            resources_dict,
+            env,
+            uid,
+            gid,
+            mounts_dict,
+            extra_labels=extra_labels,
+        )
         job = self.submit_job(job_instance)
         return job
 
     def get_job(self, name) -> V1Job:
-        """
-        Get a previously scheduled job object.
-        """
-        job_namespace = self.config.get('JOB_NAMESPACE')
+        """Get a previously scheduled job object."""
+        job_namespace = self.config.get("JOB_NAMESPACE")
         try:
             job = self.kube_v1_batch_client.read_namespaced_job(name, job_namespace)
         except ApiException as e:
@@ -61,7 +83,7 @@ class KubernetesManager(AbstractManager[V1Job]):
     def get_job_logs(self, job: V1Job, tail: int) -> AnyStr:
         # TODO: Think of a better way to abstract out logs in case of multiple pods running parallelly
 
-        logs = ''
+        logs = ""
         pods = self.get_job_pods(job.metadata.name)
         for pod_item in pods.items:
             pod_name = pod_item.metadata.name
@@ -71,8 +93,8 @@ class KubernetesManager(AbstractManager[V1Job]):
             # and return immediately.
             term_reason = self.__get_termination_reason(pod_item)
             if term_reason is not None:
-                if term_reason != 'Completed':
-                    logs += f'\n{term_reason}'
+                if term_reason != "Completed":
+                    logs += f"\n{term_reason}"
                 return logs
         return logs
 
@@ -86,11 +108,9 @@ class KubernetesManager(AbstractManager[V1Job]):
         return termination.reason
 
     def get_job_info(self, job) -> JobInfo:
-        """
-        Get the job's info dictionary for a previously scheduled job object.
-        """
+        """Get the job's info dictionary for a previously scheduled job object."""
         status = JobStatus.notStarted
-        message = 'task not available yet'
+        message = "task not available yet"
         conditions = job.status.conditions
         failed = job.status.failed
         succeeded = job.status.succeeded
@@ -99,56 +119,67 @@ class KubernetesManager(AbstractManager[V1Job]):
         if not (conditions is None and failed is None and succeeded is None):
             if conditions:
                 for condition in conditions:
-                    if condition.type == 'Failed' and condition.status == 'True':
+                    if condition.type == "Failed" and condition.status == "True":
                         message = condition.message
                         status = JobStatus.finishedWithError
                         break
         if status == JobStatus.notStarted:
             if completion_time and succeeded:
-                message = 'finished'
+                message = "finished"
                 status = JobStatus.finishedSuccessfully
             elif job.status.active:
-                message = 'running'
+                message = "running"
                 status = JobStatus.started
             else:
                 if job.status.active is None and failed is None and succeeded is None:
                     # job status is being polled while pod is finishing up, or idk. just a strange bug.
                     # https://github.com/FNNDSC/pman/issues/225
-                    logger.warning(f'job status is all None: {job.to_dict()}')
-                    message = 'job is finishing, job.status is None'
+                    logger.warning(f"job status is all None: {job.to_dict()}")
+                    message = "job is finishing, job.status is None"
                     status = JobStatus.started
                 else:
-                    message = 'inactive'
+                    message = "inactive"
                     status = JobStatus.undefined
-                    logger.warning(f'cannot figure out info: job={job.to_dict()}, status={job.status.to_dict()}')
+                    logger.warning(
+                        f"cannot figure out info: job={job.to_dict()}, status={job.status.to_dict()}"
+                    )
 
         return JobInfo(
             name=JobName(job.metadata.name),
             image=job.spec.template.spec.containers[0].image,
-            cmd=' '.join(job.spec.template.spec.containers[0].command),
-            timestamp=TimeStamp(completion_time.isoformat() if completion_time is not None else ''),
+            cmd=" ".join(job.spec.template.spec.containers[0].command),
+            timestamp=TimeStamp(
+                completion_time.isoformat() if completion_time is not None else ""
+            ),
             message=message,
-            status=status
+            status=status,
         )
 
     def remove_job(self, job):
-        """
-        Remove a previously scheduled job.
-        """
-        job_namespace = self.config.get('JOB_NAMESPACE')
-        body = k_client.V1DeleteOptions(propagation_policy='Background')
-        self.kube_v1_batch_client.delete_namespaced_job(job.metadata.name, body=body,
-                                                        namespace=job_namespace)
+        """Remove a previously scheduled job."""
+        job_namespace = self.config.get("JOB_NAMESPACE")
+        body = k_client.V1DeleteOptions(propagation_policy="Background")
+        self.kube_v1_batch_client.delete_namespaced_job(
+            job.metadata.name, body=body, namespace=job_namespace
+        )
 
-    def create_job(self, image, command, name, resources_dict, env_l, uid, gid,
-                   mounts_dict, extra_labels=None) -> V1Job:
-        """
-        Create and return a new job instance.
-        """
-        number_of_workers = resources_dict.get('number_of_workers')
-        cpu_limit = str(resources_dict.get('cpu_limit')) + 'm'
-        memory_limit = str(resources_dict.get('memory_limit')) + 'Mi'
-        gpu_limit = resources_dict.get('gpu_limit')
+    def create_job(
+        self,
+        image,
+        command,
+        name,
+        resources_dict,
+        env_l,
+        uid,
+        gid,
+        mounts_dict,
+        extra_labels=None,
+    ) -> V1Job:
+        """Create and return a new job instance."""
+        number_of_workers = resources_dict.get("number_of_workers")
+        cpu_limit = str(resources_dict.get("cpu_limit")) + "m"
+        memory_limit = str(resources_dict.get("memory_limit")) + "Mi"
+        gpu_limit = resources_dict.get("gpu_limit")
 
         # About requests and limits:
         # https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
@@ -156,39 +187,38 @@ class KubernetesManager(AbstractManager[V1Job]):
         # > Note: If a container specifies its own memory limit, but does not specify a memory
         # > request, Kubernetes automatically assigns a memory request that matches the limit.
 
-        limits = {'memory': memory_limit, 'cpu': cpu_limit}
+        limits = {"memory": memory_limit, "cpu": cpu_limit}
 
         env = []
         for s in env_l:
-            key, val = s.split('=', 1)
+            key, val = s.split("=", 1)
             env.append(k_client.V1EnvVar(name=key, value=val))
 
         if gpu_limit > 0:
             # a string: kubernetes 37's typed models refuse an int in limits
-            limits['nvidia.com/gpu'] = str(gpu_limit)
+            limits["nvidia.com/gpu"] = str(gpu_limit)
 
         security_context = {
-            'allow_privilege_escalation': False,
-            'capabilities': k_client.V1Capabilities(drop=['ALL'])
+            "allow_privilege_escalation": False,
+            "capabilities": k_client.V1Capabilities(drop=["ALL"]),
         }
 
         if uid is not None:
-            security_context['run_as_user'] = uid
+            security_context["run_as_user"] = uid
         if gid is not None:
-            security_context['run_as_group'] = gid
+            security_context["run_as_group"] = gid
 
         pvc = k_client.V1PersistentVolumeClaimVolumeSource(
-            claim_name=self.config.get('VOLUME_NAME')
+            claim_name=self.config.get("VOLUME_NAME")
         )
         volume = k_client.V1Volume(
-            name='storebase',
+            name="storebase",
             persistent_volume_claim=pvc,
-
         )
         # A falsy outputdir_source would mount the entire PVC root over
         # /share/outgoing, exposing every job's data to this op container
         # and making op workers fail to find their per-job params files.
-        if not mounts_dict['outputdir_source']:
+        if not mounts_dict["outputdir_source"]:
             raise ManagerException(
                 f"outputdir_source must be a non-empty PVC sub_path "
                 f"(got {mounts_dict['outputdir_source']!r}); refusing to "
@@ -197,37 +227,40 @@ class KubernetesManager(AbstractManager[V1Job]):
                 status_code=500,
             )
         volume_mount_outputdir = k_client.V1VolumeMount(
-            mount_path=mounts_dict['outputdir_target'],
-            name='storebase',
-            sub_path=mounts_dict['outputdir_source'],
-            read_only=False
+            mount_path=mounts_dict["outputdir_target"],
+            name="storebase",
+            sub_path=mounts_dict["outputdir_source"],
+            read_only=False,
         )
 
         volume_mount_inputdir = None
-        if mounts_dict['inputdir_source'] is not None:
+        if mounts_dict["inputdir_source"] is not None:
             # empty string sub_path => mount the whole PVC root
-            sub_path = mounts_dict['inputdir_source'] or None
+            sub_path = mounts_dict["inputdir_source"] or None
             volume_mount_inputdir = k_client.V1VolumeMount(
-                mount_path=mounts_dict['inputdir_target'],
-                name='storebase',
+                mount_path=mounts_dict["inputdir_target"],
+                name="storebase",
                 sub_path=sub_path,
-                read_only=True
+                read_only=True,
             )
 
         dshm_volume = []
         dshm_mount = []
-        if (s := self.config.get('SHM_SIZE')) is not None:
-            dshm_volume.append(k_client.V1Volume(
-                name='dshm',
-                empty_dir=k_client.V1EmptyDirVolumeSource(
-                    medium='Memory',
-                    size_limit=s.as_mib()
+        if (s := self.config.get("SHM_SIZE")) is not None:
+            dshm_volume.append(
+                k_client.V1Volume(
+                    name="dshm",
+                    empty_dir=k_client.V1EmptyDirVolumeSource(
+                        medium="Memory", size_limit=s.as_mib()
+                    ),
                 )
-            ))
-            dshm_mount.append(k_client.V1VolumeMount(
-                mount_path='/dev/shm',
-                name='dshm',
-            ))
+            )
+            dshm_mount.append(
+                k_client.V1VolumeMount(
+                    mount_path="/dev/shm",
+                    name="dshm",
+                )
+            )
 
         container = k_client.V1Container(
             name=name,
@@ -237,30 +270,32 @@ class KubernetesManager(AbstractManager[V1Job]):
             security_context=k_client.V1SecurityContext(**security_context),
             resources=k_client.V1ResourceRequirements(limits=limits),
             volume_mounts=([volume_mount_inputdir] if volume_mount_inputdir else [])
-                          + [volume_mount_outputdir, *dshm_mount]
+            + [volume_mount_outputdir, *dshm_mount],
         )
 
         pod_template_metadata = None
-        labels_config = dict(self.config.get('JOB_LABELS') or {})
+        labels_config = dict(self.config.get("JOB_LABELS") or {})
         labels_config.update(self.translate_labels(extra_labels))
         if labels_config:
             pod_template_metadata = k_client.V1ObjectMeta(labels=labels_config)
 
-        node_selector = self.config.get('NODE_SELECTOR')
+        node_selector = self.config.get("NODE_SELECTOR")
 
         pod_spec_args = {
-            'restart_policy': 'Never',
-            'containers': [container],
-            'volumes': [volume, *dshm_volume],
+            "restart_policy": "Never",
+            "containers": [container],
+            "volumes": [volume, *dshm_volume],
         }
 
         if node_selector:
-            pod_spec_args['node_selector'] = node_selector
+            pod_spec_args["node_selector"] = node_selector
 
-        image_pull_secrets = self.config.get('IMAGE_PULL_SECRETS')
+        image_pull_secrets = self.config.get("IMAGE_PULL_SECRETS")
         if image_pull_secrets:
-            image_pull_secrets_obj = list(map(str_to_v1_local_object_reference, image_pull_secrets))
-            pod_spec_args['image_pull_secrets'] = image_pull_secrets_obj
+            image_pull_secrets_obj = list(
+                map(str_to_v1_local_object_reference, image_pull_secrets)
+            )
+            pod_spec_args["image_pull_secrets"] = image_pull_secrets_obj
 
         template = k_client.V1PodTemplateSpec(
             metadata=pod_template_metadata,
@@ -272,67 +307,65 @@ class KubernetesManager(AbstractManager[V1Job]):
             completions=number_of_workers,
             backoff_limit=0,
             ttl_seconds_after_finished=86400,  # 24h
-            active_deadline_seconds=604800,    # 1 week
-            template=template
+            active_deadline_seconds=604800,  # 1 week
+            template=template,
         )
         # instantiate the job object
         job = k_client.V1Job(
-            api_version='batch/v1',
-            kind='Job',
+            api_version="batch/v1",
+            kind="Job",
             metadata=k_client.V1ObjectMeta(name=name),
-            spec=spec)
+            spec=spec,
+        )
         return job
 
     def submit_job(self, job):
-        """
-        Submit a new job and return the job object.
-        """
-        job_namespace = self.config.get('JOB_NAMESPACE')
+        """Submit a new job and return the job object."""
+        job_namespace = self.config.get("JOB_NAMESPACE")
         try:
-            job = self.kube_v1_batch_client.create_namespaced_job(body=job,
-                                                                  namespace=job_namespace)
+            job = self.kube_v1_batch_client.create_namespaced_job(
+                body=job, namespace=job_namespace
+            )
         except ApiException as e:
             status_code = 503 if e.status == 500 else e.status
             raise ManagerException(str(e), status_code=status_code)
         return job
 
     def get_job_pods(self, name):
-        """
-        Returns all the pods created as part of job.
-        """
-        job_namespace = self.config.get('JOB_NAMESPACE')
-        return self.kube_client.list_namespaced_pod(job_namespace,
-                                                    label_selector='job-name='+name)
+        """Returns all the pods created as part of job."""
+        job_namespace = self.config.get("JOB_NAMESPACE")
+        return self.kube_client.list_namespaced_pod(
+            job_namespace, label_selector="job-name=" + name
+        )
 
     def get_pod_log(self, pod_name: str, tail: int) -> AnyStr:
-        job_namespace = self.config.get('JOB_NAMESPACE')
+        job_namespace = self.config.get("JOB_NAMESPACE")
         try:
             log = self.kube_client.read_namespaced_pod_log(
-                name=pod_name,
-                namespace=job_namespace,
-                tail_lines=tail
+                name=pod_name, namespace=job_namespace, tail_lines=tail
             )
         except ApiException as e:
             if self.__is_container_creating_error(e):
-                log = json.loads(e.body)['message']
+                log = json.loads(e.body)["message"]
             else:
-                log = 'Error: check pfcon logs.'
-                logger.error('Exception getting logs for pod="%s": %s', pod_name, str(e))
+                log = "Error: check pfcon logs."
+                logger.error(
+                    'Exception getting logs for pod="%s": %s', pod_name, str(e)
+                )
         return log
 
     @staticmethod
     def __is_container_creating_error(e: ApiException) -> bool:
         return (
             e.body is not None
-            and 'message' in str(e.body)
-            and 'ContainerCreating' in str(e.body)
+            and "message" in str(e.body)
+            and "ContainerCreating" in str(e.body)
         )
 
     def get_pod_status(self, name):
-        """
-        Get a pod's status
-        """
-        job_namespace = self.config.get('JOB_NAMESPACE')
-        status = self.kube_client.read_namespaced_pod_status(name=name,
-                                                          namespace=job_namespace)
+        """Get a pod's status"""
+        job_namespace = self.config.get("JOB_NAMESPACE")
+        status = self.kube_client.read_namespaced_pod_status(
+            name=name, namespace=job_namespace
+        )
         return status

@@ -87,7 +87,8 @@ class TestServerInfoZipFile(ZipFileResourcesTests):
 
     def make_app(self):
         """Return an app with the stack's settings, from the container's environment, so
-        that a zipfile stack that says it is in-network fails."""
+        that a zipfile stack that says it is in-network fails.
+        """
         return create_app()
 
     def test_get_returns_server_info(self):

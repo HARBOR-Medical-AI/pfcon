@@ -1,6 +1,4 @@
-"""
-Module containining the base abstract class for handling data storage.
-"""
+"""Module containining the base abstract class for handling data storage."""
 
 import logging
 import os
@@ -12,15 +10,13 @@ logger = logging.getLogger(__name__)
 
 
 class BaseStorage(abc.ABC):
-
     def __init__(self, config):
 
         self.config = config
 
     @abc.abstractmethod
     def store_data(self, job_id, job_incoming_dir, data, **kwargs):
-        """
-        Store the files/directories specified in the input data at the specified
+        """Store the files/directories specified in the input data at the specified
         local incoming directory. The data parameter and its interpretation depends on
         the concrete storage subclass.
         """
@@ -28,21 +24,17 @@ class BaseStorage(abc.ABC):
 
     @abc.abstractmethod
     def get_data(self, job_id, job_outgoing_dir, **kwargs):
-        """
-        Return the data from the local outgoing directory. The returned data and its
+        """Return the data from the local outgoing directory. The returned data and its
         interpretation depends on the concrete storage subclass.
         """
         ...
 
     def delete_data(self, job_dir):
-        """
-        Delete job data from the local storage.
-        """
+        """Delete job data from the local storage."""
         shutil.rmtree(job_dir)
 
     def process_chrislink_files(self, job_incoming_dir):
-        """
-        Rearrange the local job incoming directory tree by creating folders that trace
+        """Rearrange the local job incoming directory tree by creating folders that trace
         the source dirs pointed by ChRIS link files.
         """
         self.job_incoming_dir = job_incoming_dir
@@ -54,7 +46,7 @@ class BaseStorage(abc.ABC):
 
         linked_path_top_folders = set()
         for path in self._linked_paths:
-            linked_path_top_folders.add(path.split('/', 1)[0])
+            linked_path_top_folders.add(path.split("/", 1)[0])
 
         for folder in linked_path_top_folders:
             if folder not in self._linked_paths:
@@ -65,8 +57,7 @@ class BaseStorage(abc.ABC):
         return self._nlinks
 
     def _process_chrislink_files(self, dir):
-        """
-        Recursively expand (substitute by actual folders) and remove ChRIS link files.
+        """Recursively expand (substitute by actual folders) and remove ChRIS link files.
 
         Uses os.scandir to snapshot the directory contents before expansion so that
         directories created by copysrc are not walked again by the outer loop — they are
@@ -85,13 +76,18 @@ class BaseStorage(abc.ABC):
                 subdirs.append(entry.path)
                 continue
 
-            if not (entry.is_file(follow_symlinks=False) and entry.name.endswith('.chrislink')):
+            if not (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".chrislink")
+            ):
                 continue
 
             link_file_path = entry.path
 
-            if not any(link_file_path.startswith(p) for p in self._already_copied_src_set):  # only expand a link once
-                with open(link_file_path, 'rb') as f:
+            if not any(
+                link_file_path.startswith(p) for p in self._already_copied_src_set
+            ):  # only expand a link once
+                with open(link_file_path, "rb") as f:
                     rel_path = f.read().decode().strip()
                     abs_path = os.path.join(self.job_incoming_dir, rel_path)
 
@@ -99,7 +95,7 @@ class BaseStorage(abc.ABC):
                         rel_path = os.path.dirname(rel_path)
                         abs_path = os.path.dirname(abs_path)
 
-                    source_trace_dir = rel_path.replace('/', '_')
+                    source_trace_dir = rel_path.replace("/", "_")
                     dst_path = os.path.join(dir, source_trace_dir)
 
                     if not os.path.isdir(dst_path):  # only copy once to a dest path
@@ -128,8 +124,7 @@ class BaseStorage(abc.ABC):
 
     @staticmethod
     def copysrc(src, dst):
-        """
-        Copy src (file or directory tree) to dst.
+        """Copy src (file or directory tree) to dst.
 
         Prefers hard links over data copies: both source and destination are always
         inside job_incoming_dir (same POSIX filesystem), so os.link is O(1) instead
