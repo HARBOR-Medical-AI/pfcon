@@ -18,7 +18,7 @@ Three settings choose the stack, on the command line (`just storage=swift up`) o
 ```bash
 just check                                       # CI's Checks: format-check, lint, typecheck, scripts-test
 just format; just lint-fix                       # apply Ruff's style; apply Ruff's fixes for what lint reports
-just test-unit                                   # mocked API tests + tests/compute + tests/storage, no stack
+just test-unit                                   # every test but the integration suites, no stack
 just storage=fslink up test-integration nuke     # start the stack, run its integration suite, remove everything (no nuke if a test fails)
 just storage=swift up                            # start pfcon (+ Swift); pfcon answers at localhost:30006
 just test tests/test_resources_mocked.py::TestCopyJobList::test_get_returns_server_info   # pytest in the running pfcon
@@ -48,7 +48,7 @@ just kind-delete                                 # the Docker stack needs port 3
 
 Test suites:
 - `tests/test_resources_mocked.py` uses a mocked compute manager and a temporary storeBase. It needs no Docker daemon and is the place for most API/resource unit tests.
-- `tests/test_resources_{fslink,swift,s3,zipfile}.py` are integration tests. They schedule real containers through the running stack's compute; each builds its app with its own `STORAGE_ENV`, except zipfile's server-info test, which checks the stack's own settings. `just test-integration` picks the suite of the stack's storage mode. `filesystem` has none: it runs fslink's, which tests fslink storage.
+- `tests/test_resources_{fslink,swift,s3,zipfile}.py` are integration tests. They schedule real containers through the running stack's compute; each builds its app with its own `STORAGE_ENV`, except zipfile's server-info test, which checks the stack's own settings. `just test-integration` picks the suite of the stack's storage mode. `filesystem` has none: it runs fslink's, which tests fslink storage. Each suite carries the pytest mark `integration` (`pytestmark`, registered in `tests/conftest.py`). `just test-unit` runs every test without it, so a new test file runs there unless it is marked. A marked suite's stack-free classes, such as fslink's output-sanitization tests, run with their suite only, as before.
 - `tests/compute/` holds compute-manager unit tests. The `docker_client` and `podman_client` fixtures skip when no daemon or socket is available. `podman_client` takes the socket of `CONTAINER_HOST`, else the rootless one: `just test-unit` sets it under Podman, so the Podman tests run there and skip on Docker.
 - `tests/storage/` holds unit tests of the storage managers' requests and retries, with fake clients.
 - To run one unit test without a stack: `just dev-run python -m pytest tests/test_resources_mocked.py -k <name>`.

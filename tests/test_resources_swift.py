@@ -25,6 +25,7 @@ import json
 from unittest import TestCase
 
 import docker
+import pytest
 from flask import url_for
 
 from pfcon.app import create_app
@@ -32,6 +33,9 @@ from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.swiftmanager import SwiftManager
+
+# `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
+pytestmark = pytest.mark.integration
 
 
 class NewResourcesSwiftTests(TestCase):

@@ -99,7 +99,7 @@ Compute `docker` means the engine, whether Docker or Podman. `just unset-storage
 | `just up` | build the images, start the stack and wait until pfcon answers |
 | `just down` | stop the stack |
 | `just nuke` | `down`, then remove the stack's jobs, its volumes and its storeBase |
-| `just test-unit` | the mocked API tests, `tests/compute` and `tests/storage`, with no stack |
+| `just test-unit` | every test but the integration suites, with no stack |
 | `just test-integration` | `up`, then the integration tests of the storage mode, in the running pfcon |
 | `just test-all` | `test-unit`, then `test-integration` |
 | `just test <args>` | pytest with these arguments in the running pfcon, e.g. `just test tests/test_resources_fslink.py -k links` |
@@ -120,7 +120,9 @@ to the tests needs no rebuild: run `just test <args>` again. The op-job images h
 copy of `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run `just up`, which
 rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
 development image itself. `just test-integration` runs the integration suite of the storage
-mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. To run
+mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. The
+integration suites carry the pytest mark `integration`, and `just test-unit` runs every other
+test: a new test file runs there unless it carries the mark. To run
 one unit test without a stack, use `just dev-run python -m pytest tests/test_resources_mocked.py -k <name>`.
 
 The job containers write the storeBase (`CHRIS_REMOTE_FS/`) as root. `just nuke` removes it

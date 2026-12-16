@@ -22,11 +22,15 @@ import time
 import zipfile
 from unittest import TestCase
 
+import pytest
 from flask import url_for
 
 from pfcon.app import create_app
 from pfcon.base_resources import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
+
+# `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
+pytestmark = pytest.mark.integration
 
 # Not "undefined": pfcon reports it while Kubernetes 1.31 and later finish a job,
 # between its SuccessCriteriaMet or FailureTarget condition and its Complete or Failed

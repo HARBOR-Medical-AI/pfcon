@@ -148,16 +148,17 @@ reap-jobs: check-settings
 # pytest's cache: it writes no file. `label=disable` lets it reach the socket on an SELinux
 # host, as in docker-compose.yml. The image is built first, from the build cache when nothing
 # changed, so that the tests run on the current lock. Under Podman, CONTAINER_HOST names its
-# socket to the Podman tests of tests/compute, which skip without it.
+# socket to the Podman tests of tests/compute, which skip without it. The integration
+# suites, marked `integration`, are left out: they run in the stack (`just test-integration`).
 #
-# Run the unit tests: the mocked API tests, tests/compute and tests/storage. No stack is needed.
+# Run the unit tests: every test but the integration suites. No stack is needed.
 [group('(3) development')]
 test-unit: check-socket check-builder
     {{ build_pfcon_image }}
     {{ engine }} run --rm {{ if tty == "true" { "-t" } else { "" } }} --security-opt label=disable \
         -v {{ quote(justfile_directory() + ":/app:z") }} -w /app -e PYTHONDONTWRITEBYTECODE=1 \
         -v {{ quote(socket + ":/var/run/docker.sock") }} {{ podman_host }} {{ pfcon_image }} \
-        python -m pytest -p no:cacheprovider --color=yes tests/test_resources_mocked.py tests/compute tests/storage
+        python -m pytest -p no:cacheprovider --color=yes -m 'not integration' tests
 
 # Start pfcon, then run the integration tests of the storage mode in it: they run real jobs.
 [group('(3) development')]
