@@ -1,17 +1,9 @@
-__pycache__/
-*.egg-info/
-
-.dockerignore
-Dockerfile
-prod.Dockerfile
-.travis.yml
-.gitignore
-.github
-.git
-LICENSE
-CHRIS_REMOTE_FS
-swift_storage
-
-.pixi/
-conda-specs/
-
+# The images need only pfcon's code and its dependency files. Both Dockerfiles bind-mount
+# pyproject.toml and uv.lock; Dockerfile copies pfcon/, and opjob.Dockerfile the workers and
+# pfcon/storage.
+*
+!pfcon/
+!pyproject.toml
+!uv.lock
+**/__pycache__
+**/.DS_Store

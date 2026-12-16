@@ -1,49 +1,56 @@
 [project]
-authors = [{name = "FNNDSC", email = "dev@babyMRI.org"}]
-description = "ChRIS compute resources Process and File CONtroller"
 name = "pfcon"
-requires-python = ">= 3.11"
-version = "0.0.0+unknown"
+# Placeholder only. The version pfcon reports comes from pfcon/__version__.py, which CI
+# overwrites from the git tag.
+version = "0"
+description = "ChRIS compute resources Process and File CONtroller"
+requires-python = ">=3.13"
 
-[build-system]
-build-backend = "hatchling.build"
-requires = ["hatchling"]
+# Constraints here are lower bounds: the versions pfcon ran with when it moved to uv, raised
+# where pfcon needs newer. uv.lock holds the exact resolved versions, which is where a
+# reviewer sees the effect of a bump.
+dependencies = [
+    "flask>=3.1.3",
+    "flask-restful>=0.3.10",
+    "werkzeug>=3.1.3",  # imported by pfcon/resources.py, besides coming with flask
+    "pyjwt>=2.11",
+    "environs>=14.6",
+    "docker>=7.1",
+    "kubernetes>=37",  # returns pod logs verbatim, as tests/compute expects
+    "python-swiftclient>=4.9",
+    "boto3>=1.42.81",
+    "botocore>=1.42.81",  # imported by pfcon/storage, besides coming with boto3
+    "gunicorn>=25.1",  # the first with --no-control-socket, which the image passes
+]
 
-[tool.pixi.project]
-channels = ["conda-forge"]
-platforms = ["linux-64", "linux-aarch64", "linux-ppc64le"]
+[dependency-groups]
+# The storage clients of the op-job images, which opjob.Dockerfile installs at the versions
+# of the lock: `uv export --only-group swift` or `--only-group s3`.
+swift = ["python-swiftclient>=4.9"]
+s3 = ["boto3>=1.42.81", "botocore>=1.42.81"]
+dev = [
+    "pytest>=9.0.2",
+    "ruff>=0.17.3",  # CUBE's version, so that both projects format alike
+    "urllib3>=2.3",  # patched by tests/compute/test_kubernetesmgr_responses.py
+]
 
-[tool.pixi.pypi-dependencies]
-pfcon = { path = ".", editable = true }
+[tool.uv]
+# pfcon runs from its source folder and is never built or installed. This keeps it so if a
+# [build-system] is ever added.
+package = false
 
-[tool.pixi.feature.build.tasks]
-build = "hatch build -t wheel"
+# pfcon ships Linux images, and developers work on Linux or macOS. A universal resolution
+# would let markers for other platforms hold packages back.
+environments = [
+    "sys_platform == 'linux'",
+    "sys_platform == 'darwin'",
+]
 
-[tool.pixi.feature.prod.tasks]
-postinstall-production = "pip install --no-deps --disable-pip-version-check --no-cache-dir dist/pfcon-*.whl"
-
-[tool.pixi.dependencies]
-flask = "3.1.*"
-flask-restful = "0.3.10.*"
-requests = "2.32.*"
-python-swiftclient = "4.9.*"
-boto3 = "1.42.*"
-pyjwt = "2.11.*"
-environs = "14.6.*"
-jinja2 = "3.1.*"
-docker-py = ">=7.1.0,<8"
-python-kubernetes = ">=35.0.0,<36"
-
-[tool.pixi.feature.test.dependencies]
-pytest = "9.0.*"
-
-[tool.pixi.feature.prod.dependencies]
-pip = "*"
-gunicorn = "23.0.*"
-
-[tool.pixi.feature.build.dependencies]
-hatch = "*"
-
-[tool.pixi.environments]
-local = { features = ["test", "build"], solve-group = "default" }
-prod = { features = ["prod"], solve-group = "default" }
+# PyYAML has no wheel for linux/ppc64le, so that image builds it from its sdist. Its build
+# needs setuptools and Cython, which the lock does not cover: these pins make that build
+# reproducible. Bump them deliberately. If a lock bump makes another package build from its
+# sdist, pin its build tools here too.
+build-constraint-dependencies = [
+    "setuptools==84.2.1",
+    "cython==3.3.2",
+]
