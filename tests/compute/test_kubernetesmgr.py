@@ -165,6 +165,49 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         self.assertNotIn('org.chrisproject.job_type', labels)
         self.assertNotIn('job_type', labels)
 
+    def test_gpu_limit_is_a_string(self):
+        """A GPU job builds and serializes: since kubernetes 37, resource
+        limits take strings only, and an int raises a ValidationError."""
+        from kubernetes.client import ApiClient
+
+        mgr = self._make_manager()
+        mounts = {
+            'inputdir_source': 'key-jid-6/incoming',
+            'inputdir_target': '/share/incoming',
+            'outputdir_source': 'key-jid-6/outgoing',
+            'outputdir_target': '/share/outgoing',
+        }
+        resources = dict(self._resources(), gpu_limit=2)
+        job = mgr.create_job(
+            'img', ['python'], 'jid-6', resources, [], None, None, mounts
+        )
+        limits = job.spec.template.spec.containers[0].resources.limits
+        self.assertEqual(limits['nvidia.com/gpu'], '2')
+        body = ApiClient().sanitize_for_serialization(job)
+        self.assertEqual(
+            body['spec']['template']['spec']['containers'][0]['resources'],
+            {'limits': {'memory': '300Mi', 'cpu': '1000m',
+                        'nvidia.com/gpu': '2'}})
+
+    def test_job_labels_reach_the_pod_template(self):
+        """JOB_LABELS label the pod template, and so the Job too: the API
+        server copies a template's labels to a Job that has none."""
+        mgr = self._make_manager({'JOB_LABELS': {'org.chrisproject.pfcon_dev': 'job'}})
+        mounts = {
+            'inputdir_source': None,
+            'inputdir_target': '/share/incoming',
+            'outputdir_source': 'key-jid-7',
+            'outputdir_target': '/share/outgoing',
+        }
+        job = mgr.create_job(
+            'img', ['python'], 'jid-7-copy', self._resources(),
+            [], None, None, mounts,
+            extra_labels={'job_type': 'copy'}
+        )
+        labels = job.spec.template.metadata.labels
+        self.assertEqual(labels['org.chrisproject.pfcon_dev'], 'job')
+        self.assertEqual(labels['chrisproject.org/job-type'], 'copy')
+
 
 if __name__ == '__main__':
     unittest.main()

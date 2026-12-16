@@ -163,7 +163,8 @@ class KubernetesManager(AbstractManager[V1Job]):
             env.append(k_client.V1EnvVar(name=key, value=val))
 
         if gpu_limit > 0:
-            limits['nvidia.com/gpu'] = gpu_limit
+            # a string: kubernetes 37's typed models refuse an int in limits
+            limits['nvidia.com/gpu'] = str(gpu_limit)
 
         security_context = {
             'allow_privilege_escalation': False,
