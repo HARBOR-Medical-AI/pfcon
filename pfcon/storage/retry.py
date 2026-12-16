@@ -1,7 +1,7 @@
 """Call object storage again after an error, a few times, before giving up.
 
-SwiftManager and S3Manager wrap each request in a Retry. The op-job images copy
-pfcon/storage, so this module imports only the standard library.
+SwiftManager and S3Manager wrap each request in a Retry, but create_container's. The
+op-job images copy pfcon/storage, so this module imports only the standard library.
 """
 
 import logging

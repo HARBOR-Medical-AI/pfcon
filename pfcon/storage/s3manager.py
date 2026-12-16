@@ -1,12 +1,12 @@
 """S3-compatible storage manager module.
 
-Supports any S3-compatible backend: AWS S3, MinIO, Ceph RGW, SeaweedFS, or
-Azure Blob Storage via S3Proxy gateway.
+It supports any S3-compatible backend, such as AWS S3, MinIO or Ceph RGW. SeaweedFS
+works too, and Azure Blob Storage through an S3Proxy gateway.
 
 NOTE on boto3 >= 1.36.0 (January 2025): AWS enabled automatic CRC checksums on
-PutObject and checksum validation on GetObject by default. This breaks all
-S3-compatible services (MinIO, Ceph, S3Proxy, etc.) because their ETags are not
-MD5 hashes. We disable this via botocore.config.Config below.
+PutObject and checksum validation on GetObject by default. S3-compatible services such
+as Ceph and S3Proxy do not all support them. So the botocore.config.Config below asks
+for checksums only when an operation requires one.
 """
 
 import logging

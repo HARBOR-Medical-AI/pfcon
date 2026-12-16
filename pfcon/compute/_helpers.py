@@ -12,11 +12,7 @@ def get_storebase_from_docker(
     pfcon_selector: str,
     volume_id: str | None,
 ) -> str:
-    """Use docker (or Podman) to automatically identify a local volume to use as store base.
-
-    The volume name can be given by name. Alternatively, it can be found by trying to
-    detect the volume name automatically from pfcon.
-    """
+    """Ask Docker or Podman for the local storeBase volume: named, or else pfcon's."""
     d = docker.from_env()
 
     if volume_id is not None:
@@ -69,9 +65,7 @@ def get_pfcon_networks(pfcon_selector: str) -> list[str]:
 
 
 def get_image_from_pfcon(pfcon_selector: str) -> str:
-    """Auto-detect the pfcon container image by finding the running pfcon container
-    using its label selector and reading its image name.
-    """
+    """Return the image of the running pfcon container, found by its label selector."""
     d = docker.from_env()
     containers = d.containers.list(filters={"label": pfcon_selector})
     if not containers:

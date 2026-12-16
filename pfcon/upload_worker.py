@@ -1,5 +1,6 @@
-"""Standalone upload worker script that runs inside a container to perform the
-object storage upload operation asynchronously (Swift or S3).
+"""Standalone worker that uploads a job's output to Swift or S3, in a container.
+
+The upload is asynchronous.
 
 Usage:
     python -m pfcon.upload_worker /share/outgoing

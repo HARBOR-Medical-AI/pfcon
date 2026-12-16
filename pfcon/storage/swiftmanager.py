@@ -39,9 +39,7 @@ class SwiftManager(object):
             raise
 
     def ls(self, path: str, **kwargs: Any) -> list[str]:
-        """Return a list of objects in the swift storage with the provided path
-        as a prefix.
-        """
+        """Return the list of objects in Swift storage under the given path prefix."""
         b_full_listing = kwargs.get("full_listing", True)
         if not path:
             return []

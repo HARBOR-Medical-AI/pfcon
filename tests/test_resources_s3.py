@@ -1,7 +1,8 @@
-"""Integration tests for the client-managed job resources in S3 storage mode.
-Requires a running Docker daemon and MinIO (S3-compatible) service.
+"""Integration tests of the client-managed job resources in S3 storage mode.
 
-Tests the full lifecycle:
+They need MinIO, an S3-compatible service. They schedule real containers through the
+running pfcon's compute: Docker, Podman or Kubernetes. They test the whole lifecycle::
+
   POST /copyjobs/    -> schedule copy container (fetches from S3)
   GET  /copyjobs/id/ -> poll copy status until finished
   POST /pluginjobs/  -> schedule plugin container
@@ -333,8 +334,9 @@ class TestUploadIdempotencyS3(NewResourcesS3Tests):
     """Test upload idempotency with real S3."""
 
     def test_upload_idempotent_no_duplicate(self):
-        """Calling POST /uploadjobs/ twice should not schedule a second
-        container if the first one is still running or succeeded.
+        """POST /uploadjobs/ twice schedules one container.
+
+        The second POST schedules no other while the first one runs or succeeded.
         """
         job_id = "new-s3-idemp-1"
         key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
@@ -443,9 +445,10 @@ class TestCopyJobListS3(NewResourcesS3Tests):
         self.assertIn("s3_endpoint_url", response.json)
 
     def test_copy_job_starts_on_pfcon_networks(self):
-        """On Docker and Podman, the copy job is created on pfcon's networks
-        and on no other. Started first and connected after, it could make its
-        first request to S3 before it joined them, and fail.
+        """On Docker and Podman, the copy job is created on pfcon's networks only.
+
+        Started first and connected after, it could make its first request to S3
+        before it joined them, and fail.
         """
         if self.container_env != "docker":
             self.skipTest("a Kubernetes job's pod shares the cluster's network")

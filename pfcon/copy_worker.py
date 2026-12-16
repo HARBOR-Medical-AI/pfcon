@@ -1,9 +1,10 @@
-"""Standalone worker script that runs inside a container to perform
-asynchronous file operations for fslink and swift storage modes.
+"""Standalone worker that performs a job's file operations, inside a container.
+
+The operations are asynchronous, for the fslink, swift and s3 storage modes.
 
 Subcommands:
     copy   — fetch input files (default when no subcommand given)
-    upload — upload output files to Swift
+    upload — upload output files to Swift or S3
     delete — delete job data from storebase
 
 Usage:
@@ -20,7 +21,7 @@ Copy mode reads job parameters from /share/outgoing/job_params.json,
 fetches input files into /share/outgoing/incoming/, and exits 0 on success.
 
 Upload mode reads parameters from /share/outgoing/upload_params.json,
-uploads output files from /share/outgoing/outgoing/ to Swift, and exits 0.
+uploads output files from /share/outgoing/outgoing/ to Swift or S3, and exits 0.
 """
 
 import json

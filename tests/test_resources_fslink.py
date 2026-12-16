@@ -1,7 +1,8 @@
-"""Integration tests for the new client-managed job resources in fslink mode.
-Requires a running Docker daemon (containers are actually scheduled).
+"""Integration tests of the client-managed job resources in fslink mode.
 
-Tests the full lifecycle:
+They schedule real containers through the running pfcon's compute: Docker, Podman or
+Kubernetes. They test the whole lifecycle::
+
   POST /copyjobs/    -> schedule copy container
   GET  /copyjobs/id/ -> poll copy status until finished
   POST /pluginjobs/  -> schedule plugin container
@@ -308,10 +309,10 @@ class TestDeleteJobNoDataFsLink(NewResourcesFsLinkTests):
 
 
 class TestFSLinkStorageGetDataSanitization(TestCase):
-    """Unit tests for FSLinkStorage.get_data() output sanitization:
-    plugin-produced .chrislink files and symlinks must be removed,
-    and any failure to remove them must propagate (treated as fatal,
-    matching CUBE's _register_output_files() behavior).
+    """Unit tests of FSLinkStorage.get_data()'s sanitization of plugin output.
+
+    It must remove the .chrislink files and symlinks that a plugin wrote. A failure to
+    remove them must propagate: it is fatal, as in CUBE's _register_output_files().
     """
 
     def setUp(self):
@@ -464,12 +465,14 @@ class TestFSLinkStorageGetDataSanitization(TestCase):
         self.assertTrue(os.path.lexists(symlink_path))
 
     def test_dirs_mutation_blocks_descent_when_followlinks_true(self):
-        # The dirs[:] mutation is the second line of defense: even with
-        # followlinks=True (a future-proofing concern), os.walk must not
-        # descend into a removed symlink. Make os.remove a no-op so the
-        # symlink stays on disk and force followlinks=True; if dirs[:]
-        # mutation were removed, os.walk would descend into the symlinked
-        # dir and `inside.txt` would leak into rel_file_paths.
+        """The dirs[:] mutation keeps the walk out of a removed symlink's directory.
+
+        It is the second line of defense, should a future change set followlinks=True:
+        os.walk must still not descend into a removed symlink. The test makes
+        os.remove a no-op, so the symlink stays on disk, and forces followlinks=True.
+        Without the dirs[:] mutation, os.walk would descend into the symlinked dir. Then
+        `inside.txt` would leak into rel_file_paths.
+        """
         target_dir = os.path.join(self.tmpdir, "secret_dir")
         os.makedirs(target_dir)
         with open(os.path.join(target_dir, "inside.txt"), "w") as f:
@@ -525,10 +528,12 @@ class TestFSLinkStorageGetDataSanitization(TestCase):
         )
 
     def test_removes_broken_symlink(self):
-        # A dangling symlink (target does not exist) lands in `files`
-        # because os.walk's is_dir(follow=True) returns False. The
-        # sanitizer must still remove it — both as defense-in-depth and
-        # because a downstream consumer could resolve the target.
+        """Remove a dangling symlink, whose target does not exist.
+
+        It lands in `files`, since os.walk's is_dir(follow=True) returns False. The
+        sanitizer must still remove it: as defense in depth, and since a downstream
+        consumer could resolve the target.
+        """
         symlink_path = os.path.join(self.outgoing_dir, "broken")
         os.symlink(os.path.join(self.tmpdir, "does_not_exist"), symlink_path)
         with open(os.path.join(self.outgoing_dir, "real.txt"), "w") as f:
@@ -542,10 +547,10 @@ class TestFSLinkStorageGetDataSanitization(TestCase):
 
 
 class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
-    """Lock in the resources.py outer wrapper: when FSLinkStorage.get_data
-    raises during output sanitization, PluginJobFile must convert the
-    exception into an HTTP 500 rather than letting it become a 200 with
-    incomplete or tainted metadata.
+    """Lock in the outer wrapper of resources.py around FSLinkStorage.get_data.
+
+    When get_data raises during output sanitization, PluginJobFile must answer an HTTP
+    500. The exception must not become a 200 with incomplete or tainted metadata.
     """
 
     def test_returns_500_when_get_data_raises(self):
@@ -577,11 +582,11 @@ class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
 
 
 class TestPluginJobFileFsLinkHTTPExceptionPassthrough(NewResourcesFsLinkTests):
-    """The abort-500 wrappers in PluginJobFile.get() must let
-    werkzeug HTTPExceptions propagate unchanged. Without an explicit
-    `except HTTPException: raise` ahead of the broad `except Exception`,
-    a future storage method that calls flask_restful.abort(404) (or
-    similar) would have its intended status silently downgraded to 500.
+    """PluginJobFile.get()'s abort-500 wrappers let werkzeug HTTPExceptions through.
+
+    They need an explicit `except HTTPException: raise` ahead of the broad `except
+    Exception`. Without it, a storage method that calls flask_restful.abort(404) or the
+    like would have its status silently downgraded to 500.
     """
 
     def test_http_exception_from_storage_propagates_unchanged(self):
@@ -607,12 +612,12 @@ class TestPluginJobFileFsLinkHTTPExceptionPassthrough(NewResourcesFsLinkTests):
 
 
 class TestCopyWorkerExitOnFailure(TestCase):
-    """Lock in the copy_worker.main() outer wrapper: when do_copy raises,
-    the worker must exit with status 1 so the compute manager records
-    finishedWithError and CUBE refuses to schedule the plugin job.
-    Also confirm the upload/delete subcommands were intentionally not
-    wrapped, so anyone who later 'fixes' them by adding the same wrapper
-    has to update this test and consciously change the contract.
+    """Lock in copy_worker.main()'s outer wrapper: a failed copy exits with status 1.
+
+    The compute manager then records finishedWithError, and CUBE refuses to schedule
+    the plugin job. The upload and delete subcommands are not wrapped, on purpose.
+    Whoever later 'fixes' them with the same wrapper must update this test. The contract
+    then changes knowingly.
     """
 
     def test_copy_subcommand_exits_1_on_exception(self):
@@ -626,11 +631,11 @@ class TestCopyWorkerExitOnFailure(TestCase):
         self.assertEqual(cm.exception.code, 1)
 
     def test_upload_subcommand_propagates_exception(self):
-        # No try/except around upload; an unhandled exception bubbles up
-        # as a plain Python error and produces a non-zero exit via the
-        # interpreter's default behavior. If anyone wraps it later,
-        # this test will fail and force the contract change to be
-        # explicit.
+        """The upload subcommand has no try/except: its exception propagates.
+
+        It bubbles up as a plain Python error, and the interpreter exits non-zero. If
+        anyone wraps it later, this test fails and makes the contract change explicit.
+        """
         with (
             mock.patch.object(cw, "do_upload", side_effect=RuntimeError("boom")),
             mock.patch("sys.argv", ["copy_worker", "upload", "/tmp/nonexistent"]),

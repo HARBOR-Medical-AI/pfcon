@@ -10,7 +10,7 @@ from .__version__ import __version__
 
 
 class Config:
-    """Base configuration"""
+    """Base configuration."""
 
     STATIC_FOLDER = "static"
     DEBUG = False
@@ -120,9 +120,8 @@ class Config:
             self.TIMELIMIT_MINUTES = env.int("TIMELIMIT_MINUTES")
 
         if self.CONTAINER_ENV == "docker":
-            # nothing needs to be done!
-            # In the above config code for swarm, docker env variables are intercepted pointlessly.
-            # To configure Docker Engine/Podman, use the standard env variables for the Docker client.
+            # Nothing to do: the Docker client reads its own environment variables, for
+            # Docker Engine or Podman. Swarm's manager reads them from this config.
             pass
 
         self.PFCON_OP_IMAGE = env("PFCON_OP_IMAGE", "ghcr.io/fnndsc/pfconopjob")
@@ -131,7 +130,7 @@ class Config:
 
 
 class DevConfig(Config):
-    """Development configuration"""
+    """Development configuration."""
 
     DEBUG = True
     TESTING = True
@@ -216,7 +215,7 @@ class DevConfig(Config):
 
 
 class ProdConfig(Config):
-    """Production configuration"""
+    """Production configuration."""
 
     def __init__(self):
         super().__init__()

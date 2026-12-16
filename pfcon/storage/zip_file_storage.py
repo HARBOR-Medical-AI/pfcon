@@ -1,5 +1,6 @@
-"""Handle zip file-based storage. This is used when pfcon is out-of-network and
-configured to receive a zip file with the data.
+"""Handle zip file-based storage.
+
+An out-of-network pfcon uses it to receive the data of a job in a zip file.
 """
 
 import logging
@@ -25,9 +26,7 @@ class ZipFileStorage(BaseStorage):
     def store_data(
         self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        """Unpack and store the files/directories in the input zip stream data at the
-        specified incoming directory.
-        """
+        """Unpack the input zip stream's files and directories into the incoming dir."""
         with zipfile.ZipFile(data, "r", zipfile.ZIP_DEFLATED) as job_zip:
             filenames = job_zip.namelist()
             nfiles = len(filenames)
@@ -46,9 +45,7 @@ class ZipFileStorage(BaseStorage):
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
-        """Create job zip file ready for transmission to a remote origin from the
-        outgoing directory.
-        """
+        """Zip the outgoing directory of a job, ready to send to a remote origin."""
         memory_zip_file = io.BytesIO()
         nfiles = 0
 

@@ -21,16 +21,17 @@ class BaseStorage(abc.ABC):
     def store_data(
         self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        """Store the files/directories specified in the input data at the specified
-        local incoming directory. The data parameter and its interpretation depends on
-        the concrete storage subclass.
+        """Store the files and directories of the input data in the incoming directory.
+
+        What the data is, and how it is read, depends on the concrete storage subclass.
         """
         ...
 
     @abc.abstractmethod
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
-        """Return the data from the local outgoing directory. The returned data and its
-        interpretation depends on the concrete storage subclass.
+        """Return the data of the local outgoing directory.
+
+        What the data is depends on the concrete storage subclass.
         """
         ...
 
@@ -39,8 +40,10 @@ class BaseStorage(abc.ABC):
         shutil.rmtree(job_dir)
 
     def process_chrislink_files(self, job_incoming_dir: str) -> int:
-        """Rearrange the local job incoming directory tree by creating folders that trace
-        the source dirs pointed by ChRIS link files.
+        """Expand the ChRIS link files of the job's incoming directory tree.
+
+        Each link file gives way to a folder named after the source dir it points to,
+        with a copy of that source. Return the number of links.
         """
         self.job_incoming_dir = job_incoming_dir
         self._linked_paths: set[str] = set()
@@ -62,12 +65,12 @@ class BaseStorage(abc.ABC):
         return self._nlinks
 
     def _process_chrislink_files(self, directory):
-        """Recursively expand (substitute by actual folders) and remove ChRIS link files.
+        """Expand ChRIS link files into the folders they point to, and remove them.
 
-        Uses os.scandir to snapshot the directory contents before expansion so that
-        directories created by copysrc are not walked again by the outer loop — they are
-        handled exclusively by the explicit recursive call on dst_path.  This eliminates
-        the double-traversal that occurred with os.walk.
+        This recurses into the directory tree. os.scandir snapshots a directory before
+        the expansion. So the outer loop skips the directories that copysrc creates:
+        only the explicit recursive call on dst_path walks them. os.walk walked them
+        twice.
         """
         try:
             with os.scandir(directory) as it:
@@ -121,7 +124,7 @@ class BaseStorage(abc.ABC):
 
     @staticmethod
     def _link_or_copy(src, dst):
-        """Hard-link src to dst; fall back to a data copy if cross-device or unsupported."""
+        """Hard-link src to dst, or copy its data if a link is cross-device or fails."""
         try:
             os.link(src, dst)
         except OSError:

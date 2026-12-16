@@ -1,7 +1,8 @@
-"""Handle filesystem-based storage. This is used when pfcon is in-network and configured
-to directly access the data from a ChRIS shared filesystem. It only assumes that the
-output (read-write) directory in the shared storage is directly mounted into the plugin
-container. Unlike the 'filesystem' storage this supports ChRIS links.
+"""Handle filesystem-based storage that follows ChRIS links.
+
+An in-network pfcon uses it to access the data of a ChRIS shared filesystem directly.
+It only assumes that the plugin container mounts the output directory of the shared
+storage, read-write. Unlike the 'filesystem' storage, it supports ChRIS links.
 """
 
 import logging
@@ -31,8 +32,9 @@ class FSLinkStorage(BaseStorage):
     def store_data(
         self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        """Copy all the files from the filesystem tree under each input folder (storage
-        prefix) in the specified data list into the specified job incoming directory.
+        """Copy the file tree of each input folder into the job's incoming directory.
+
+        The data is the list of input folders: storage prefixes of the filesystem.
         """
         self.job_id = job_id
         self.job_output_path = kwargs["job_output_path"]
@@ -76,15 +78,15 @@ class FSLinkStorage(BaseStorage):
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
-        """List the output files' relative paths from the folder specified by
-        the job_output_path keyword argument which in turn is relative to the filesystem
-        base directory (assumed to be the storebase mount directory).
-        Then create a job json object containing the job_output_path prefix and the
-        list of relative file paths.
+        """List the output files of a job, as a JSON object.
 
-        Any .chrislink files found in the outgoing directory are removed: ChRIS links
-        may only be authored by upstream CUBE, never by plugin output. In addition, any
-        symlink found in the outgoing directory is also removed.
+        The folder is the job_output_path keyword argument, relative to the filesystem's
+        base directory: the storebase mount directory. The JSON holds the
+        job_output_path prefix and the list of the files' relative paths.
+
+        Any .chrislink file found in the outgoing directory is removed: only upstream
+        CUBE may author ChRIS links, never plugin output. Any symlink found there is
+        removed too.
         """
         fs_rel_file_paths = []
         job_output_path = kwargs["job_output_path"]
@@ -95,10 +97,9 @@ class FSLinkStorage(BaseStorage):
             if rel_path == ".":
                 rel_path = ""
 
-            # symlinks to directories land in `dirs` (os.walk classifies via
-            # is_dir which follows symlinks), so the files-pass alone misses
-            # them. Sanitize dirs first and mutate the list in place so
-            # os.walk does not descend into anything we removed.
+            # os.walk puts a symlink to a directory in dirs, since is_dir follows it.
+            # The files pass alone would miss it. So dirs is cleaned first, in place,
+            # and os.walk then skips what was removed.
             kept_dirs = []
             for dirname in dirs:
                 dir_path = os.path.join(root, dirname)
@@ -138,16 +139,16 @@ class FSLinkStorage(BaseStorage):
 
     @staticmethod
     def _unlink_or_fail(path, job_id, *, entity, policy_plural):
-        """Unlink an unauthorized filesystem entry produced by a plugin and
-        re-raise OSError on failure. A non-deletable attacker-controlled
-        entry left in an output dir is a security-relevant state, so this
-        helper treats removal failure as fatal — the caller must let the
-        exception propagate so the job fails rather than reporting success
-        with a tainted output dir.
+        """Unlink an entry that a plugin may not write, re-raising OSError on failure.
 
-        `entity` is the singular noun used in the log messages (e.g.
-        '.chrislink file', 'symlink'); `policy_plural` is the noun used
-        in the policy statement (e.g. 'ChRIS links', 'symlinks').
+        An attacker's entry that cannot be deleted, left in an output dir, is a
+        security-relevant state. So a failed removal is fatal: the caller must let the
+        exception propagate. The job then fails, rather than report success with a
+        tainted output dir.
+
+        `entity` is the singular noun of the log messages, such as '.chrislink file' or
+        'symlink'. `policy_plural` is the noun of the policy statement, such as 'ChRIS
+        links' or 'symlinks'.
         """
         logger.warning(
             f"Removing unauthorized {entity} {path} from job "
@@ -168,9 +169,9 @@ class FSLinkStorage(BaseStorage):
         shutil.rmtree(job_dir)
 
     def _find_all_file_paths(self, storage_path, file_paths, visited_paths):
-        """Find all file paths under the passed storage path (prefix) by
-        recursively following ChRIS links. The resulting set of file paths is given
-        by the file_paths set argument.
+        """Find all file paths under a storage path (prefix), following ChRIS links.
+
+        The file_paths set argument collects them.
         """
         if not any(
             storage_path.startswith(p) for p in visited_paths
