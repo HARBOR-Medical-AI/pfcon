@@ -257,7 +257,7 @@ class KubernetesManager(AbstractManager[V1Job]):
             )
             dshm_mount.append(
                 k_client.V1VolumeMount(
-                    mount_path="/dev/shm",
+                    mount_path="/dev/shm",  # nosec B108 - shared memory, no temporary file
                     name="dshm",
                 )
             )

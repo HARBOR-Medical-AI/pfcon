@@ -34,7 +34,7 @@ class ContainerUser:
         if s is None or isinstance(s, int):
             return s
         lo, hi = s
-        return random.randint(lo, hi)
+        return random.randint(lo, hi)  # nosec B311 - a UID from a range, no secret
 
     @staticmethod
     def _split(config_value: Optional[str]) -> tuple[str, str]:

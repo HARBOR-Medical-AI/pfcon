@@ -2163,6 +2163,41 @@ class TestConfigValidation(TestCase):
         )
         self.assertEqual(app.config["COMPUTE_VOLUME_TYPE"], "host")
 
+    def _create_production_app(self, secret_key):
+        """Create the app with ProdConfig, whose secrets come from the environment."""
+        return self._create_app(
+            {
+                "APPLICATION_MODE": "production",
+                "SECRET_KEY": secret_key,
+                "PFCON_USER": "pfcon",
+                "PFCON_PASSWORD": "a-password",
+                "PFCON_INNETWORK": "true",
+                "STORAGE_ENV": "fslink",
+                "CONTAINER_ENV": "docker",
+                "COMPUTE_VOLUME_TYPE": "host",
+                "STOREBASE": self.tmpdir,
+            }
+        )
+
+    def test_production_refuses_an_empty_secret_key(self):
+        with self.assertRaises(ValueError) as cm:
+            self._create_production_app("")
+        self.assertIn("SECRET_KEY", str(cm.exception))
+
+    def test_production_reads_its_secret_key(self):
+        app = self._create_production_app("a-secret-key-of-32-bytes-or-more")
+        self.assertEqual(app.config["SECRET_KEY"], "a-secret-key-of-32-bytes-or-more")
+
+    def test_development_secret_key_is_long_enough_for_hs256(self):
+        app = self._create_app(
+            {
+                "CONTAINER_ENV": "docker",
+                "COMPUTE_VOLUME_TYPE": "host",
+                "STOREBASE": self.tmpdir,
+            }
+        )
+        self.assertGreaterEqual(len(app.config["SECRET_KEY"].encode()), 32)
+
 
 # ---------------------------------------------------------------------------
 # PluginJobFile abort-500 wrappers for non-fslink storage backends.

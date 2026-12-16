@@ -10,7 +10,6 @@ MD5 hashes. We disable this via botocore.config.Config below.
 """
 
 import logging
-import os
 import time
 from typing import AnyStr
 

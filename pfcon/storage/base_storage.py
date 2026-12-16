@@ -56,7 +56,7 @@ class BaseStorage(abc.ABC):
                     pass
         return self._nlinks
 
-    def _process_chrislink_files(self, dir):
+    def _process_chrislink_files(self, directory):
         """Recursively expand (substitute by actual folders) and remove ChRIS link files.
 
         Uses os.scandir to snapshot the directory contents before expansion so that
@@ -65,7 +65,7 @@ class BaseStorage(abc.ABC):
         the double-traversal that occurred with os.walk.
         """
         try:
-            with os.scandir(dir) as it:
+            with os.scandir(directory) as it:
                 entries = list(it)
         except (FileNotFoundError, NotADirectoryError):
             return
@@ -96,7 +96,7 @@ class BaseStorage(abc.ABC):
                         abs_path = os.path.dirname(abs_path)
 
                     source_trace_dir = rel_path.replace("/", "_")
-                    dst_path = os.path.join(dir, source_trace_dir)
+                    dst_path = os.path.join(directory, source_trace_dir)
 
                     if not os.path.isdir(dst_path):  # only copy once to a dest path
                         try:

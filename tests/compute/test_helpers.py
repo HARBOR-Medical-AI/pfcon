@@ -1,4 +1,3 @@
-import pytest
 from docker import DockerClient
 from docker.models.volumes import Volume
 import pfcon.compute._helpers as helpers
@@ -27,7 +26,7 @@ def test_docker_storebase_from_pfcon(docker_client):
 
 def storebase_from_pfcon_helper(d: DockerClient, storebase_mount):
     with create_volume(d) as v:
-        _pfcon = d.containers.run(
+        d.containers.run(
             image="alpine",
             command=["sleep", "100"],
             detach=True,

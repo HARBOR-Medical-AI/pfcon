@@ -177,9 +177,10 @@ class DevConfig(Config):
             }
         )
 
-        self.SECRET_KEY = "DevConfig.SECRET_KEY"
+        # RFC 7518 wants 32 bytes or more for the HMAC key of HS256
+        self.SECRET_KEY = "pfcon-development-secret-key-not-for-production"  # noqa  # nosec B105 - a development value
         self.PFCON_USER = "pfcon"
-        self.PFCON_PASSWORD = "pfcon1234"
+        self.PFCON_PASSWORD = "pfcon1234"  # noqa  # nosec B105 - a development value
 
         # EXTERNAL SERVICES
 
@@ -255,6 +256,9 @@ class ProdConfig(Config):
         # SECURITY WARNING: keep the secret key used in production secret!
         env = self.env
         self.SECRET_KEY = env("SECRET_KEY")
+        if not self.SECRET_KEY:
+            # PyJWT 2.15 refuses an empty key: every authenticated request would fail
+            raise ValueError("SECRET_KEY must not be empty: it signs pfcon's tokens")
         self.PFCON_USER = env("PFCON_USER")
         self.PFCON_PASSWORD = env("PFCON_PASSWORD")
 
