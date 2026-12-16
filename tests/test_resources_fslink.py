@@ -32,6 +32,8 @@ from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
 
+from linked_copy_jobs import LinkedFolderCopyJobs
+
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
 
@@ -87,6 +89,15 @@ class NewResourcesFsLinkTests(TestCase):
                 compute_mgr.remove_job(job)
             except ManagerException:
                 pass
+
+    def assertJobSucceeded(self, response):
+        """Assert that a job finished successfully, showing its logs if not."""
+        compute = response.json["compute"]
+        self.assertEqual(
+            compute["status"],
+            "finishedSuccessfully",
+            f"the job's logs:\n{compute.get('logs')}",
+        )
 
 
 class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
@@ -274,6 +285,21 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
             link_parent = os.path.join(self.storebase_mount, "home/bob")
             if os.path.isdir(link_parent):
                 shutil.rmtree(link_parent)
+
+
+class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
+    """Copy jobs whose input links folders named alike, in fslink mode."""
+
+    def put_file(self, path, content):
+        """Write a file of the given text at a path of the storeBase."""
+        file_path = os.path.join(self.storebase_mount, path)
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        with open(file_path, "w") as f:
+            f.write(content)
+
+    def remove_tree(self, path):
+        """Delete a folder of the storeBase."""
+        shutil.rmtree(os.path.join(self.storebase_mount, path), ignore_errors=True)
 
 
 class TestCopyJobListFsLink(NewResourcesFsLinkTests):
