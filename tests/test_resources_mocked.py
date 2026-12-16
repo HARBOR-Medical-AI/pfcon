@@ -1361,6 +1361,31 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
             self.app.config['PFCON_INNETWORK'] = True
             self.app.config['STORAGE_ENV'] = 'fslink'
 
+    def test_bad_zip_file_is_refused(self):
+        """A data_file that is not a zip gets a 400, and no job is scheduled."""
+        import io
+
+        self.app.config['PFCON_INNETWORK'] = False
+        self.app.config['STORAGE_ENV'] = 'zipfile'
+        try:
+            data = dict(self._plugin_data, jid='bad-zipfile',
+                        data_file=(io.BytesIO(b'not a zip file'), 'data.zip'))
+            with self.app.test_request_context():
+                url = url_for('api.pluginjoblist')
+            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+                mgr = MockMgr.return_value
+                mgr.get_job.side_effect = ManagerException(
+                    'not found', status_code=404)
+                response = self.client.post(
+                    url, data=data, headers=self.headers,
+                    content_type='multipart/form-data')
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('Bad zip file', response.json['message'])
+            mgr.schedule_job.assert_not_called()
+        finally:
+            self.app.config['PFCON_INNETWORK'] = True
+            self.app.config['STORAGE_ENV'] = 'fslink'
+
 
 class TestUploadJobPluginGuard(NewResourcesTestBase):
     """Safeguard: upload job requires a successfully completed plugin job
