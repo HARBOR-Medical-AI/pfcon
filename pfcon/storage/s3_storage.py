@@ -178,6 +178,10 @@ class S3Storage(BaseStorage):
                 )
                 raise
 
+            # The listing by prefix also holds siblings that start alike: x2 for x.
+            # A folder marker, an empty object whose name ends in /, is not a file.
+            l_ls = [p for p in l_ls if in_tree(p, storage_path) and not p.endswith("/")]
+
             for obj_path in l_ls:
                 if obj_path.endswith(".chrislink"):
                     try:
