@@ -28,10 +28,18 @@ dependencies = [
 # of the lock: `uv export --only-group swift` or `--only-group s3`.
 swift = ["python-swiftclient>=4.9"]
 s3 = ["boto3>=1.42.81", "botocore>=1.42.81"]
+# The checkers are at the versions of CUBE's lock, so that both projects check alike. Bump
+# one in both projects together, each in a pull request of its own.
 dev = [
     "pytest>=9.0.2",
-    "ruff>=0.17.3",  # CUBE's version, so that both projects format alike
     "urllib3>=2.3",  # patched by tests/compute/test_kubernetesmgr_responses.py
+    "ruff>=0.17.3",  # used by `just lint`, `lint-fix`, `format`, `format-check` and the edit hook
+    "mypy>=2.4.1",  # used by `just typecheck`
+    "types-docker>=7.2.0.20261204",  # docker's type hints, for `just typecheck`
+    "bandit>=1.9.4",  # used by `just lint`
+    "pylint>=4.0.8",  # used by `just lint`
+    "flake8>=7.3",  # used by `just lint` for the pyflakes Codacy's Prospector runs
+    "dodgy>=0.2.1",  # used by `just lint`, as by Codacy's Prospector
 ]
 
 [tool.uv]
@@ -54,3 +62,48 @@ build-constraint-dependencies = [
     "setuptools==84.2.1",
     "cython==3.3.2",
 ]
+
+# The docstring and comment rules of `just lint`, as in CUBE. `ruff format --isolated`
+# ignores them: the format is Ruff's default style.
+[tool.ruff.lint]
+select = ["D", "W505", "ERA001"]
+ignore = ["D1"]            # no docstring is required: that would add text
+extend-select = ["D212"]   # the summary starts on the line of the opening quotes
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 88
+
+# Bandit's settings for `just lint`, as CUBE's Codacy reads them. The tests' asserts
+# and fixture passwords are no risk.
+[tool.bandit]
+exclude_dirs = ["tests/*"]
+
+# mypy's settings for `just typecheck`, which lists every error. The tests are left out.
+# Most of pfcon is not annotated, so the bodies of unannotated functions are checked too.
+[tool.mypy]
+files = ["pfcon", "scripts"]
+exclude = ["^scripts/test_[^/]*\\.py$"]
+mypy_path = "scripts"
+explicit_package_bases = true
+check_untyped_defs = true
+# mypy --strict's flags but those that ask for annotations, or for the types that
+# untyped libraries lack
+strict_equality = true
+extra_checks = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_reexport = true
+warn_return_any = true
+disallow_untyped_decorators = true
+disallow_incomplete_defs = true
+warn_unused_configs = true
+# a method that overrides one of a base class it sees carries @override (typing)
+enable_error_code = ["ignore-without-code", "explicit-override"]
+
+# installed packages that ship no type hints: their names are Any
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*", "dodgy.*", "flask_restful.*", "swiftclient.*"]
+ignore_missing_imports = true

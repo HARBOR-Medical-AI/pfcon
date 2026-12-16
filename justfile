@@ -36,16 +36,20 @@ socket := if engine == "podman" { replace_regex(podman_info, ' .*$', '') } else 
 uid_gid := `id -u` + ":" + `id -g`
 user := if replace_regex(podman_info, '^.* ', '') == "true" { "0:0" } else { uid_gid }
 
-# This just, and this just with this run's settings, for a recipe that runs another one.
+# This just, and this just with this run's settings, for a recipe that runs another one. A
+# recipe that pipes into another one gives it no terminal: `docker run -t` refuses a pipe.
 just_cmd := quote(just_executable()) + " --justfile " + quote(justfile())
-self := just_cmd + " storage=" + quote(storage) + " compute=" + quote(compute) + " engine=" + quote(engine) + " tty=" + quote(tty)
+settings := " storage=" + quote(storage) + " compute=" + quote(compute) + " engine=" + quote(engine)
+self := just_cmd + settings + " tty=" + quote(tty)
+piped := just_cmd + settings + " tty=false"
 
 # The development images. None takes the name of a published image.
 pfcon_image := "localhost/fnndsc/pfcon:dev"
 opjob_storage := if storage == "swift" { "swift" } else if storage == "s3" { "s3" } else { "" }
 opjob_suffix := if opjob_storage == "" { "" } else { "-" + opjob_storage }
 opjob_image := "localhost/fnndsc/pfconopjob" + opjob_suffix + ":dev"
-build_pfcon_image := engine + " build --build-arg ENVIRONMENT=local -t " + pfcon_image + " " + quote(justfile_directory())
+build_dev_image := engine + " build --build-arg ENVIRONMENT=local -t " + pfcon_image
+build_pfcon_image := build_dev_image + " " + quote(justfile_directory())
 
 # The plugin the integration tests run, and the image `just lock` runs uv in. Its uv is the
 # one Dockerfile pins, whose comment lists every place that pins it.
@@ -112,6 +116,15 @@ dev: up
 [group('(1) start-up')]
 up: check-settings check-socket check-cluster build
     @{{ self }} _up-{{ compute }}
+
+# git then runs the hooks of .githooks/ rather than .git/hooks/. The pre-push hook runs
+# `just check`.
+#
+# Turn on this repository's git hooks in this clone (run once).
+[group('(1) start-up')]
+code-setup:
+    git config core.hooksPath .githooks
+    @echo "Each push now runs 'just check' first. 'git push --no-verify' skips it once."
 
 # Stop pfcon and what its storage needs.
 [group('(2) shutdown')]
@@ -192,6 +205,88 @@ lock-upgrade package: (uv "lock" "--upgrade-package" package)
 # Fail if uv.lock is out of date with pyproject.toml.
 [group('(3) development')]
 lock-check: (uv "lock" "--check")
+
+# The tools behind nearly all of Codacy's Python findings: Bandit, pyflakes, dodgy and
+# Pylint with CUBE's rules. Ruff's docstring rules and comments.py check comments too.
+# They read every Python file git lists. See scripts/lint.py.
+#
+# List the issues of every Python file: exit 1 on any, 2 if a tool failed.
+[group('(3) development')]
+lint:
+    @{{ just_cmd }} python-files | {{ piped }} dev-run python scripts/lint.py check
+
+# Ruff's safe fixes for the pyflakes and docstring-layout issues `lint` reports, and its
+# unsafe pyflakes fixes too with `--unsafe`.
+#
+# Fix the issues Ruff can fix, then list what is left.
+[group('(3) development')]
+[positional-arguments]
+lint-fix *args:
+    @{{ just_cmd }} python-files | {{ piped }} dev-run python scripts/lint.py fix "$@"
+
+# Format every Python file git lists in Ruff's default style.
+[group('(3) development')]
+format:
+    @{{ just_cmd }} python-files | {{ piped }} dev-run python scripts/lint.py format
+
+# Print as a diff what `format` would change, and exit 1 if anything.
+[group('(3) development')]
+format-check:
+    @{{ just_cmd }} python-files | {{ piped }} dev-run python scripts/lint.py format --check
+
+# mypy reads [tool.mypy] of pyproject.toml: the folders to check, without the tests. Its
+# cache stays in the container.
+#
+# List the type errors mypy finds: exit 1 on any.
+[group('(3) development')]
+typecheck:
+    @{{ self }} dev-run mypy --cache-dir=/tmp/mypy
+
+# Run scripts/test_*.py in the development image.
+[group('(3) development')]
+scripts-test:
+    @{{ self }} dev-run python -m unittest discover -s scripts
+
+# CI's Checks job runs the same four recipes. The development image is built first, as for
+# `just test-unit`, so that the checkers are the lock's. Each check runs even when one
+# before it failed.
+#
+# Check formatting, lint, types and the scripts' tests, as CI does.
+[group('(3) development')]
+check: check-builder
+    #!/usr/bin/env bash
+    set -uo pipefail
+    # Ctrl-C stops every check, not only the one that runs
+    trap 'exit 130' INT
+    if ! log=$({{ build_dev_image }} {{ quote(justfile_directory()) }} 2>&1); then
+        >&2 printf '%s\n' "$log"
+        >&2 echo "just check: the development image did not build"
+        exit 1
+    fi
+    failed=''
+    for recipe in format-check lint typecheck scripts-test; do
+        {{ self }} "$recipe" || failed="$failed $recipe"
+    done
+    if [ -n "$failed" ]; then
+        >&2 echo "just check failed:$failed"
+        exit 1
+    fi
+
+# `uv audit` asks OSV about the locked packages, without the dev group, as Codacy's Trivy
+# does for CUBE.
+# Its data grows daily, so CI runs this daily and on lockfile changes, never as a gate.
+#
+# List the known advisories of the locked packages.
+[group('(3) development')]
+audit: (uv "audit" "--frozen" "--no-dev" "--preview-features" "audit-command")
+
+# git lists the files on the host and skips nested checkouts such as .claude/worktrees/.
+# No git runs in the container.
+#
+# List the Python files git tracks or does not ignore, NUL-separated.
+[group('helper function')]
+python-files:
+    @git ls-files -z --cached --others --exclude-standard -- '*.py'
 
 # The images build from the lock (`uv sync --locked`), so a stale lock cannot be fixed with
 # them: uv runs in its own image.
