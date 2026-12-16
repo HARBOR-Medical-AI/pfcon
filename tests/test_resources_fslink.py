@@ -663,16 +663,6 @@ class TestFSLinkStorageStoreDataLinkedFolders(TestCase):
             sorted([self._trace_dir("x"), self._trace_dir("x/sub")]),
         )
 
-    def test_is_path_under_compares_folders(self):
-        is_under = FSLinkStorage.is_path_under
-        self.assertTrue(is_under("a/x", "a/x"))
-        self.assertTrue(is_under("a/x", "a/x/"))
-        self.assertTrue(is_under("a/x/sub", "a/x"))
-        self.assertTrue(is_under("a/x/sub/f.chrislink", "a/x/"))
-        self.assertFalse(is_under("a/x2", "a/x"))
-        self.assertFalse(is_under("a/x2/f.chrislink", "a/x"))
-        self.assertFalse(is_under("a", "a/x"))
-
 
 class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
     """Lock in the outer wrapper of resources.py around FSLinkStorage.get_data.

@@ -16,6 +16,7 @@ import io
 
 
 from .base_storage import BaseStorage
+from .storagemanager import in_tree
 
 
 logger = logging.getLogger(__name__)
@@ -174,7 +175,7 @@ class FSLinkStorage(BaseStorage):
         The file_paths set argument collects them.
         """
         if not any(
-            self.is_path_under(storage_path, p) for p in visited_paths
+            in_tree(storage_path, p) for p in visited_paths
         ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id

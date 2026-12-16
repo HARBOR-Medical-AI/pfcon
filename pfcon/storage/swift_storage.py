@@ -14,6 +14,7 @@ import io
 from swiftclient.exceptions import ClientException
 
 from .base_storage import BaseStorage
+from .storagemanager import in_tree
 from .swiftmanager import SwiftManager
 
 
@@ -165,7 +166,7 @@ class SwiftStorage(BaseStorage):
         The obj_paths set argument collects them.
         """
         if not any(
-            self.is_path_under(storage_path, p) for p in visited_paths
+            in_tree(storage_path, p) for p in visited_paths
         ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id
