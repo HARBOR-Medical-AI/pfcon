@@ -189,6 +189,68 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
             {'limits': {'memory': '300Mi', 'cpu': '1000m',
                         'nvidia.com/gpu': '2'}})
 
+    def test_every_option_serializes(self):
+        """A job with every option builds and serializes with every field: kubernetes
+        37's typed models refuse a value of the wrong type, which pfcon's tests would
+        otherwise meet only in a cluster, and a field its serializer dropped would
+        weaken the pod's security or let a failed plugin run again."""
+        from kubernetes.client import ApiClient
+
+        from pfcon.compute.container_user import ContainerUser
+        from pfcon.compute.memsize import Memsize
+
+        mgr = self._make_manager({
+            'JOB_LABELS': {'org.chrisproject.pfcon_dev': 'job'},
+            'NODE_SELECTOR': {'gpu': '1'},
+            'IMAGE_PULL_SECRETS': ['regcred', 'other'],
+            'SHM_SIZE': Memsize(64),
+        })
+        user = ContainerUser.parse('1000:2000')
+        mounts = {
+            'inputdir_source': '',
+            'inputdir_target': '/share/incoming',
+            'outputdir_source': 'key-jid-8/outgoing',
+            'outputdir_target': '/share/outgoing',
+        }
+        resources = dict(self._resources(), number_of_workers=3, gpu_limit=1)
+        job = mgr.create_job(
+            'img', ['python', 'x'], 'jid-8', resources, ['A=x=y', 'B='],
+            user.get_uid(), user.get_gid(), mounts,
+            extra_labels={'job_type': 'plugin'}
+        )
+        body = ApiClient().sanitize_for_serialization(job)
+        spec = body['spec']
+        self.assertEqual(
+            {key: spec[key] for key in ('parallelism', 'completions', 'backoffLimit',
+                                        'ttlSecondsAfterFinished', 'activeDeadlineSeconds')},
+            {'parallelism': 3, 'completions': 3, 'backoffLimit': 0,
+             'ttlSecondsAfterFinished': 86400, 'activeDeadlineSeconds': 604800})
+        pod = spec['template']['spec']
+        self.assertEqual(pod['restartPolicy'], 'Never')
+        self.assertEqual(pod['nodeSelector'], {'gpu': '1'})
+        self.assertEqual(pod['imagePullSecrets'],
+                         [{'name': 'regcred'}, {'name': 'other'}])
+        self.assertIn({'name': 'dshm',
+                       'emptyDir': {'medium': 'Memory', 'sizeLimit': '64Mi'}},
+                      pod['volumes'])
+        container = pod['containers'][0]
+        self.assertEqual(container['env'], [{'name': 'A', 'value': 'x=y'},
+                                            {'name': 'B', 'value': ''}])
+        self.assertEqual(container['securityContext'], {
+            'allowPrivilegeEscalation': False,
+            'capabilities': {'drop': ['ALL']},
+            'runAsUser': 1000,
+            'runAsGroup': 2000,
+        })
+        # the input is read-only, and its '' source mounts the whole volume: no subPath
+        self.assertEqual(container['volumeMounts'], [
+            {'mountPath': '/share/incoming', 'name': 'storebase', 'readOnly': True},
+            {'mountPath': '/share/outgoing', 'name': 'storebase',
+             'subPath': 'key-jid-8/outgoing', 'readOnly': False},
+            {'mountPath': '/dev/shm', 'name': 'dshm'},
+        ])
+        self.assertEqual(container['resources']['limits']['nvidia.com/gpu'], '1')
+
     def test_job_labels_reach_the_pod_template(self):
         """JOB_LABELS label the pod template, and so the Job too: the API
         server copies a template's labels to a Job that has none."""
