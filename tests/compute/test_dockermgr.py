@@ -1,9 +1,10 @@
-"""
-Tests of DockerManager.schedule_job: how a job is created, joins its networks and
-starts. All but the last use a fake Docker client and need no daemon. The last runs on
-the engine of `just test-unit`, Docker or Podman, and skips without one.
+"""Tests of DockerManager: how a job is created, joins its networks and starts.
 
-A Swift or S3 copy or upload job must be on pfcon's networks before it starts: started
+The logs are tested too. All but the last test use a fake Docker client and need no
+daemon. The last runs on the engine of `just test-unit`, Docker or Podman, and skips
+without one.
+
+A Swift or S3 copy or upload job must be on pfcon's networks before it starts. Started
 first, its first request could go out before it joined them, and fail.
 """
 
@@ -77,6 +78,15 @@ def test_job_is_created_with_its_settings_then_started():
     job.start.assert_called_once_with()
 
 
+def test_job_logs_are_text_even_when_not_utf8():
+    mgr = DockerManager(CONFIG, docker_client=mock.MagicMock())
+    job = mock.MagicMock()
+    job.logs.return_value = b"done \xff\n"
+
+    assert mgr.get_job_logs(job, 100) == "done \ufffd\n"
+    job.logs.assert_called_once_with(stdout=True, stderr=True, tail=100)
+
+
 def test_job_joins_its_networks_before_it_starts():
     client = mock.MagicMock()
 
@@ -123,8 +133,10 @@ def test_missing_image_is_pulled():
 
 @pytest.mark.parametrize("failing", ["connect", "start"])
 def test_job_that_cannot_join_a_network_or_start_is_removed(failing):
-    """Left behind, a job that never started would block its rescheduling. The
-    engine's error becomes a ManagerException, which pfcon logs and answers with."""
+    """Remove a job that never started, so that it cannot block its rescheduling.
+
+    The engine's error becomes a ManagerException, which pfcon logs and answers with.
+    """
     client = mock.MagicMock()
     container = client.containers.create.return_value
     error = docker.errors.APIError("refused")
@@ -156,8 +168,11 @@ def test_failed_cleanup_does_not_hide_why_the_job_did_not_start(caplog):
 
 
 def test_job_resolves_a_service_of_its_second_network_from_its_start(docker_client):
-    """On the real engine, the job's first command resolves a service that only its
-    second network knows: the job joined both networks before it started."""
+    """Resolve a service of the job's second network, on the real engine.
+
+    The job's first command resolves a service that only its second network knows: the
+    job joined both networks before it started.
+    """
     suffix = uuid.uuid4().hex[:8]
     labels = {"org.chrisproject.pfcon_dev": "job"}
     volume = f"pfcon-test-{suffix}"

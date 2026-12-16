@@ -1,8 +1,8 @@
-"""
-Integration tests for the client-managed job resources in S3 storage mode.
-Requires a running Docker daemon and MinIO (S3-compatible) service.
+"""Integration tests of the client-managed job resources in S3 storage mode.
 
-Tests the full lifecycle:
+They need MinIO, an S3-compatible service. They schedule real containers through the
+running pfcon's compute: Docker, Podman or Kubernetes. They test the whole lifecycle::
+
   POST /copyjobs/    -> schedule copy container (fetches from S3)
   GET  /copyjobs/id/ -> poll copy status until finished
   POST /pluginjobs/  -> schedule plugin container
@@ -15,7 +15,6 @@ Tests the full lifecycle:
   DELETE /copyjobs/id/, /pluginjobs/id/, /uploadjobs/id/, /deletejobs/id/
 """
 
-import io
 import logging
 import os
 import shutil
@@ -25,6 +24,7 @@ import json
 from unittest import TestCase
 
 import docker
+import pytest
 from flask import url_for
 
 from pfcon.app import create_app
@@ -33,6 +33,9 @@ from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.s3manager import S3Manager
 
+# `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
+pytestmark = pytest.mark.integration
+
 
 class NewResourcesS3Tests(TestCase):
     """Base class for the new resources integration tests in S3 mode."""
@@ -40,46 +43,49 @@ class NewResourcesS3Tests(TestCase):
     def setUp(self):
         logging.disable(logging.WARNING)
 
-        self.app = create_app({
-            'PFCON_INNETWORK': True,
-            'STORAGE_ENV': 's3',
-            'S3_BUCKET_NAME': 'users',
-            'S3_CONNECTION_PARAMS': {
-                'endpoint_url': 'http://s3-service:9000',
-                'access_key': 'minioadmin',
-                'secret_key': 'minioadmin',
-                'region_name': 'us-east-1',
-            },
-        })
+        self.app = create_app(
+            {
+                "PFCON_INNETWORK": True,
+                "STORAGE_ENV": "s3",
+                "S3_BUCKET_NAME": "users",
+                "S3_CONNECTION_PARAMS": {
+                    "endpoint_url": "http://s3-service:9000",
+                    "access_key": "minioadmin",
+                    "secret_key": "minioadmin",
+                    "region_name": "us-east-1",
+                },
+            }
+        )
         self.client = self.app.test_client()
 
         with self.app.test_request_context():
-            url = url_for('api.auth')
+            url = url_for("api.auth")
             creds = {
-                'pfcon_user': self.app.config.get('PFCON_USER'),
-                'pfcon_password': self.app.config.get('PFCON_PASSWORD'),
+                "pfcon_user": self.app.config.get("PFCON_USER"),
+                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
             }
-            response = self.client.post(url, data=json.dumps(creds),
-                                        content_type='application/json')
-            self.headers = {'Authorization': 'Bearer ' + response.json['token']}
+            response = self.client.post(
+                url, data=json.dumps(creds), content_type="application/json"
+            )
+            self.headers = {"Authorization": "Bearer " + response.json["token"]}
 
-            self.storebase_mount = self.app.config.get('STOREBASE_MOUNT')
-            self.storebase = self.app.config.get('STOREBASE')
-            self.container_env = self.app.config.get('CONTAINER_ENV')
-            self.user = ContainerUser.parse(
-                self.app.config.get('CONTAINER_USER'))
+            self.storebase_mount = self.app.config.get("STOREBASE_MOUNT")
+            self.storebase = self.app.config.get("STOREBASE")
+            self.container_env = self.app.config.get("CONTAINER_ENV")
+            self.user = ContainerUser.parse(self.app.config.get("CONTAINER_USER"))
 
             self.s3_manager = S3Manager(
-                self.app.config.get('S3_BUCKET_NAME'),
-                self.app.config.get('S3_CONNECTION_PARAMS'))
+                self.app.config.get("S3_BUCKET_NAME"),
+                self.app.config.get("S3_CONNECTION_PARAMS"),
+            )
 
-            self.s3_input_path = 'foo/feed/input'
-            self.s3_output_path = 'foo/feed/output'
+            self.s3_input_path = "foo/feed/input"
+            self.s3_output_path = "foo/feed/output"
 
             # Upload a test file to S3 input path
             self.s3_manager.upload_obj(
-                self.s3_input_path + '/test.txt',
-                'Test file', content_type='text/plain')
+                self.s3_input_path + "/test.txt", "Test file", content_type="text/plain"
+            )
 
     def tearDown(self):
         # Clean up S3 objects
@@ -100,144 +106,148 @@ class NewResourcesS3Tests(TestCase):
 
     def assertJobSucceeded(self, response):
         """Assert that a job finished successfully, showing its logs if not."""
-        compute = response.json['compute']
-        self.assertEqual(compute['status'], 'finishedSuccessfully',
-                         f"the job's logs:\n{compute.get('logs')}")
+        compute = response.json["compute"]
+        self.assertEqual(
+            compute["status"],
+            "finishedSuccessfully",
+            f"the job's logs:\n{compute.get('logs')}",
+        )
 
 
 class TestFullLifecycleS3(NewResourcesS3Tests):
     """Full end-to-end test of the new client-managed job flow with S3."""
 
     def test_full_lifecycle(self):
-        job_id = 'new-s3-e2e-1'
+        job_id = "new-s3-e2e-1"
 
         try:
             # 1. Schedule copy job
             with self.app.test_request_context():
-                copy_list_url = url_for('api.copyjoblist')
-                copy_url = url_for('api.copyjob', job_id=job_id)
+                copy_list_url = url_for("api.copyjoblist")
+                copy_url = url_for("api.copyjob", job_id=job_id)
 
             copy_data = {
-                'jid': job_id,
-                'input_dirs': [self.s3_input_path],
-                'output_dir': self.s3_output_path,
+                "jid": job_id,
+                "input_dirs": [self.s3_input_path],
+                "output_dir": self.s3_output_path,
             }
-            response = self.client.post(copy_list_url, data=copy_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                copy_list_url, data=copy_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             # 2. Poll copy until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # Verify files were copied to storebase
-            incoming = os.path.join(self.storebase_mount, 'key-' + job_id,
-                                    'incoming')
-            self.assertTrue(os.path.isfile(
-                os.path.join(incoming, 'test.txt')))
+            incoming = os.path.join(self.storebase_mount, "key-" + job_id, "incoming")
+            self.assertTrue(os.path.isfile(os.path.join(incoming, "test.txt")))
 
             # 3. Schedule plugin job
             with self.app.test_request_context():
-                plugin_list_url = url_for('api.pluginjoblist')
-                plugin_url = url_for('api.pluginjob', job_id=job_id)
+                plugin_list_url = url_for("api.pluginjoblist")
+                plugin_url = url_for("api.pluginjob", job_id=job_id)
 
             plugin_data = {
-                'jid': job_id,
-                'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-                'args': ['--dir', '/share/incoming'],
-                'auid': 'cube',
-                'number_of_workers': '1',
-                'cpu_limit': '1000',
-                'memory_limit': '200',
-                'gpu_limit': '0',
-                'image': 'fnndsc/pl-simplefsapp',
-                'type': 'fs',
-                'input_dirs': [self.s3_input_path],
-                'output_dir': self.s3_output_path,
+                "jid": job_id,
+                "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+                "args": ["--dir", "/share/incoming"],
+                "auid": "cube",
+                "number_of_workers": "1",
+                "cpu_limit": "1000",
+                "memory_limit": "200",
+                "gpu_limit": "0",
+                "image": "fnndsc/pl-simplefsapp",
+                "type": "fs",
+                "input_dirs": [self.s3_input_path],
+                "output_dir": self.s3_output_path,
             }
-            response = self.client.post(plugin_list_url, data=plugin_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                plugin_list_url, data=plugin_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json['data'], {})
+            self.assertEqual(response.json["data"], {})
 
             # 4. Poll plugin until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(plugin_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # 5. Get output file metadata
             with self.app.test_request_context():
-                file_url = url_for('api.pluginjobfile', job_id=job_id)
+                file_url = url_for("api.pluginjobfile", job_id=job_id)
 
             response = self.client.get(
                 file_url,
-                query_string={'job_output_path': self.s3_output_path},
-                headers=self.headers)
+                query_string={"job_output_path": self.s3_output_path},
+                headers=self.headers,
+            )
             self.assertEqual(response.status_code, 200)
             content = json.loads(response.data.decode())
-            self.assertEqual(content['job_output_path'],
-                             self.s3_output_path)
-            self.assertIsInstance(content['rel_file_paths'], list)
-            self.assertGreater(len(content['rel_file_paths']), 0)
+            self.assertEqual(content["job_output_path"], self.s3_output_path)
+            self.assertIsInstance(content["rel_file_paths"], list)
+            self.assertGreater(len(content["rel_file_paths"]), 0)
 
             # 6. Schedule upload job
             with self.app.test_request_context():
-                upload_list_url = url_for('api.uploadjoblist')
-                upload_url = url_for('api.uploadjob', job_id=job_id)
+                upload_list_url = url_for("api.uploadjoblist")
+                upload_url = url_for("api.uploadjob", job_id=job_id)
 
             upload_data = {
-                'jid': job_id,
-                'job_output_path': self.s3_output_path,
+                "jid": job_id,
+                "job_output_path": self.s3_output_path,
             }
-            response = self.client.post(upload_list_url, data=upload_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                upload_list_url, data=upload_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             # 7. Poll upload until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(upload_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # Verify files were uploaded to S3
             s3_files = list(self.s3_manager.ls(self.s3_output_path))
-            self.assertGreater(len(s3_files), 0,
-                               'Files should be uploaded to S3')
+            self.assertGreater(len(s3_files), 0, "Files should be uploaded to S3")
 
             # 8. Schedule delete job
             with self.app.test_request_context():
-                delete_list_url = url_for('api.deletejoblist')
-                delete_url = url_for('api.deletejob', job_id=job_id)
+                delete_list_url = url_for("api.deletejoblist")
+                delete_url = url_for("api.deletejob", job_id=job_id)
 
-            delete_data = {'jid': job_id}
-            response = self.client.post(delete_list_url, data=delete_data,
-                                        headers=self.headers)
+            delete_data = {"jid": job_id}
+            response = self.client.post(
+                delete_list_url, data=delete_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             # 9. Poll delete until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(delete_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # Verify storebase data was deleted
-            key_dir = os.path.join(self.storebase_mount, 'key-' + job_id)
-            incoming = os.path.join(key_dir, 'incoming')
+            key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+            incoming = os.path.join(key_dir, "incoming")
             self.assertFalse(os.path.isdir(incoming))
 
             # 10. Delete all containers
@@ -255,65 +265,71 @@ class TestFullLifecycleS3(NewResourcesS3Tests):
 
         except Exception:
             # Force-cleanup on failure
-            for suffix in ('-copy', '', '-upload', '-delete'):
+            for suffix in ("-copy", "", "-upload", "-delete"):
                 self._remove_container(job_id + suffix)
-            key_dir = os.path.join(self.storebase_mount, 'key-' + job_id)
+            key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
             if os.path.isdir(key_dir):
                 shutil.rmtree(key_dir)
             raise
 
     def test_copy_with_chris_links(self):
         """Copy job should recursively follow .chrislink files from S3."""
-        job_id = 'new-s3-links-1'
+        job_id = "new-s3-links-1"
 
         # Set up ChRIS link structure in S3
         self.s3_manager.upload_obj(
-            'PIPELINES/bob/pipeline.yml',
-            'Test pipeline', content_type='text/plain')
+            "PIPELINES/bob/pipeline.yml", "Test pipeline", content_type="text/plain"
+        )
         self.s3_manager.upload_obj(
-            'home/bob/PIPELINES_bob.chrislink',
-            'PIPELINES/bob', content_type='text/plain')
+            "home/bob/PIPELINES_bob.chrislink",
+            "PIPELINES/bob",
+            content_type="text/plain",
+        )
         self.s3_manager.upload_obj(
-            self.s3_input_path + '/home_bob.chrislink',
-            'home/bob', content_type='text/plain')
+            self.s3_input_path + "/home_bob.chrislink",
+            "home/bob",
+            content_type="text/plain",
+        )
 
         try:
             with self.app.test_request_context():
-                copy_list_url = url_for('api.copyjoblist')
-                copy_url = url_for('api.copyjob', job_id=job_id)
+                copy_list_url = url_for("api.copyjoblist")
+                copy_url = url_for("api.copyjob", job_id=job_id)
 
             copy_data = {
-                'jid': job_id,
-                'input_dirs': [self.s3_input_path],
-                'output_dir': self.s3_output_path,
+                "jid": job_id,
+                "input_dirs": [self.s3_input_path],
+                "output_dir": self.s3_output_path,
             }
-            response = self.client.post(copy_list_url, data=copy_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                copy_list_url, data=copy_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
 
             self.assertJobSucceeded(response)
 
             # Verify ChRIS links were followed
-            incoming = os.path.join(self.storebase_mount, 'key-' + job_id,
-                                    'incoming')
-            self.assertTrue(os.path.isfile(
-                os.path.join(incoming, 'home_bob', 'PIPELINES_bob',
-                             'pipeline.yml')))
+            incoming = os.path.join(self.storebase_mount, "key-" + job_id, "incoming")
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(incoming, "home_bob", "PIPELINES_bob", "pipeline.yml")
+                )
+            )
 
         finally:
-            self._remove_container(job_id + '-copy')
-            key_dir = os.path.join(self.storebase_mount, 'key-' + job_id)
+            self._remove_container(job_id + "-copy")
+            key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
             if os.path.isdir(key_dir):
                 shutil.rmtree(key_dir)
             # Clean up extra S3 objects
-            for prefix in ('PIPELINES/bob', 'home/bob'):
+            for prefix in ("PIPELINES/bob", "home/bob"):
                 for obj_path in self.s3_manager.ls(prefix):
                     self.s3_manager.delete_obj(obj_path)
 
@@ -322,94 +338,99 @@ class TestUploadIdempotencyS3(NewResourcesS3Tests):
     """Test upload idempotency with real S3."""
 
     def test_upload_idempotent_no_duplicate(self):
-        """Calling POST /uploadjobs/ twice should not schedule a second
-        container if the first one is still running or succeeded."""
-        job_id = 'new-s3-idemp-1'
-        key_dir = os.path.join(self.storebase_mount, 'key-' + job_id)
+        """POST /uploadjobs/ twice schedules one container.
+
+        The second POST schedules no other while the first one runs or succeeded.
+        """
+        job_id = "new-s3-idemp-1"
+        key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
 
         try:
             # Run copy + plugin first so the plugin guard passes
             with self.app.test_request_context():
-                copy_list_url = url_for('api.copyjoblist')
-                copy_url = url_for('api.copyjob', job_id=job_id)
-                plugin_list_url = url_for('api.pluginjoblist')
-                plugin_url = url_for('api.pluginjob', job_id=job_id)
-                upload_list_url = url_for('api.uploadjoblist')
-                upload_url = url_for('api.uploadjob', job_id=job_id)
+                copy_list_url = url_for("api.copyjoblist")
+                copy_url = url_for("api.copyjob", job_id=job_id)
+                plugin_list_url = url_for("api.pluginjoblist")
+                plugin_url = url_for("api.pluginjob", job_id=job_id)
+                upload_list_url = url_for("api.uploadjoblist")
+                upload_url = url_for("api.uploadjob", job_id=job_id)
 
             copy_data = {
-                'jid': job_id,
-                'input_dirs': [self.s3_input_path],
-                'output_dir': self.s3_output_path,
+                "jid": job_id,
+                "input_dirs": [self.s3_input_path],
+                "output_dir": self.s3_output_path,
             }
-            response = self.client.post(copy_list_url, data=copy_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                copy_list_url, data=copy_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                if response.json['compute']['status'] == 'finishedSuccessfully':
+                if response.json["compute"]["status"] == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             plugin_data = {
-                'jid': job_id,
-                'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
-                'args': ['--dir', '/share/incoming'],
-                'auid': 'cube',
-                'number_of_workers': '1',
-                'cpu_limit': '1000',
-                'memory_limit': '200',
-                'gpu_limit': '0',
-                'image': 'fnndsc/pl-simplefsapp',
-                'type': 'fs',
-                'input_dirs': [self.s3_input_path],
-                'output_dir': self.s3_output_path,
+                "jid": job_id,
+                "entrypoint": ["python3", "/usr/local/bin/simplefsapp"],
+                "args": ["--dir", "/share/incoming"],
+                "auid": "cube",
+                "number_of_workers": "1",
+                "cpu_limit": "1000",
+                "memory_limit": "200",
+                "gpu_limit": "0",
+                "image": "fnndsc/pl-simplefsapp",
+                "type": "fs",
+                "input_dirs": [self.s3_input_path],
+                "output_dir": self.s3_output_path,
             }
-            response = self.client.post(plugin_list_url, data=plugin_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                plugin_list_url, data=plugin_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(plugin_url, headers=self.headers)
-                if response.json['compute']['status'] == 'finishedSuccessfully':
+                if response.json["compute"]["status"] == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # Now test upload idempotency
             upload_data = {
-                'jid': job_id,
-                'job_output_path': self.s3_output_path,
+                "jid": job_id,
+                "job_output_path": self.s3_output_path,
             }
 
             # First POST -- schedules the upload container
-            response1 = self.client.post(upload_list_url, data=upload_data,
-                                         headers=self.headers)
+            response1 = self.client.post(
+                upload_list_url, data=upload_data, headers=self.headers
+            )
             self.assertEqual(response1.status_code, 201)
 
             # Second POST -- should return the existing container's status
-            response2 = self.client.post(upload_list_url, data=upload_data,
-                                         headers=self.headers)
+            response2 = self.client.post(
+                upload_list_url, data=upload_data, headers=self.headers
+            )
             self.assertEqual(response2.status_code, 201)
 
             # Poll until upload finishes
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(upload_url, headers=self.headers)
-                status = response.json['compute']['status']
-                if status == 'finishedSuccessfully':
+                status = response.json["compute"]["status"]
+                if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # Verify files were uploaded to S3
             s3_files = list(self.s3_manager.ls(self.s3_output_path))
-            self.assertGreater(len(s3_files), 0,
-                               'Files should be uploaded to S3')
+            self.assertGreater(len(s3_files), 0, "Files should be uploaded to S3")
 
         finally:
-            for suffix in ('-copy', '', '-upload'):
+            for suffix in ("-copy", "", "-upload"):
                 self._remove_container(job_id + suffix)
             if os.path.isdir(key_dir):
                 shutil.rmtree(key_dir)
@@ -420,45 +441,50 @@ class TestCopyJobListS3(NewResourcesS3Tests):
 
     def test_get_returns_server_info(self):
         with self.app.test_request_context():
-            url = url_for('api.copyjoblist')
+            url = url_for("api.copyjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json['pfcon_innetwork'])
-        self.assertEqual(response.json['storage_env'], 's3')
-        self.assertIn('s3_endpoint_url', response.json)
+        self.assertTrue(response.json["pfcon_innetwork"])
+        self.assertEqual(response.json["storage_env"], "s3")
+        self.assertIn("s3_endpoint_url", response.json)
 
     def test_copy_job_starts_on_pfcon_networks(self):
-        """On Docker and Podman, the copy job is created on pfcon's networks
-        and on no other. Started first and connected after, it could make its
-        first request to S3 before it joined them, and fail."""
-        if self.container_env != 'docker':
+        """On Docker and Podman, the copy job is created on pfcon's networks only.
+
+        Started first and connected after, it could make its first request to S3
+        before it joined them, and fail.
+        """
+        if self.container_env != "docker":
             self.skipTest("a Kubernetes job's pod shares the cluster's network")
-        job_id = 'new-s3-net-1'
+        job_id = "new-s3-net-1"
         with self.app.test_request_context():
-            copy_list_url = url_for('api.copyjoblist')
+            copy_list_url = url_for("api.copyjoblist")
         copy_data = {
-            'jid': job_id,
-            'input_dirs': [self.s3_input_path],
-            'output_dir': self.s3_output_path,
+            "jid": job_id,
+            "input_dirs": [self.s3_input_path],
+            "output_dir": self.s3_output_path,
         }
 
         try:
-            response = self.client.post(copy_list_url, data=copy_data,
-                                        headers=self.headers)
+            response = self.client.post(
+                copy_list_url, data=copy_data, headers=self.headers
+            )
             self.assertEqual(response.status_code, 201)
 
             with self.app.test_request_context():
-                job = get_compute_mgr(self.container_env).get_job(job_id + '-copy')
+                job = get_compute_mgr(self.container_env).get_job(job_id + "-copy")
             # pfcon's networks, read from its own container, where these tests run
             pfcon = docker.from_env().containers.get(socket.gethostname())
-            pfcon_networks = pfcon.attrs['NetworkSettings']['Networks']
+            pfcon_networks = pfcon.attrs["NetworkSettings"]["Networks"]
             self.assertTrue(pfcon_networks)
-            self.assertEqual(sorted(job.attrs['NetworkSettings']['Networks']),
-                             sorted(pfcon_networks))
+            self.assertEqual(
+                sorted(job.attrs["NetworkSettings"]["Networks"]), sorted(pfcon_networks)
+            )
         finally:
-            self._remove_container(job_id + '-copy')
-            shutil.rmtree(os.path.join(self.storebase_mount, 'key-' + job_id),
-                          ignore_errors=True)
+            self._remove_container(job_id + "-copy")
+            shutil.rmtree(
+                os.path.join(self.storebase_mount, "key-" + job_id), ignore_errors=True
+            )
 
 
 class TestPluginJobListS3(NewResourcesS3Tests):
@@ -466,11 +492,11 @@ class TestPluginJobListS3(NewResourcesS3Tests):
 
     def test_get_returns_server_info(self):
         with self.app.test_request_context():
-            url = url_for('api.pluginjoblist')
+            url = url_for("api.pluginjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json['pfcon_innetwork'])
-        self.assertEqual(response.json['storage_env'], 's3')
+        self.assertTrue(response.json["pfcon_innetwork"])
+        self.assertEqual(response.json["storage_env"], "s3")
 
 
 class TestDeleteJobNoDataS3(NewResourcesS3Tests):
@@ -478,10 +504,9 @@ class TestDeleteJobNoDataS3(NewResourcesS3Tests):
 
     def test_post_noop_when_no_key_dir(self):
         with self.app.test_request_context():
-            url = url_for('api.deletejoblist')
-        data = {'jid': 'nonexistent-job'}
+            url = url_for("api.deletejoblist")
+        data = {"jid": "nonexistent-job"}
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
         self.assertJobSucceeded(response)
-        self.assertEqual(response.json['compute']['message'],
-                         'deleteSkipped')
+        self.assertEqual(response.json["compute"]["message"], "deleteSkipped")

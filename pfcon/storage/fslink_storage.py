@@ -1,11 +1,13 @@
-"""
-Handle filesystem-based storage. This is used when pfcon is in-network and configured
-to directly access the data from a ChRIS shared filesystem. It only assumes that the
-output (read-write) directory in the shared storage is directly mounted into the plugin
-container. Unlike the 'filesystem' storage this supports ChRIS links.
+"""Handle filesystem-based storage that follows ChRIS links.
+
+An in-network pfcon uses it to access the data of a ChRIS shared filesystem directly.
+It only assumes that the plugin container mounts the output directory of the shared
+storage, read-write. Unlike the 'filesystem' storage, it supports ChRIS links.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any, override
 import datetime
 import os
 import shutil
@@ -20,27 +22,29 @@ logger = logging.getLogger(__name__)
 
 
 class FSLinkStorage(BaseStorage):
-
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-        self.fs_mount_base_dir = config.get('STOREBASE_MOUNT')
+        self.fs_mount_base_dir: str = config["STOREBASE_MOUNT"]
 
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
-        """
-        Copy all the files from the filesystem tree under each input folder (storage
-        prefix) in the specified data list into the specified job incoming directory.
+    @override
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Copy the file tree of each input folder into the job's incoming directory.
+
+        The data is the list of input folders: storage prefixes of the filesystem.
         """
         self.job_id = job_id
-        self.job_output_path = kwargs['job_output_path']
+        self.job_output_path = kwargs["job_output_path"]
 
         all_file_paths = set()
 
         for storage_path in data:
-            storage_path = storage_path.strip('/')
-            file_paths = set()
-            visited_paths = set()
+            storage_path = storage_path.strip("/")
+            file_paths: set[str] = set()
+            visited_paths: set[str] = set()
 
             self._find_all_file_paths(storage_path, file_paths, visited_paths)
 
@@ -48,7 +52,7 @@ class FSLinkStorage(BaseStorage):
                 if f_path not in all_file_paths:  # copy a given file only once
                     fs_file_path = os.path.join(self.fs_mount_base_dir, f_path)
 
-                    rel_file_path = f_path.replace(storage_path, '', 1).lstrip('/')
+                    rel_file_path = f_path.replace(storage_path, "", 1).lstrip("/")
                     local_file_path = os.path.join(job_incoming_dir, rel_file_path)
 
                     try:
@@ -60,50 +64,49 @@ class FSLinkStorage(BaseStorage):
                     all_file_paths.add(f_path)
 
         nfiles = len(all_file_paths)
-        logger.info(f'{nfiles} files fetched from the filesystem for job {job_id}')
+        logger.info(f"{nfiles} files fetched from the filesystem for job {job_id}")
 
         nlinks = self.process_chrislink_files(job_incoming_dir)
         nfiles -= nlinks
 
         return {
-            'jid': job_id,
-            'nfiles': nfiles,
-            'timestamp': f'{datetime.datetime.now()}',
-            'path': job_incoming_dir
+            "jid": job_id,
+            "nfiles": nfiles,
+            "timestamp": f"{datetime.datetime.now()}",
+            "path": job_incoming_dir,
         }
 
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
-        """
-        List the output files' relative paths from the folder specified by
-        the job_output_path keyword argument which in turn is relative to the filesystem
-        base directory (assumed to be the storebase mount directory).
-        Then create a job json object containing the job_output_path prefix and the
-        list of relative file paths.
+    @override
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
+        """List the output files of a job, as a JSON object.
 
-        Any .chrislink files found in the outgoing directory are removed: ChRIS links
-        may only be authored by upstream CUBE, never by plugin output. In addition, any
-        symlink found in the outgoing directory is also removed.
+        The folder is the job_output_path keyword argument, relative to the filesystem's
+        base directory: the storebase mount directory. The JSON holds the
+        job_output_path prefix and the list of the files' relative paths.
+
+        Any .chrislink file found in the outgoing directory is removed: only upstream
+        CUBE may author ChRIS links, never plugin output. Any symlink found there is
+        removed too.
         """
         fs_rel_file_paths = []
-        job_output_path = kwargs['job_output_path']
+        job_output_path = kwargs["job_output_path"]
         abs_path = os.path.join(self.fs_mount_base_dir, job_output_path)
 
         for root, dirs, files in os.walk(abs_path):
             rel_path = os.path.relpath(root, abs_path)
-            if rel_path == '.':
-                rel_path = ''
+            if rel_path == ".":
+                rel_path = ""
 
-            # symlinks to directories land in `dirs` (os.walk classifies via
-            # is_dir which follows symlinks), so the files-pass alone misses
-            # them. Sanitize dirs first and mutate the list in place so
-            # os.walk does not descend into anything we removed.
+            # os.walk puts a symlink to a directory in dirs, since is_dir follows it.
+            # The files pass alone would miss it. So dirs is cleaned first, in place,
+            # and os.walk then skips what was removed.
             kept_dirs = []
             for dirname in dirs:
                 dir_path = os.path.join(root, dirname)
                 if os.path.islink(dir_path):
-                    self._unlink_or_fail(dir_path, job_id,
-                                         entity='symlink',
-                                         policy_plural='symlinks')
+                    self._unlink_or_fail(
+                        dir_path, job_id, entity="symlink", policy_plural="symlinks"
+                    )
                     continue
                 kept_dirs.append(dirname)
             dirs[:] = kept_dirs
@@ -111,61 +114,68 @@ class FSLinkStorage(BaseStorage):
             for filename in files:
                 local_file_path = os.path.join(root, filename)
 
-                if filename.endswith('.chrislink'):
-                    self._unlink_or_fail(local_file_path, job_id,
-                                         entity='.chrislink file',
-                                         policy_plural='ChRIS links')
+                if filename.endswith(".chrislink"):
+                    self._unlink_or_fail(
+                        local_file_path,
+                        job_id,
+                        entity=".chrislink file",
+                        policy_plural="ChRIS links",
+                    )
                     continue
 
                 if os.path.islink(local_file_path):
-                    self._unlink_or_fail(local_file_path, job_id,
-                                         entity='symlink',
-                                         policy_plural='symlinks')
+                    self._unlink_or_fail(
+                        local_file_path,
+                        job_id,
+                        entity="symlink",
+                        policy_plural="symlinks",
+                    )
                     continue
 
                 fs_rel_file_paths.append(os.path.join(rel_path, filename))
 
-        data = {'job_output_path': job_output_path,
-                'rel_file_paths': fs_rel_file_paths}
+        data = {"job_output_path": job_output_path, "rel_file_paths": fs_rel_file_paths}
         return io.BytesIO(json.dumps(data).encode())
 
     @staticmethod
     def _unlink_or_fail(path, job_id, *, entity, policy_plural):
-        """
-        Unlink an unauthorized filesystem entry produced by a plugin and
-        re-raise OSError on failure. A non-deletable attacker-controlled
-        entry left in an output dir is a security-relevant state, so this
-        helper treats removal failure as fatal — the caller must let the
-        exception propagate so the job fails rather than reporting success
-        with a tainted output dir.
+        """Unlink an entry that a plugin may not write, re-raising OSError on failure.
 
-        `entity` is the singular noun used in the log messages (e.g.
-        '.chrislink file', 'symlink'); `policy_plural` is the noun used
-        in the policy statement (e.g. 'ChRIS links', 'symlinks').
+        An attacker's entry that cannot be deleted, left in an output dir, is a
+        security-relevant state. So a failed removal is fatal: the caller must let the
+        exception propagate. The job then fails, rather than report success with a
+        tainted output dir.
+
+        `entity` is the singular noun of the log messages, such as '.chrislink file' or
+        'symlink'. `policy_plural` is the noun of the policy statement, such as 'ChRIS
+        links' or 'symlinks'.
         """
-        logger.warning(f'Removing unauthorized {entity} {path} from job '
-                       f'{job_id} output; plugins are not allowed to '
-                       f'create {policy_plural}')
+        logger.warning(
+            f"Removing unauthorized {entity} {path} from job "
+            f"{job_id} output; plugins are not allowed to "
+            f"create {policy_plural}"
+        )
         try:
             os.remove(path)
         except OSError:
-            logger.exception(f'Failed to remove unauthorized {entity} '
-                             f'{path} for job {job_id}')
+            logger.exception(
+                f"Failed to remove unauthorized {entity} {path} for job {job_id}"
+            )
             raise
 
-    def delete_data(self, job_dir):
-        """
-        Delete job data from the local storage.
-        """
+    @override
+    def delete_data(self, job_dir: str) -> None:
+        """Delete job data from the local storage."""
         shutil.rmtree(job_dir)
 
     def _find_all_file_paths(self, storage_path, file_paths, visited_paths):
+        """Find all file paths under a storage path (prefix), following ChRIS links.
+
+        The file_paths set argument collects them.
         """
-        Find all file paths under the passed storage path (prefix) by
-        recursively following ChRIS links. The resulting set of file paths is given
-        by the file_paths set argument.
-        """
-        if not any(storage_path.startswith(p) for p in visited_paths):  # avoid infinite loops
+        if not any(
+            storage_path.startswith(p) for p in visited_paths
+        ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id
             job_output_path = self.job_output_path
@@ -180,24 +190,30 @@ class FSLinkStorage(BaseStorage):
                         l_ls.append(os.path.join(root, filename))
 
             for abs_file_path in l_ls:
-                if abs_file_path.endswith('.chrislink'):
+                if abs_file_path.endswith(".chrislink"):
                     try:
-                        with open(abs_file_path, 'rb') as f:
-                            linked_path =  f.read().decode().strip()
+                        with open(abs_file_path, "rb") as f:
+                            linked_path = f.read().decode().strip()
                     except Exception as e:
-                        logger.error(f'Failed to read file {abs_file_path} for '
-                                     f'job {job_id}, detail: {str(e)}')
+                        logger.error(
+                            f"Failed to read file {abs_file_path} for "
+                            f"job {job_id}, detail: {str(e)}"
+                        )
                         raise
 
-                    if f'{job_output_path}/'.startswith(linked_path.rstrip('/') + '/'):
+                    if f"{job_output_path}/".startswith(linked_path.rstrip("/") + "/"):
                         # link files are not allowed to point to the job output dir or
                         # any of its ancestors
-                        logger.error(f'Found invalid input path {linked_path} for job '
-                                     f'{job_id} pointing to an ancestor of the job '
-                                     f'output dir: {job_output_path}')
-                        raise ValueError(f'Invalid input path: {linked_path}')
+                        logger.error(
+                            f"Found invalid input path {linked_path} for job "
+                            f"{job_id} pointing to an ancestor of the job "
+                            f"output dir: {job_output_path}"
+                        )
+                        raise ValueError(f"Invalid input path: {linked_path}")
 
-                    self._find_all_file_paths(linked_path, file_paths,
-                                              visited_paths)  # recursive call
-                file_paths.add(abs_file_path.replace(self.fs_mount_base_dir, '',
-                                                  1).lstrip('/'))
+                    self._find_all_file_paths(
+                        linked_path, file_paths, visited_paths
+                    )  # recursive call
+                file_paths.add(
+                    abs_file_path.replace(self.fs_mount_base_dir, "", 1).lstrip("/")
+                )

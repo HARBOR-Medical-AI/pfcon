@@ -18,6 +18,7 @@ With Docker or Podman, [Docker Compose](https://docs.docker.com/compose/) and
 ```shell
 git clone https://github.com/HARBOR-Medical-AI/pfcon.git
 cd pfcon
+just code-setup   # once: each push then runs CI's checks first
 just
 ```
 
@@ -98,7 +99,7 @@ Compute `docker` means the engine, whether Docker or Podman. `just unset-storage
 | `just up` | build the images, start the stack and wait until pfcon answers |
 | `just down` | stop the stack |
 | `just nuke` | `down`, then remove the stack's jobs, its volumes and its storeBase |
-| `just test-unit` | the mocked API tests and `tests/compute`, with no stack |
+| `just test-unit` | every test but the integration suites, with no stack |
 | `just test-integration` | `up`, then the integration tests of the storage mode, in the running pfcon |
 | `just test-all` | `test-unit`, then `test-integration` |
 | `just test <args>` | pytest with these arguments in the running pfcon, e.g. `just test tests/test_resources_fslink.py -k links` |
@@ -107,6 +108,8 @@ Compute `docker` means the engine, whether Docker or Podman. `just unset-storage
 | `just dev-run <command>` | a command in the development image, as yourself, with the checkout at `/app` |
 | `just docker-compose <args>` | `docker compose` or `podman compose` on the stack, e.g. `just storage=swift docker-compose logs swift_service` |
 | `just lock`, `just lock-upgrade <package>`, `just lock-check` | refresh `uv.lock`, bump one package, check the lock |
+| `just check`, `just format`, `just lint-fix` | CI's checks of the code; apply Ruff's style; apply Ruff's fixes (see below) |
+| `just code-setup` | turn on the pre-push hook, which runs `just check` |
 | `just kind-create`, `just kind-delete` | the kind cluster and its registry, for Kubernetes |
 
 `just --list` lists them all. Every recipe exits with the status of what it ran, so a failing
@@ -117,7 +120,9 @@ to the tests needs no rebuild: run `just test <args>` again. The op-job images h
 copy of `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run `just up`, which
 rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
 development image itself. `just test-integration` runs the integration suite of the storage
-mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. To run
+mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. The
+integration suites carry the pytest mark `integration`, and `just test-unit` runs every other
+test: a new test file runs there unless it carries the mark. To run
 one unit test without a stack, use `just dev-run python -m pytest tests/test_resources_mocked.py -k <name>`.
 
 The job containers write the storeBase (`CHRIS_REMOTE_FS/`) as root. `just nuke` removes it
@@ -232,6 +237,44 @@ checkout a `.venv` for your editor, on Linux and on macOS. `.python-version` ask
 The op-job images install the storage client of their mode at the versions of the lock:
 the `swift` and `s3` dependency groups name them.
 
+### Check your changes before pushing
+
+CI's `Checks` job runs four checks on every pull request against master. Format and lint
+read every Python file git lists. Typecheck reads the folders that `[tool.mypy]` names.
+Run them before you push:
+
+```shell
+just check                # the four below; each runs even when one before it failed
+just format-check         # Ruff's default style; `just format` applies it
+just lint                 # Bandit, pyflakes, dodgy and Pylint as Codacy runs them for
+                          #   CUBE, and the docstring and comment rules; `just lint-fix`
+                          #   fixes some
+just typecheck            # mypy, with the settings of [tool.mypy] in pyproject.toml
+just scripts-test         # scripts/test_*.py: the tests of the checks' scripts
+```
+
+`just check` builds the development image first, so the checkers are those of the lock.
+The single checks use the image there is: if one says a tool is missing, `just check`
+builds a new one.
+
+`just code-setup`, run once per clone, turns on a pre-push hook (`.githooks/pre-push`), and
+git then ignores this clone's `.git/hooks`. The hook runs `just check`;
+`git push --no-verify` skips it. The checks read the checked-out tree, not the commits a
+push sends. So push what is checked out, and commit or stash (`git stash -u`) other
+changes first.
+
+The rules of comments and docstrings are in `CLAUDE.md`. Rewrite a text that breaks them:
+they are never silenced. Silence a false positive of another tool as the code does, e.g.
+`# nosec B105 - a development value` for Bandit.
+
+`just audit` lists the known advisories of the locked packages. CI runs it daily and on
+lockfile changes, without blocking a merge.
+
+The checkers, and the scripts of `scripts/`, are _CUBE_'s, at the versions of its lock.
+A new Ruff, mypy or Pylint can fail every pull request. Bump one alone, with
+`just lock-upgrade <tool>`, in _CUBE_ and pfcon together, each in a pull request that fixes
+what it reports. A rule of `scripts/comments.py` that misfires gets fixed in both too.
+
 ### Swarm
 
 pfcon still accepts `CONTAINER_ENV=swarm`, but it is unsupported: no recipe or CI job runs it.
@@ -260,7 +303,7 @@ node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 | Variable | Description |
 |---|---|
 | `APPLICATION_MODE` | `production` (the default) reads the secrets below. Any other value selects the development settings, with the fixed credentials `pfcon` / `pfcon1234`. `python -m pfcon` defaults to `dev` |
-| `SECRET_KEY` | [Flask secret key](https://flask.palletsprojects.com/en/stable/config/#SECRET_KEY), which signs pfcon's tokens |
+| `SECRET_KEY` | [Flask secret key](https://flask.palletsprojects.com/en/stable/config/#SECRET_KEY), which signs pfcon's tokens. pfcon refuses to start with an empty one. Give it 32 bytes or more, as RFC 7518 asks for HS256 |
 | `PFCON_USER` | pfcon's auth user |
 | `PFCON_PASSWORD` | pfcon's auth user's password |
 | `PFCON_INNETWORK` | (bool) whether pfcon is deployed "in-network": `true` for every storage mode but `zipfile`, which needs `false` (default: `false`) |

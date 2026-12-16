@@ -1,8 +1,9 @@
-"""
-Module containining the base abstract class for handling data storage.
-"""
+"""Module containining the base abstract class for handling data storage."""
 
+import io
 import logging
+from collections.abc import Mapping
+from typing import Any
 import os
 import abc
 import shutil, errno
@@ -12,49 +13,48 @@ logger = logging.getLogger(__name__)
 
 
 class BaseStorage(abc.ABC):
-
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         self.config = config
 
     @abc.abstractmethod
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
-        """
-        Store the files/directories specified in the input data at the specified
-        local incoming directory. The data parameter and its interpretation depends on
-        the concrete storage subclass.
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Store the files and directories of the input data in the incoming directory.
+
+        What the data is, and how it is read, depends on the concrete storage subclass.
         """
         ...
 
     @abc.abstractmethod
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
-        """
-        Return the data from the local outgoing directory. The returned data and its
-        interpretation depends on the concrete storage subclass.
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
+        """Return the data of the local outgoing directory.
+
+        What the data is depends on the concrete storage subclass.
         """
         ...
 
-    def delete_data(self, job_dir):
-        """
-        Delete job data from the local storage.
-        """
+    def delete_data(self, job_dir: str) -> None:
+        """Delete job data from the local storage."""
         shutil.rmtree(job_dir)
 
-    def process_chrislink_files(self, job_incoming_dir):
-        """
-        Rearrange the local job incoming directory tree by creating folders that trace
-        the source dirs pointed by ChRIS link files.
+    def process_chrislink_files(self, job_incoming_dir: str) -> int:
+        """Expand the ChRIS link files of the job's incoming directory tree.
+
+        Each link file gives way to a folder named after the source dir it points to,
+        with a copy of that source. Return the number of links.
         """
         self.job_incoming_dir = job_incoming_dir
-        self._linked_paths = set()
+        self._linked_paths: set[str] = set()
         self._nlinks = 0
-        self._already_copied_src_set = set()
+        self._already_copied_src_set: set[str] = set()
 
         self._process_chrislink_files(job_incoming_dir)
 
         linked_path_top_folders = set()
         for path in self._linked_paths:
-            linked_path_top_folders.add(path.split('/', 1)[0])
+            linked_path_top_folders.add(path.split("/", 1)[0])
 
         for folder in linked_path_top_folders:
             if folder not in self._linked_paths:
@@ -64,17 +64,16 @@ class BaseStorage(abc.ABC):
                     pass
         return self._nlinks
 
-    def _process_chrislink_files(self, dir):
-        """
-        Recursively expand (substitute by actual folders) and remove ChRIS link files.
+    def _process_chrislink_files(self, directory):
+        """Expand ChRIS link files into the folders they point to, and remove them.
 
-        Uses os.scandir to snapshot the directory contents before expansion so that
-        directories created by copysrc are not walked again by the outer loop — they are
-        handled exclusively by the explicit recursive call on dst_path.  This eliminates
-        the double-traversal that occurred with os.walk.
+        This recurses into the directory tree. os.scandir snapshots a directory before
+        the expansion. So the outer loop skips the directories that copysrc creates:
+        only the explicit recursive call on dst_path walks them. os.walk walked them
+        twice.
         """
         try:
-            with os.scandir(dir) as it:
+            with os.scandir(directory) as it:
                 entries = list(it)
         except (FileNotFoundError, NotADirectoryError):
             return
@@ -85,13 +84,18 @@ class BaseStorage(abc.ABC):
                 subdirs.append(entry.path)
                 continue
 
-            if not (entry.is_file(follow_symlinks=False) and entry.name.endswith('.chrislink')):
+            if not (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".chrislink")
+            ):
                 continue
 
             link_file_path = entry.path
 
-            if not any(link_file_path.startswith(p) for p in self._already_copied_src_set):  # only expand a link once
-                with open(link_file_path, 'rb') as f:
+            if not any(
+                link_file_path.startswith(p) for p in self._already_copied_src_set
+            ):  # only expand a link once
+                with open(link_file_path, "rb") as f:
                     rel_path = f.read().decode().strip()
                     abs_path = os.path.join(self.job_incoming_dir, rel_path)
 
@@ -99,8 +103,8 @@ class BaseStorage(abc.ABC):
                         rel_path = os.path.dirname(rel_path)
                         abs_path = os.path.dirname(abs_path)
 
-                    source_trace_dir = rel_path.replace('/', '_')
-                    dst_path = os.path.join(dir, source_trace_dir)
+                    source_trace_dir = rel_path.replace("/", "_")
+                    dst_path = os.path.join(directory, source_trace_dir)
 
                     if not os.path.isdir(dst_path):  # only copy once to a dest path
                         try:
@@ -120,7 +124,7 @@ class BaseStorage(abc.ABC):
 
     @staticmethod
     def _link_or_copy(src, dst):
-        """Hard-link src to dst; fall back to a data copy if cross-device or unsupported."""
+        """Hard-link src to dst, or copy its data if a link is cross-device or fails."""
         try:
             os.link(src, dst)
         except OSError:
@@ -128,8 +132,7 @@ class BaseStorage(abc.ABC):
 
     @staticmethod
     def copysrc(src, dst):
-        """
-        Copy src (file or directory tree) to dst.
+        """Copy src (file or directory tree) to dst.
 
         Prefers hard links over data copies: both source and destination are always
         inside job_incoming_dir (same POSIX filesystem), so os.link is O(1) instead

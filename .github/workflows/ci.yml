@@ -1,5 +1,6 @@
-# Test pfcon on Docker, Podman and Kubernetes, and CUBE against pfcon's image. When all
-# pass, build the images for three platforms, and push them on a push to master or a tag.
+# Check pfcon's code, test it on Docker, Podman and Kubernetes, and test CUBE against
+# pfcon's image. When the tests pass, build the images for three platforms, and push them
+# on a push to master or a tag.
 
 name: CI
 
@@ -33,6 +34,37 @@ jobs:
       # fails fast on a pyproject.toml edit without a matching `just lock`, rather than later
       # inside an image build with a less obvious message
       - run: uv lock --check
+
+  # `just check`'s four checks, as CUBE runs them. Not on a tag, whose commit passed them
+  # on master: `build` does not wait for this job.
+  checks:
+    name: Checks
+    if: github.ref_type == 'branch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: just prefer docker
+      # as CUBE's job: the dev image, which the checks run in, and fslink's op-job image
+      - id: build
+        run: just build
+      # each check runs even when one before it failed, as `just check` does
+      - name: Format
+        run: just format-check
+      - name: Lint
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just lint
+      - name: Types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just typecheck
+      - name: Scripts' tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just scripts-test
 
   test:
     name: tests (${{ matrix.compute }}, ${{ matrix.engine }}, ${{ matrix.storage }})
