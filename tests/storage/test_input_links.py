@@ -304,3 +304,39 @@ def test_a_link_in_a_folder_whose_path_extends_a_copied_one_is_expanded(
 
     assert result["nfiles"] == 2
     assert files_under(tmp_path) == [f"{expanded(UPLOADS)}_{first}/f1.txt"]
+
+
+@pytest.mark.parametrize("other", ["foo2", "bar"], ids=["extends", "control"])
+def test_a_linked_folder_whose_path_extends_the_input_is_staged_at_its_link(
+    backend, other
+):
+    backend.put("home/foo/uploads/own.txt", "own")
+    backend.put(f"home/{other}/uploads/f/a.txt", "a")
+    backend.link(f"home/foo/SHARED/home_{other}_uploads_f", f"home/{other}/uploads/f")
+
+    result = backend.store("home/foo")
+
+    assert result["nfiles"] == 2
+    assert backend.staged() == [
+        f"SHARED/home_{other}_uploads_f/a.txt",
+        "uploads/own.txt",
+    ]
+
+
+def test_an_input_that_names_a_file_is_staged_at_its_name(backend):
+    backend.put(f"{UPLOADS}/scan.dcm", "scan")
+
+    result = backend.store(f"{UPLOADS}/scan.dcm")
+
+    assert result["nfiles"] == 1
+    assert backend.staged() == ["scan.dcm"]
+
+
+def test_a_key_with_a_double_slash_is_staged_inside_the_incoming_dir(object_backend):
+    # Swift and S3 take any key, such as one written by another tool
+    object_backend.put(f"{UPLOADS}/x//b.txt", "b")
+
+    result = object_backend.store(f"{UPLOADS}/x")
+
+    assert result["nfiles"] == 1
+    assert object_backend.staged() == ["b.txt"]

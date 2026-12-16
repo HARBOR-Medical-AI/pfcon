@@ -58,8 +58,8 @@ class S3Storage(BaseStorage):
                         )
                         raise
 
-                    local_file_path = obj_path.replace(s3_path, "", 1).lstrip("/")
-                    local_file_path = os.path.join(job_incoming_dir, local_file_path)
+                    rel_file_path = self.incoming_path(obj_path, s3_path)
+                    local_file_path = os.path.join(job_incoming_dir, rel_file_path)
 
                     try:
                         with open(local_file_path, "wb") as f:

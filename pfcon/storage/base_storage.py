@@ -8,7 +8,7 @@ import os
 import abc
 import shutil, errno
 
-from .storagemanager import in_tree
+from .storagemanager import in_tree, tree_relative
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +123,17 @@ class BaseStorage(abc.ABC):
 
         for subdir in subdirs:
             self._process_chrislink_files(subdir)
+
+    @staticmethod
+    def incoming_path(obj_path: str, input_path: str) -> str:
+        """Return where an input's file goes, relative to the incoming directory."""
+        # An input that names a file lands at its name, a file below it at its relative
+        # path. A file reached through a link keeps its whole path, as in CUBE's zip.
+        if obj_path == input_path:
+            return os.path.basename(obj_path)
+        relative = tree_relative(obj_path, input_path)
+        # an object's key may hold a double slash, which must not make the path absolute
+        return (obj_path if relative is None else relative).lstrip("/")
 
     @staticmethod
     def _link_or_copy(src, dst):

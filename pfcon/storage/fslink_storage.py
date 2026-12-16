@@ -53,7 +53,7 @@ class FSLinkStorage(BaseStorage):
                 if f_path not in all_file_paths:  # copy a given file only once
                     fs_file_path = os.path.join(self.fs_mount_base_dir, f_path)
 
-                    rel_file_path = f_path.replace(storage_path, "", 1).lstrip("/")
+                    rel_file_path = self.incoming_path(f_path, storage_path)
                     local_file_path = os.path.join(job_incoming_dir, rel_file_path)
 
                     try:
