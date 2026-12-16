@@ -129,9 +129,15 @@ class AbstractManager(ABC, Generic[J]):
                      resources_dict: ResourcesDict, env: List[str],
                      uid: Optional[int], gid: Optional[int],
                      mounts_dict: MountsDict,
-                     extra_labels: Optional[dict] = None) -> J:
+                     extra_labels: Optional[dict] = None,
+                     networks: Optional[List[str]] = None) -> J:
         """
         Schedule a new job and return the job object.
+
+        :param networks: names of the networks the job joins before it starts, so that
+                         its first request can reach the services on them. Docker and
+                         Podman use them; Kubernetes pods share the cluster's network,
+                         and Swarm, unsupported, ignores them.
         """
         ...
 

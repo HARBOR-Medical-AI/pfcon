@@ -1,6 +1,5 @@
 
 from logging.config import dictConfig
-from importlib.metadata import Distribution
 
 from environs import Env
 
@@ -8,9 +7,7 @@ from .storage.swiftmanager import SwiftManager
 from .storage.s3manager import S3Manager
 from .compute.memsize import Memsize
 from .compute._helpers import get_storebase_from_docker
-
-
-pkg = Distribution.from_name(__package__)
+from .__version__ import __version__
 
 
 class Config:
@@ -20,7 +17,7 @@ class Config:
     STATIC_FOLDER = 'static'
     DEBUG = False
     TESTING = False
-    SERVER_VERSION = pkg.version
+    SERVER_VERSION = __version__
 
     def __init__(self):
         # Environment variables

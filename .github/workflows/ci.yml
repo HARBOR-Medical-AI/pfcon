@@ -1,5 +1,5 @@
-# run pfcon unit tests (nosetests) and CUBE integration tests.
-# If all tests pass, build a multi-arch image and push to DockerHub.
+# Test pfcon on Docker, Podman and Kubernetes, and CUBE against pfcon's image. When all
+# pass, build the images for three platforms, and push them on a push to master or a tag.
 
 name: CI
 
@@ -11,243 +11,268 @@ on:
   pull_request:
     branches: [ master ]
 
+# every job only reads the repository; the image push logs in with its own credentials
+permissions:
+  contents: read
+
 jobs:
-  test-pfcon:
-    name: tests (pfcon)
-    runs-on: ubuntu-24.04
+  lockfiles:
+    name: Lockfiles are current
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Build and run tests
-        run: ./make.sh -i -N -F fslink
-      - name: Tear down
-        run: |
-          ./unmake.sh -N -F fslink
-          sudo rm -fr ./CHRIS_REMOTE_FS
-  test-pfcon-k8s:
-    name: tests (pfcon on kubernetes)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Start local Docker registry
-        run: |
-          docker run -d --restart=always \
-            -p 127.0.0.1:5005:5000 \
-            --name pfcon-k8s-registry registry:2
-      - name: Write kind config
-        run: |
-          # extraMounts exposes the workspace on the kind node at the same
-          # path, so the pfcon deployment's hostPath mounts of pfcon/ and
-          # tests/ (resolved from $SOURCEDIR by envsubst) work on the node.
-          cat > /tmp/kind-config.yaml <<EOF
-          kind: Cluster
-          apiVersion: kind.x-k8s.io/v1alpha4
-          nodes:
-          - role: control-plane
-            extraMounts:
-            - hostPath: ${{ github.workspace }}
-              containerPath: ${{ github.workspace }}
-          EOF
-      - name: Create kind cluster
-        uses: helm/kind-action@v1
+      - uses: actions/checkout@v6
         with:
-          cluster_name: pfcon-k8s
-          config: /tmp/kind-config.yaml
-      - name: Connect registry to kind network
+          persist-credentials: false
+      # setup-uv publishes no floating major tag past v7, and its own README pins the
+      # release commit. Bump the SHA and the version comment together, as in CUBE.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          # the uv of Dockerfile, whose comment lists every place that pins it
+          version: "0.12.13"
+      # fails fast on a pyproject.toml edit without a matching `just lock`, rather than later
+      # inside an image build with a less obvious message
+      - run: uv lock --check
+
+  test:
+    name: tests (${{ matrix.compute }}, ${{ matrix.engine }}, ${{ matrix.storage }})
+    # 26.04 ships Podman 5.7, a version the README supports (5.4 or above)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { compute: docker, engine: docker, storage: fslink, unit: true }
+          - { compute: docker, engine: docker, storage: swift }
+          - { compute: docker, engine: docker, storage: s3 }
+          - { compute: docker, engine: podman, storage: fslink, unit: true }
+          - { compute: docker, engine: podman, storage: swift }
+          - { compute: docker, engine: podman, storage: s3 }
+          - { compute: kubernetes, engine: docker, storage: zipfile }
+          - { compute: kubernetes, engine: docker, storage: fslink }
+          - { compute: kubernetes, engine: docker, storage: swift }
+          - { compute: kubernetes, engine: docker, storage: s3 }
+    steps:
+      - name: Start Podman's service
+        if: matrix.engine == 'podman'
+        run: systemctl --user start podman.service
+      # Ubuntu 26.04's AppArmor profile for pasta does not let it receive a signal from Podman,
+      # so removing the last container on a rootless network fails, and `just nuke` with it
+      # (Debian bug 1100135). CUBE's action adds the same rule.
+      - name: Let pasta receive Podman's signals
+        if: matrix.engine == 'podman'
         run: |
-          docker network connect kind pfcon-k8s-registry
-          # Configure containerd on kind nodes to resolve localhost:5005
-          # to the registry container on the kind docker network.
-          for node in $(kind get nodes --name pfcon-k8s); do
-            docker exec "$node" mkdir -p /etc/containerd/certs.d/localhost:5005
-            docker exec "$node" sh -c 'cat > /etc/containerd/certs.d/localhost:5005/hosts.toml <<TOML
-          [host."http://pfcon-k8s-registry:5000"]
-            capabilities = ["pull", "resolve"]
-          TOML'
-            docker exec "$node" systemctl restart containerd
-          done
-          # Wait for containerd and kubelet to recover after restart.
-          sleep 5
-          kubectl wait --for=condition=Ready nodes --all --timeout=120s
-      - name: Build and push opjob image
+          profile=/etc/apparmor.d/usr.bin.pasta
+          if [ -f "$profile" ] && ! grep -q 'peer=podman' "$profile"; then
+            sudo sed -i 's|^}|  signal (receive) peer=podman,\n}|' "$profile"
+            sudo apparmor_parser -r "$profile"
+          fi
+      # Third-party actions are pinned by SHA: bump the SHA and its version comment together.
+      # CUBE's action alone follows its master, on purpose.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just
+      - uses: actions/checkout@v6
+        with:
+          # no step needs git credentials: keep none for later steps and actions
+          persist-credentials: false
+      - name: Install kind and kubectl
+        if: matrix.compute == 'kubernetes'
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          kubectl_version: v1.37.4
+          install_only: true
+          ignore_failed_clean: true
+      # `just kind-create` requires envsubst, from GNU gettext: `just up` renders the
+      # manifests with it
+      - name: Install envsubst
+        if: matrix.compute == 'kubernetes'
+        run: command -v envsubst || { sudo apt-get update -q && sudo apt-get install -y -q gettext-base; }
+      - name: Log versions
         run: |
-          docker build -f opjob.Dockerfile -t localhost:5005/fnndsc/pfconopjob:dev .
-          docker push localhost:5005/fnndsc/pfconopjob:dev
-      - name: Build and run tests
-        env:
-          PFCON_OP_IMAGE: localhost:5005/fnndsc/pfconopjob:dev
-        run: ./make.sh -i -N -F fslink -O kubernetes
+          ${{ matrix.engine }} version || true
+          ${{ matrix.engine }} compose version || true
+          just --version
+      - run: just prefer ${{ matrix.engine }}
+      - run: just set-compute ${{ matrix.compute }}
+      - run: just set-storage ${{ matrix.storage }}
+      - name: Make the kind cluster
+        if: matrix.compute == 'kubernetes'
+        run: just kind-create
+      - name: Unit tests
+        id: unit
+        if: matrix.unit
+        run: just test-unit
+      # runs after a unit-test failure too, so that the job reports both, but not after a
+      # failure of the steps before
+      - name: Integration tests
+        if: ${{ success() || steps.unit.outcome == 'failure' }}
+        run: just up test-integration
+      # after a timeout too, which cancels the job. The jobs carry the justfile's job_label.
+      - name: Logs of the stack
+        if: ${{ failure() || cancelled() }}
+        run: |
+          label=$(just --evaluate job_label) || label=
+          if [ '${{ matrix.compute }}' = kubernetes ]; then
+            kubectl --context kind-pfcon-k8s get pods,jobs -o wide || true
+            kubectl --context kind-pfcon-k8s get events --sort-by=.lastTimestamp || true
+            just logs --tail=-1 || true
+            kubectl --context kind-pfcon-k8s logs --previous deploy/pfcon || true
+            kubectl --context kind-pfcon-k8s logs -l 'app in (swift,s3)' --tail=200 || true
+            if [ -n "$label" ]; then
+              kubectl --context kind-pfcon-k8s logs -l "$label" --prefix --tail=100 --max-log-requests=20 || true
+            fi
+          else
+            just docker-compose ps -a || true
+            just docker-compose logs || true
+            if [ -n "$label" ]; then
+              for job in $(${{ matrix.engine }} ps -aq --filter "label=$label"); do
+                ${{ matrix.engine }} ps -a --filter "id=$job" --format '== {{ .Names }}: {{ .Status }}' || true
+                ${{ matrix.engine }} logs --tail=100 "$job" || true
+              done
+            fi
+          fi
+      # A job of another stack on the same engine, such as CUBE's, carries pfcon's job_type
+      # label too: `just nuke` must leave it, and still remove the storeBase.
+      - name: Start a job of another stack
+        if: ${{ always() && matrix.compute == 'docker' }}
+        run: |
+          ${{ matrix.engine }} run -d --name pfcon-ci-other-job --label org.chrisproject.job_type=plugin \
+            docker.io/library/alpine sleep 600
       - name: Tear down
         if: always()
+        run: just nuke
+      - name: Check that the tear-down left the other stack's job
+        if: ${{ always() && matrix.compute == 'docker' }}
         run: |
-          ./unmake.sh -N -F fslink -O kubernetes
-          sudo rm -fr ./CHRIS_REMOTE_FS
+          if ! ${{ matrix.engine }} container inspect pfcon-ci-other-job > /dev/null 2>&1; then
+            echo "::error::just nuke removed a job of another stack"; exit 1
+          fi
+          if [ -e CHRIS_REMOTE_FS ]; then echo "::error::just nuke left the storeBase"; exit 1; fi
+          ${{ matrix.engine }} rm -f pfcon-ci-other-job > /dev/null
+
   test-cube:
     name: tests (CUBE)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t localhost/fnndsc/pfcon .
-      - run: docker build -f opjob.Dockerfile -t ghcr.io/fnndsc/pfconopjob .
-      - uses: FNNDSC/ChRIS_ultron_backEnd@master
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build pfcon's production image
+        run: docker build -t localhost/fnndsc/pfcon .
+      # As an arbitrary user and from another working directory, as on OpenShift, and with a
+      # command of its own that replaces CMD, as CUBE's does: GUNICORN_CMD_ARGS must then turn
+      # off gunicorn's control socket. pfcon must answer, and gunicorn must log no error.
+      - name: Run the production image as an arbitrary user
+        run: |
+          docker run -d --name pfcon-smoke -u 12345:0 -w / \
+            -e SECRET_KEY="$(openssl rand -hex 32)" -e PFCON_USER=pfcon -e PFCON_PASSWORD=smoke \
+            -e PFCON_INNETWORK=true -e STORAGE_ENV=fslink -e CONTAINER_ENV=kubernetes \
+            -e COMPUTE_VOLUME_TYPE=kubernetes_pvc -e VOLUME_NAME=storebase \
+            localhost/fnndsc/pfcon gunicorn -b 0.0.0.0:5005 -w 2 -t 120 pfcon.wsgi:application
+          health="import urllib.request; urllib.request.urlopen('http://localhost:5005/api/v1/health/')"
+          answered=false
+          for _ in $(seq 30); do
+            [ "$(docker container inspect -f '{{ .State.Running }}' pfcon-smoke)" = true ] || break
+            if docker exec pfcon-smoke python -c "$health" 2> /dev/null; then answered=true; break; fi
+            sleep 1
+          done
+          docker logs pfcon-smoke > smoke.log 2>&1
+          cat smoke.log
+          docker rm -f pfcon-smoke > /dev/null
+          if [ "$answered" != true ]; then echo "::error::pfcon did not answer"; exit 1; fi
+          ! grep -E '\[ERROR\]|Traceback|Control server error' smoke.log
+      # CUBE runs the op-job image of fslink by its published name: on this runner, that name
+      # is the pull request's build
+      - name: Build the op-job image
+        run: docker build -f opjob.Dockerfile -t ghcr.io/fnndsc/pfconopjob .
+      - uses: HARBOR-Medical-AI/ChRIS_ultron_backEnd@master
+        with:
+          engine: docker
+          command: test-integration
         env:
           PFCON_IMAGE: localhost/fnndsc/pfcon
 
   build:
-    needs: [test-pfcon, test-pfcon-k8s, test-cube]
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.image }})
+    needs: [lockfiles, test, test-cube]
+    runs-on: ubuntu-26.04
+    # QEMU builds arm64 and ppc64le: a hung build must not hold the runner for 6 hours
+    timeout-minutes: 60
+    # one build of an image per ref at a time, in order, so that an older run cannot push
+    # `latest` after a newer one
+    concurrency:
+      group: build-${{ github.ref }}-${{ matrix.image }}
+      cancel-in-progress: false
     # ghcr.io/fnndsc/pfcon* are FNNDSC's packages and this repository is HARBOR-Medical-AI's,
     # so the push logs in with the FNNDSC account in GHCR_USERNAME and GHCR_TOKEN, not GITHUB_TOKEN.
-    permissions:
-      contents: read
-    env:
-      PIXI_COLOR: always
+    strategy:
+      # one image's failure does not cancel the other three
+      fail-fast: false
+      matrix:
+        include:
+          - { image: pfcon, file: Dockerfile, storage: '' }
+          - { image: pfconopjob, file: opjob.Dockerfile, storage: '' }
+          - { image: pfconopjob-swift, file: opjob.Dockerfile, storage: swift }
+          - { image: pfconopjob-s3, file: opjob.Dockerfile, storage: s3 }
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-    - name: Install micromamba
-      uses: mamba-org/setup-micromamba@v2
-      with:
-        cache-downloads: true
-    - name: Install pixi
-      uses: prefix-dev/setup-pixi@194d461b21b6c5717c722ffc597fa91ed2ff29fa # v0.9.1
-      with:
-        pixi-version: v0.55.0
-        run-install: false
-    - name: Set version
-      if: startsWith(github.ref, 'refs/tags/v')
-      run: |
-        ref_name='${{ github.ref_name }}'
-        version_number="${ref_name:1}"
-        pixi project version set "$version_number"
-    - name: Docker meta
-      id: meta
-      uses: docker/metadata-action@v5
-      with:
-        images: |
-          docker.io/fnndsc/pfcon
-          ghcr.io/fnndsc/pfcon
-        tags: |
-          type=ref,event=branch
-          type=ref,event=pr
-          type=pep440,pattern={{version}}
-          type=pep440,pattern={{major}}.{{minor}}
-          type=raw,value=latest,enable={{is_default_branch}}
-    - name: Docker meta (opjob)
-      id: meta-opjob
-      uses: docker/metadata-action@v5
-      with:
-        images: |
-          docker.io/fnndsc/pfconopjob
-          ghcr.io/fnndsc/pfconopjob
-        tags: |
-          type=ref,event=branch
-          type=ref,event=pr
-          type=pep440,pattern={{version}}
-          type=pep440,pattern={{major}}.{{minor}}
-          type=raw,value=latest,enable={{is_default_branch}}
-    - name: Docker meta (opjob-swift)
-      id: meta-opjob-swift
-      uses: docker/metadata-action@v5
-      with:
-        images: |
-          docker.io/fnndsc/pfconopjob-swift
-          ghcr.io/fnndsc/pfconopjob-swift
-        tags: |
-          type=ref,event=branch
-          type=ref,event=pr
-          type=pep440,pattern={{version}}
-          type=pep440,pattern={{major}}.{{minor}}
-          type=raw,value=latest,enable={{is_default_branch}}
-    - name: Docker meta (opjob-s3)
-      id: meta-opjob-s3
-      uses: docker/metadata-action@v5
-      with:
-        images: |
-          docker.io/fnndsc/pfconopjob-s3
-          ghcr.io/fnndsc/pfconopjob-s3
-        tags: |
-          type=ref,event=branch
-          type=ref,event=pr
-          type=pep440,pattern={{version}}
-          type=pep440,pattern={{major}}.{{minor}}
-          type=raw,value=latest,enable={{is_default_branch}}
-
-      # pixi and micromamba don't have ppc64le images available, so to build
-      # images for ppc64le, we create conda environments using micromamba
-      # which are then copied into the container images. This also happens
-      # to be more efficient than running a package manager during docker
-      # build using QEMU.
-    - name: Export conda-explicit-spec
-      run: pixi project export conda-explicit-spec --frozen --ignore-pypi-errors conda-specs
-    - name: Create env for linux/amd64
-      run: micromamba create --platform linux-64      --relocate-prefix /opt/conda-env -f conda-specs/prod_linux-64_conda_spec.txt -p ./envs/linux/amd64
-    - name: Create env for linux/arm64
-      run: micromamba create --platform linux-aarch64 --relocate-prefix /opt/conda-env -f conda-specs/prod_linux-aarch64_conda_spec.txt -p ./envs/linux/arm64
-    - name: Create env for linux/ppc64le
-      run: micromamba create --platform linux-ppc64le --relocate-prefix /opt/conda-env -f conda-specs/prod_linux-ppc64le_conda_spec.txt -p ./envs/linux/ppc64le
-    - name: Build wheel
-      run: pixi run build
-
-    - uses: docker/setup-qemu-action@v3
-    - uses: docker/setup-buildx-action@v3
-    - name: Login to DockerHub
-      id: login-dockerhub
-      if: github.event_name == 'push'
-      uses: docker/login-action@v3
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_PASSWORD }}
-    - name: Login to GitHub Container Registry
-      id: login-ghcr
-      if: github.event_name == 'push'
-      uses: docker/login-action@v3
-      with:
-        registry: ghcr.io
-        username: ${{ secrets.GHCR_USERNAME }}
-        password: ${{ secrets.GHCR_TOKEN }}
-    - name: Build and push
-      uses: docker/build-push-action@v6
-      with:
-        push: ${{ steps.login-dockerhub.outcome == 'success' && steps.login-ghcr.outcome == 'success' }}
-        context: .
-        file: ./prod.Dockerfile
-        platforms: linux/amd64,linux/arm64,linux/ppc64le
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    - name: Build and push (opjob)
-      uses: docker/build-push-action@v6
-      with:
-        push: ${{ steps.login-dockerhub.outcome == 'success' && steps.login-ghcr.outcome == 'success' }}
-        context: .
-        file: ./opjob.Dockerfile
-        platforms: linux/amd64,linux/arm64,linux/ppc64le
-        tags: ${{ steps.meta-opjob.outputs.tags }}
-        labels: ${{ steps.meta-opjob.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    - name: Build and push (opjob-swift)
-      uses: docker/build-push-action@v6
-      with:
-        push: ${{ steps.login-dockerhub.outcome == 'success' && steps.login-ghcr.outcome == 'success' }}
-        context: .
-        file: ./opjob.Dockerfile
-        build-args: STORAGE_ENV=swift
-        platforms: linux/amd64,linux/arm64,linux/ppc64le
-        tags: ${{ steps.meta-opjob-swift.outputs.tags }}
-        labels: ${{ steps.meta-opjob-swift.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-    - name: Build and push (opjob-s3)
-      uses: docker/build-push-action@v6
-      with:
-        push: ${{ steps.login-dockerhub.outcome == 'success' && steps.login-ghcr.outcome == 'success' }}
-        context: .
-        file: ./opjob.Dockerfile
-        build-args: STORAGE_ENV=s3
-        platforms: linux/amd64,linux/arm64,linux/ppc64le
-        tags: ${{ steps.meta-opjob-s3.outputs.tags }}
-        labels: ${{ steps.meta-opjob-s3.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Write the version into pfcon/__version__.py
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: echo "__version__ = \"${GITHUB_REF_NAME:1}\"" > pfcon/__version__.py
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            docker.io/fnndsc/${{ matrix.image }}
+            ghcr.io/fnndsc/${{ matrix.image }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=pep440,pattern={{version}}
+            type=pep440,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      # the images these two run are pinned too: QEMU's runs privileged, and BuildKit pushes
+      # with the credentials
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Login to DockerHub
+        id: login-dockerhub
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      - name: Login to GitHub Container Registry
+        id: login-ghcr
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USERNAME }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      # a pull request builds all three platforms too, without pushing
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          push: ${{ steps.login-dockerhub.outcome == 'success' && steps.login-ghcr.outcome == 'success' }}
+          context: .
+          file: ./${{ matrix.file }}
+          build-args: ${{ matrix.storage && format('STORAGE_ENV={0}', matrix.storage) || '' }}
+          platforms: linux/amd64,linux/arm64,linux/ppc64le
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # one cache per image, so the four builds do not overwrite each other's. A cache
+          # that cannot be saved must not fail a build whose images are pushed.
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }},ignore-error=true

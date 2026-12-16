@@ -27,6 +27,7 @@ from unittest import TestCase, mock
 
 from flask import url_for
 
+from pfcon.__version__ import __version__
 from pfcon.app import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
@@ -80,6 +81,19 @@ class NewResourcesTestBase(TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         logging.disable(logging.NOTSET)
 
+    def _use_storage_service(self, storage_env):
+        """Switch the app to Swift or S3 storage, with dummy credentials."""
+        self.app.config['STORAGE_ENV'] = storage_env
+        self.app.config.setdefault('SWIFT_CONNECTION_PARAMS', {
+            'user': 'u', 'key': 'k', 'authurl': 'http://swift:8080/auth/v1.0'
+        })
+        self.app.config.setdefault('SWIFT_CONTAINER_NAME', 'users')
+        self.app.config.setdefault('S3_CONNECTION_PARAMS', {
+            'endpoint_url': 'http://s3:9000', 'access_key': 'a',
+            'secret_key': 's', 'region_name': 'us-east-1'
+        })
+        self.app.config.setdefault('S3_BUCKET_NAME', 'users')
+
 
 # ---------------------------------------------------------------------------
 # CopyJobList / CopyJob tests
@@ -92,7 +106,7 @@ class TestCopyJobList(NewResourcesTestBase):
             url = url_for('api.copyjoblist')
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertIn('server_version', response.json)
+        self.assertEqual(response.json['server_version'], __version__)
         self.assertEqual(response.json['storage_env'], 'fslink')
 
     def test_post_schedules_copy_container(self):
@@ -139,6 +153,61 @@ class TestCopyJobList(NewResourcesTestBase):
         # fslink copy needs input mount (storebase root)
         mounts = mgr.schedule_job.call_args[0][7]
         self.assertIsNotNone(mounts['inputdir_source'])
+
+        # fslink has no storage service, whose network the copy would join
+        self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
+
+    def _post_copy(self, job_id, compute_mgr_class):
+        """POST a copy job with a mocked compute manager, and return the
+        response and the manager."""
+        data = {
+            'jid': job_id,
+            'input_dirs': ['home/foo/feed/input'],
+            'output_dir': 'home/foo/feed/output',
+        }
+        with self.app.test_request_context():
+            url = url_for('api.copyjoblist')
+
+        with mock.patch(f'pfcon.base_resources.{compute_mgr_class}') as MockMgr:
+            mgr = MockMgr.return_value
+            mgr.get_job.side_effect = [
+                ManagerException('not found', status_code=404),
+            ]
+            mgr.schedule_job.return_value = 'mock_copy_job'
+            mgr.get_job_info.return_value = _make_job_info(JobStatus.notStarted)
+
+            response = self.client.post(url, data=data, headers=self.headers)
+        return response, mgr
+
+    def test_post_schedules_swift_and_s3_copy_on_pfcon_networks(self):
+        """On Docker and Podman, a Swift or S3 copy job is scheduled on
+        pfcon's networks, which it joins before it starts: its first
+        request must reach the storage service."""
+        for storage_env in ('swift', 's3'):
+            with self.subTest(storage_env=storage_env):
+                self._use_storage_service(storage_env)
+                with mock.patch('pfcon.base_resources.get_pfcon_networks',
+                                return_value=['pfcon_remote']) as get_networks:
+                    response, mgr = self._post_copy(
+                        'copy-' + storage_env + '-1', 'DockerManager')
+
+                self.assertEqual(response.status_code, 201)
+                get_networks.assert_called_once_with(
+                    self.app.config['PFCON_SELECTOR'])
+                self.assertEqual(mgr.schedule_job.call_args.kwargs['networks'],
+                                 ['pfcon_remote'])
+
+    def test_post_schedules_copy_without_networks_on_kubernetes(self):
+        """On Kubernetes the copy job's pod shares the cluster's network, so
+        it is given no network to join."""
+        self._use_storage_service('s3')
+        self.app.config['CONTAINER_ENV'] = 'kubernetes'
+        with mock.patch('pfcon.base_resources.get_pfcon_networks') as get_networks:
+            response, mgr = self._post_copy('copy-k8s-1', 'KubernetesManager')
+
+        self.assertEqual(response.status_code, 201)
+        get_networks.assert_not_called()
+        self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
 
     def test_post_idempotent_existing_copy(self):
         """If copy container already exists and is running, return
@@ -442,6 +511,52 @@ class TestPluginJobList(NewResourcesTestBase):
         scheduled_name = mgr.schedule_job.call_args[0][2]
         self.assertEqual(scheduled_name, job_id)
 
+
+    def test_post_plugin_never_joins_pfcon_networks(self):
+        """A plugin, which pfcon does not trust, joins none of pfcon's
+        networks, even with Swift or S3 storage, whose copy and upload jobs
+        do join them."""
+        for storage_env in ('swift', 's3'):
+            with self.subTest(storage_env=storage_env):
+                self._use_storage_service(storage_env)
+                job_id = 'plugin-' + storage_env + '-net-1'
+                os.makedirs(os.path.join(self.tmpdir, 'key-' + job_id, 'incoming'),
+                            exist_ok=True)
+                data = {
+                    'jid': job_id,
+                    'entrypoint': ['python3', '/usr/local/bin/simplefsapp'],
+                    'args': ['--dir', '/share/incoming'],
+                    'auid': 'cube',
+                    'number_of_workers': '1',
+                    'cpu_limit': '1000',
+                    'memory_limit': '200',
+                    'gpu_limit': '0',
+                    'image': 'fnndsc/pl-simplefsapp',
+                    'type': 'fs',
+                    'input_dirs': ['home/foo/feed/input'],
+                    'output_dir': 'home/foo/feed/output',
+                }
+                with self.app.test_request_context():
+                    url = url_for('api.pluginjoblist')
+
+                with mock.patch('pfcon.base_resources.DockerManager') as MockMgr, \
+                        mock.patch('pfcon.base_resources.get_pfcon_networks',
+                                   return_value=['pfcon_remote']):
+                    mgr = MockMgr.return_value
+                    mgr.get_job.side_effect = [
+                        ManagerException('not found', status_code=404),  # idempotency
+                        'mock_copy_job',  # copy guard
+                    ]
+                    mgr.schedule_job.return_value = 'mock_plugin_job'
+                    mgr.get_job_info.side_effect = [
+                        _make_job_info(JobStatus.finishedSuccessfully),  # copy guard
+                        _make_job_info(JobStatus.notStarted),  # schedule response
+                    ]
+                    response = self.client.post(url, data=data, headers=self.headers)
+
+                self.assertEqual(response.status_code, 201, response.json)
+                self.assertEqual(mgr.schedule_job.call_args[0][2], job_id)
+                self.assertIsNone(mgr.schedule_job.call_args.kwargs['networks'])
 
     def test_post_idempotent_existing_plugin(self):
         """If plugin container already exists and is running, return
@@ -820,14 +935,18 @@ class TestUploadJobList(NewResourcesTestBase):
                     upload_info,  # schedule response
                 ]
 
-                with mock.patch(
-                        'pfcon.resources.connect_to_pfcon_networks'):
+                with mock.patch('pfcon.base_resources.get_pfcon_networks',
+                                return_value=['pfcon_remote']):
                     response = self.client.post(url, data=data,
                                                 headers=self.headers)
 
             self.assertEqual(response.status_code, 201)
             scheduled_name = mgr.schedule_job.call_args[0][2]
             self.assertEqual(scheduled_name, job_id + '-upload')
+
+            # it joins pfcon's networks before it starts, to reach Swift
+            self.assertEqual(mgr.schedule_job.call_args.kwargs['networks'],
+                             ['pfcon_remote'])
 
             # upload worker needs no input mount
             mounts = mgr.schedule_job.call_args[0][7]
@@ -919,8 +1038,8 @@ class TestUploadJobList(NewResourcesTestBase):
                 ]
                 mgr.schedule_job.return_value = 'new_upload_job'
 
-                with mock.patch(
-                        'pfcon.resources.connect_to_pfcon_networks'):
+                with mock.patch('pfcon.base_resources.get_pfcon_networks',
+                                return_value=['pfcon_remote']):
                     response = self.client.post(url, data=data,
                                                 headers=self.headers)
 
@@ -1357,6 +1476,31 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
 
             self.assertEqual(response.status_code, 201)
             mgr.schedule_job.assert_called_once()
+        finally:
+            self.app.config['PFCON_INNETWORK'] = True
+            self.app.config['STORAGE_ENV'] = 'fslink'
+
+    def test_bad_zip_file_is_refused(self):
+        """A data_file that is not a zip gets a 400, and no job is scheduled."""
+        import io
+
+        self.app.config['PFCON_INNETWORK'] = False
+        self.app.config['STORAGE_ENV'] = 'zipfile'
+        try:
+            data = dict(self._plugin_data, jid='bad-zipfile',
+                        data_file=(io.BytesIO(b'not a zip file'), 'data.zip'))
+            with self.app.test_request_context():
+                url = url_for('api.pluginjoblist')
+            with mock.patch('pfcon.base_resources.DockerManager') as MockMgr:
+                mgr = MockMgr.return_value
+                mgr.get_job.side_effect = ManagerException(
+                    'not found', status_code=404)
+                response = self.client.post(
+                    url, data=data, headers=self.headers,
+                    content_type='multipart/form-data')
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('Bad zip file', response.json['message'])
+            mgr.schedule_job.assert_not_called()
         finally:
             self.app.config['PFCON_INNETWORK'] = True
             self.app.config['STORAGE_ENV'] = 'fslink'

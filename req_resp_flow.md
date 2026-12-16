@@ -604,7 +604,7 @@ Client                          pfcon                        Compute Cluster    
 
 This example assumes:
 - The repo is cloned at `/home/user/pfcon_fork`
-- The server was started with `./make.sh -N -F fslink` from that directory
+- The server was started with `just storage=fslink up` from that directory
 - pfcon is reachable at `http://localhost:30006`
 - STOREBASE defaults to `/home/user/pfcon_fork/CHRIS_REMOTE_FS`
 
@@ -655,7 +655,7 @@ curl -s -X POST http://localhost:30006/api/v1/copyjobs/ \
 {
   "compute": {
     "jid": "chris-jid-2",
-    "image": "ghcr.io/fnndsc/pfconopjob",
+    "image": "localhost/fnndsc/pfconopjob:dev",
     "cmd": "python -m pfcon.copy_worker /share/outgoing",
     "status": "notStarted",
     "message": "",
@@ -796,7 +796,7 @@ curl -s -X POST http://localhost:30006/api/v1/deletejobs/ \
 {
   "compute": {
     "jid": "chris-jid-2",
-    "image": "ghcr.io/fnndsc/pfconopjob",
+    "image": "localhost/fnndsc/pfconopjob:dev",
     "cmd": "python -m pfcon.delete_worker /share/outgoing",
     "status": "notStarted",
     "message": "",

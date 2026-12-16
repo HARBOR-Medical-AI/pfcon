@@ -1,0 +1,58 @@
+# pfcon's development stack, for `docker compose` and `podman compose`. Run it with just, which
+# sets the variables below and adds docker-compose_swift.yml or docker-compose_s3.yml.
+#
+# Every port listens on 127.0.0.1 and has the number it has on the kind cluster of
+# `just kind-create`: pfcon answers at localhost:30006 whatever runs it.
+
+services:
+  pfcon:
+    image: ${PFCON_IMAGE:?Please run me using just.}
+    build:
+      context: .
+      args:
+        ENVIRONMENT: local
+    command: python -m pfcon
+    # DevConfig creates the Swift container or S3 bucket at start: retry until it answers
+    restart: on-failure
+    stdin_open: true
+    tty: true
+    environment:
+      APPLICATION_MODE: development
+      # no bytecode in the bind-mounted checkout, where root would own it
+      PYTHONDONTWRITEBYTECODE: "1"
+      PFCON_INNETWORK: ${PFCON_INNETWORK:?Please run me using just.}
+      STORAGE_ENV: ${STORAGE_ENV:?Please run me using just.}
+      CONTAINER_ENV: ${CONTAINER_ENV:?Please run me using just.}
+      COMPUTE_VOLUME_TYPE: host
+      # pfcon and its job containers see the same host folder as storeBase
+      STOREBASE: ${STOREBASE:?Please run me using just.}
+      PFCON_OP_IMAGE: ${PFCON_OP_IMAGE:?Please run me using just.}
+      # the label of this stack's jobs, by which `just nuke` removes them and no one else's
+      JOB_LABELS: ${JOB_LABELS:?Please run me using just.}
+      # how pfcon finds its own container, whose networks its Swift and S3 jobs join: not by
+      # CUBE's org.chrisproject.role=pfcon, so that both stacks can run on one engine
+      PFCON_SELECTOR: org.chrisproject.role=pfcon-dev
+    volumes:
+      - ${STOREBASE}:/var/local/storeBase:z
+      - ./pfcon:/app/pfcon:z
+      - ./tests:/app/tests:z
+      - ${DOCKER_SOCK:?Please run me using just.}:/var/run/docker.sock
+    # On an SELinux host, a container may not use the engine's socket: this lifts that for
+    # pfcon alone, as Podman's documentation advises. Without SELinux it changes nothing.
+    security_opt:
+      - label=disable
+    ports:
+      - "127.0.0.1:30006:5005"
+    healthcheck:
+      # CMD-SHELL, not CMD: Podman 5.7 splits a CMD test's arguments at their spaces
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:5005/api/v1/health/')\""]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - remote
+    labels:
+      org.chrisproject.role: "pfcon-dev"
+
+networks:
+  remote:

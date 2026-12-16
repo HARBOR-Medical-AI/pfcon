@@ -1,0 +1,206 @@
+"""Unit tests of KubernetesManager against canned API server responses.
+
+kubernetes 37's client parses every response into typed models. These tests give the
+real client responses written by hand in the API server's JSON shape, through a fake HTTP
+layer, so they need no cluster.
+"""
+
+import io
+import json
+import unittest
+from unittest import mock
+
+import urllib3
+
+from pfcon.compute.abstractmgr import JobStatus, ManagerException
+
+JOB_PATH = "/apis/batch/v1/namespaces/default/jobs/jid-1"
+
+
+def job(status):
+    """Return a Job as the API server sends it, with the given status."""
+    return {
+        "kind": "Job",
+        "apiVersion": "batch/v1",
+        "metadata": {"name": "jid-1", "namespace": "default", "futureField": {}},
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [
+                        {"name": "jid-1", "image": "img", "command": ["python", "x"]}
+                    ],
+                    "restartPolicy": "Never",
+                }
+            }
+        },
+        "status": status,
+    }
+
+
+def pod(phase, state):
+    """Return a list of one pod, in the given phase, whose container is in the given state."""
+    return {
+        "kind": "PodList",
+        "apiVersion": "v1",
+        "metadata": {},
+        "items": [
+            {
+                "metadata": {"name": "jid-1-abcde"},
+                "spec": {"containers": [{"name": "jid-1", "image": "img"}]},
+                "status": {
+                    "phase": phase,
+                    "containerStatuses": [
+                        {
+                            "name": "jid-1",
+                            "image": "img",
+                            "imageID": "",
+                            "ready": False,
+                            "restartCount": 0,
+                            "state": state,
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+
+class FakeApiServer:
+    """Answer the client's HTTP requests from routes of a method and a path fragment."""
+
+    def __init__(self):
+        self.routes = []
+        self.requests = []
+
+    def route(self, method, fragment, status, body, content_type="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.routes.append((method, fragment, status, data, content_type))
+
+    def urlopen(self, method, url, body=None, headers=None, **kwargs):
+        self.requests.append((method, url, body))
+        for route_method, fragment, status, data, content_type in self.routes:
+            if route_method == method and fragment in url:
+                return urllib3.HTTPResponse(
+                    body=io.BytesIO(data),
+                    status=status,
+                    headers={"Content-Type": content_type},
+                    preload_content=kwargs.get("preload_content", True),
+                )
+        raise AssertionError(f"no route for {method} {url}")
+
+
+class TestKubernetesManagerResponses(unittest.TestCase):
+    def setUp(self):
+        from pfcon.compute.kubernetesmgr import KubernetesManager
+
+        self.server = FakeApiServer()
+        patcher = mock.patch.object(urllib3.PoolManager, "urlopen", self.server.urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with mock.patch("pfcon.compute.kubernetesmgr.k_config.load_incluster_config"):
+            self.mgr = KubernetesManager(
+                {"VOLUME_NAME": "pvc", "JOB_NAMESPACE": "default", "JOB_LABELS": {}}
+            )
+
+    def info(self, status):
+        self.server.route("GET", JOB_PATH, 200, job(status))
+        return self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+
+    def test_complete_job(self):
+        info = self.info(
+            {
+                "conditions": [
+                    {"type": "SuccessCriteriaMet", "status": "True"},
+                    {"type": "Complete", "status": "True"},
+                ],
+                "completionTime": "2026-12-15T10:02:00Z",
+                "succeeded": 1,
+            }
+        )
+        self.assertEqual(info.status, JobStatus.finishedSuccessfully)
+        self.assertEqual(info.timestamp, "2026-12-15T10:02:00+00:00")
+        self.assertEqual((info.image, info.cmd), ("img", "python x"))
+
+    def test_failed_job(self):
+        info = self.info(
+            {
+                "conditions": [
+                    {
+                        "type": "Failed",
+                        "status": "True",
+                        "message": "Job has reached the specified backoff limit",
+                    }
+                ],
+                "failed": 1,
+            }
+        )
+        self.assertEqual(info.status, JobStatus.finishedWithError)
+        self.assertEqual(info.message, "Job has reached the specified backoff limit")
+
+    def test_running_job(self):
+        self.assertEqual(self.info({"active": 1}).status, JobStatus.started)
+
+    def test_job_with_an_empty_status(self):
+        self.assertEqual(self.info({}).status, JobStatus.started)
+
+    def test_api_errors(self):
+        """A missing job keeps its 404, and a server error becomes a 503."""
+        for status, expected in ((404, 404), (500, 503)):
+            with self.subTest(status=status):
+                self.server.routes.clear()
+                self.server.route(
+                    "GET", JOB_PATH, status, {"kind": "Status", "code": status}
+                )
+                with self.assertRaises(ManagerException) as cm:
+                    self.mgr.get_job("jid-1")
+                self.assertEqual(cm.exception.status_code, expected)
+
+    def test_logs_come_back_verbatim(self):
+        """A log that looks like JSON stays text, and an OOM kill follows it. The pods
+        are those of the job, and the log is its tail."""
+        self.server.route("GET", JOB_PATH, 200, job({"failed": 1}))
+        oom_killed = {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}
+        self.server.route("GET", "/pods?", 200, pod("Failed", oom_killed))
+        self.server.route("GET", "/log", 200, b'{"a": 1}\n', "text/plain")
+        logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, '{"a": 1}\n\nOOMKilled')
+        urls = [url for _, url, _ in self.server.requests]
+        self.assertTrue(
+            any(
+                "/pods?" in url and "labelSelector=job-name%3Djid-1" in url
+                for url in urls
+            ),
+            urls,
+        )
+        self.assertTrue(
+            any(
+                "/pods/jid-1-abcde/log?" in url and "tailLines=1000" in url
+                for url in urls
+            ),
+            urls,
+        )
+
+    def test_logs_of_a_creating_container(self):
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+        creating = {"waiting": {"reason": "ContainerCreating"}}
+        self.server.route("GET", "/pods?", 200, pod("Pending", creating))
+        message = 'container "jid-1" is waiting to start: ContainerCreating'
+        self.server.route(
+            "GET", "/log", 400, {"kind": "Status", "message": message, "code": 400}
+        )
+        logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, message)
+
+    def test_remove_job(self):
+        self.server.route("GET", JOB_PATH, 200, job({"succeeded": 1}))
+        self.server.route(
+            "DELETE", JOB_PATH, 200, {"kind": "Status", "status": "Success"}
+        )
+        self.mgr.remove_job(self.mgr.get_job("jid-1"))
+        method, _, body = self.server.requests[-1]
+        self.assertEqual(method, "DELETE")
+        self.assertEqual(json.loads(body)["propagationPolicy"], "Background")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,10 +19,12 @@ import io
 import logging
 import os
 import shutil
+import socket
 import time
 import json
 from unittest import TestCase
 
+import docker
 from flask import url_for
 
 from pfcon.app import create_app
@@ -97,6 +99,12 @@ class NewResourcesSwiftTests(TestCase):
             except ManagerException:
                 pass
 
+    def assertJobSucceeded(self, response):
+        """Assert that a job finished successfully, showing its logs if not."""
+        compute = response.json['compute']
+        self.assertEqual(compute['status'], 'finishedSuccessfully',
+                         f"the job's logs:\n{compute.get('logs')}")
+
 
 class TestFullLifecycleSwift(NewResourcesSwiftTests):
     """Full end-to-end test of the new client-managed job flow with Swift."""
@@ -126,8 +134,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 status = response.json['compute']['status']
                 if status == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Verify files were copied to storebase
             incoming = os.path.join(self.storebase_mount, 'key-' + job_id,
@@ -166,8 +173,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 status = response.json['compute']['status']
                 if status == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # 5. Get output file metadata
             with self.app.test_request_context():
@@ -204,8 +210,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 status = response.json['compute']['status']
                 if status == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Verify files were uploaded to Swift
             swift_files = list(self.swift_manager.ls(self.swift_output_path))
@@ -229,8 +234,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 status = response.json['compute']['status']
                 if status == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Verify storebase data was deleted
             key_dir = os.path.join(self.storebase_mount, 'key-' + job_id)
@@ -298,8 +302,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 if status == 'finishedSuccessfully':
                     break
 
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Verify ChRIS links were followed
             incoming = os.path.join(self.storebase_mount, 'key-' + job_id,
@@ -352,8 +355,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
                 response = self.client.get(copy_url, headers=self.headers)
                 if response.json['compute']['status'] == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             plugin_data = {
                 'jid': job_id,
@@ -378,8 +380,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
                 response = self.client.get(plugin_url, headers=self.headers)
                 if response.json['compute']['status'] == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Now test upload idempotency
             upload_data = {
@@ -404,8 +405,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
                 status = response.json['compute']['status']
                 if status == 'finishedSuccessfully':
                     break
-            self.assertEqual(response.json['compute']['status'],
-                             'finishedSuccessfully')
+            self.assertJobSucceeded(response)
 
             # Verify files were uploaded to Swift
             swift_files = list(self.swift_manager.ls(self.swift_output_path))
@@ -431,6 +431,39 @@ class TestCopyJobListSwift(NewResourcesSwiftTests):
         self.assertEqual(response.json['storage_env'], 'swift')
         self.assertIn('swift_auth_url', response.json)
 
+    def test_copy_job_starts_on_pfcon_networks(self):
+        """On Docker and Podman, the copy job is created on pfcon's networks
+        and on no other. Started first and connected after, it could make its
+        first request to Swift before it joined them, and fail."""
+        if self.container_env != 'docker':
+            self.skipTest("a Kubernetes job's pod shares the cluster's network")
+        job_id = 'new-swift-net-1'
+        with self.app.test_request_context():
+            copy_list_url = url_for('api.copyjoblist')
+        copy_data = {
+            'jid': job_id,
+            'input_dirs': [self.swift_input_path],
+            'output_dir': self.swift_output_path,
+        }
+
+        try:
+            response = self.client.post(copy_list_url, data=copy_data,
+                                        headers=self.headers)
+            self.assertEqual(response.status_code, 201)
+
+            with self.app.test_request_context():
+                job = get_compute_mgr(self.container_env).get_job(job_id + '-copy')
+            # pfcon's networks, read from its own container, where these tests run
+            pfcon = docker.from_env().containers.get(socket.gethostname())
+            pfcon_networks = pfcon.attrs['NetworkSettings']['Networks']
+            self.assertTrue(pfcon_networks)
+            self.assertEqual(sorted(job.attrs['NetworkSettings']['Networks']),
+                             sorted(pfcon_networks))
+        finally:
+            self._remove_container(job_id + '-copy')
+            shutil.rmtree(os.path.join(self.storebase_mount, 'key-' + job_id),
+                          ignore_errors=True)
+
 
 class TestPluginJobListSwift(NewResourcesSwiftTests):
     """Test PluginJobList resource with swift."""
@@ -453,7 +486,6 @@ class TestDeleteJobNoDataSwift(NewResourcesSwiftTests):
         data = {'jid': 'nonexistent-job'}
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json['compute']['status'],
-                         'finishedSuccessfully')
+        self.assertJobSucceeded(response)
         self.assertEqual(response.json['compute']['message'],
                          'deleteSkipped')

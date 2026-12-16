@@ -1,4 +1,5 @@
 
+import logging
 import shlex
 from typing import List, Optional, AnyStr
 
@@ -9,6 +10,9 @@ import docker
 
 from .abstractmgr import (AbstractManager, Image, JobName, ResourcesDict,
                           MountsDict, JobInfo, TimeStamp, ManagerException, JobStatus)
+
+
+logger = logging.getLogger(__name__)
 
 
 class DockerManager(AbstractManager[Container]):
@@ -34,7 +38,8 @@ class DockerManager(AbstractManager[Container]):
     def schedule_job(self, image: Image, command: List[str], name: JobName,
                      resources_dict: ResourcesDict, env: List[str], uid: Optional[int],
                      gid: Optional[int], mounts_dict: MountsDict,
-                     extra_labels: Optional[dict] = None) -> Container:
+                     extra_labels: Optional[dict] = None,
+                     networks: Optional[List[str]] = None) -> Container:
 
         if resources_dict['number_of_workers'] != 1:
             raise ManagerException(
@@ -74,7 +79,10 @@ class DockerManager(AbstractManager[Container]):
 
         labels = {**self.job_labels, **self.translate_labels(extra_labels)}
 
-        return self.__docker.containers.run(
+        # The job starts only once it is on all its networks: started first, it could
+        # make its first request before it joined them, and fail.
+        first_network, *other_networks = networks or [None]
+        job = self._create_container(
             image=image,
             command=command,
             name=name,
@@ -82,11 +90,48 @@ class DockerManager(AbstractManager[Container]):
             restart_policy = {'Name': 'no', 'MaximumRetryCount': 0},
             detach=True,
             labels=labels,
+            network=first_network,
             **limits,
             **user_spec,
             **shm_size,
             **volumes
         )
+        try:
+            for network in other_networks:
+                self.__docker.networks.get(network).connect(job)
+            job.start()
+        except docker.errors.APIError as e:
+            self._remove_unstarted(job)
+            raise ManagerException(f'Could not start job {name}: {e}',
+                                   status_code=500) from e
+        except Exception:
+            self._remove_unstarted(job)
+            raise
+        return job
+
+    @staticmethod
+    def _remove_unstarted(job: Container) -> None:
+        """
+        Remove a job that could not start: left behind, it would block its
+        rescheduling. A failure here is logged, so that it does not hide the
+        cause.
+        """
+        try:
+            job.remove(force=True)
+        except docker.errors.APIError as e:
+            logger.warning('Could not remove job %s, which did not start: %s',
+                           job.name, e)
+
+    def _create_container(self, image: Image, **kwargs) -> Container:
+        """
+        Create a container, pulling its image if it is missing, as
+        ``containers.run`` does.
+        """
+        try:
+            return self.__docker.containers.create(image, **kwargs)
+        except docker.errors.ImageNotFound:
+            self.__docker.images.pull(image)
+            return self.__docker.containers.create(image, **kwargs)
 
     def get_job(self, name: JobName) -> Container:
         try:

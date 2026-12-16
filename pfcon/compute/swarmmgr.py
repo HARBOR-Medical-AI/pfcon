@@ -24,9 +24,10 @@ class SwarmManager(AbstractManager[Service]):
             self.docker_client = docker.from_env(environment=self.config)
 
     def schedule_job(self, image, command, name, resources_dict, env, uid, gid,
-                     mounts_dict, extra_labels=None) -> Service:
+                     mounts_dict, extra_labels=None, networks=None) -> Service:
         """
-        Schedule a new job and return the job (swarm service) object.
+        Schedule a new job and return the job (swarm service) object. ``networks`` is
+        ignored: Swarm is unsupported, and its jobs do not join pfcon's network.
         """
         if resources_dict['number_of_workers'] != 1:
             raise ManagerException(

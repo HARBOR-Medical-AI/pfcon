@@ -1,28 +1,22 @@
-
 # Python's compiled files
-*__pycache__
+__pycache__/
+*.pyc
 
-# MAC-specific FS stuff
-*.DS_Store
+# macOS
+.DS_Store
 
-# PyCharm
+# editors
 .idea
+.vscode
 
-# Setuptools distribution folder.
-/dist/
-
-# Python egg metadata, regenerated from source files by setuptools.
-/*.egg-info
-
-dc.out
+# the storeBase of the Docker and Podman stacks, which `just nuke` removes
 CHRIS_REMOTE_FS/
-swift_storage/
 
-# pixi environments
-.pixi
-*.egg-info
+# uv's environment for editors (`uv sync`), and its download cache, which `just lock` writes
+.venv
+.uv-cache
 
-# build
-conda-specs/
-envs/
-
+# created by `just set-storage`, `just set-compute` and `just prefer`
+.storage
+.compute
+.preference

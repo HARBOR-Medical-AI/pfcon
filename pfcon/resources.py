@@ -17,7 +17,6 @@ from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
 from .compute.abstractmgr import JobStatus, ManagerException
-from .compute._helpers import connect_to_pfcon_networks
 from .base_resources import BaseJobList, BaseJob, get_compute_mgr
 
 
@@ -239,14 +238,10 @@ class CopyJobList(BaseJobList):
         elif self.storage_env == 's3':
             copy_env = self._build_s3_env()
 
-        job, d_compute = self._schedule_container(
+        _, d_compute = self._schedule_container(
             op_image, copy_cmd, copy_name, resources_dict, copy_env,
             mounts_dict, jid_for_response=job_id, pfcon_user=True,
-            job_type='copy')
-
-        # For swift/s3+docker: connect to pfcon's network for service DNS
-        if self.storage_env in ('swift', 's3') and self.container_env == 'docker':
-            connect_to_pfcon_networks(job, app.config.get('PFCON_SELECTOR'))
+            job_type='copy', networks=self._storage_service_networks())
 
         return {'compute': d_compute}, 201
 
@@ -641,14 +636,10 @@ class UploadJobList(BaseJobList):
         else:
             upload_env = self._build_s3_env()
 
-        job, d_compute = self._schedule_container(
+        _, d_compute = self._schedule_container(
             op_image, upload_cmd, upload_name, resources_dict, upload_env,
             mounts_dict, jid_for_response=job_id, pfcon_user=True,
-            job_type='upload')
-
-        # For docker: connect to pfcon's network for storage service DNS
-        if self.container_env == 'docker':
-            connect_to_pfcon_networks(job, app.config.get('PFCON_SELECTOR'))
+            job_type='upload', networks=self._storage_service_networks())
 
         return {'compute': d_compute}, 201
 

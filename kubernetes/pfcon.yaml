@@ -1,3 +1,7 @@
+# pfcon's development deployment on Kubernetes, for the kind cluster of `just kind-create`.
+# Run it with just, which fills in the ${...} variables with envsubst and applies swift.yaml
+# or s3.yaml first. On the host, pfcon answers at localhost:30006, as on Docker.
+
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -49,6 +53,8 @@ roleRef:
 
 ---
 
+# The storeBase of pfcon and its job pods: the cluster has a single node, so one
+# ReadWriteOnce volume serves them all.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -99,52 +105,69 @@ spec:
       env: development
   template:
     metadata:
-      name: pfcon
       labels:
         app: pfcon
         env: development
     spec:
       serviceAccountName: pfcon
       containers:
-        - image: localhost:5005/fnndsc/pfcon:dev
-          name: pfcon
+        - name: pfcon
+          image: ${PFCON_IMAGE}
+          command: ["python", "-m", "pfcon"]
           stdin: true
           tty: true
           ports:
             - containerPort: 5005
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health/
+              port: 5005
+            periodSeconds: 2
           env:
             - name: APPLICATION_MODE
               value: development
+            # no bytecode in the checkout that hostPath mounts, where root would own it
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
             - name: PFCON_INNETWORK
-              value: "true"
+              value: "${PFCON_INNETWORK}"
             - name: STORAGE_ENV
               value: ${STORAGE_ENV}
+            - name: CONTAINER_ENV
+              value: kubernetes
             - name: COMPUTE_VOLUME_TYPE
               value: kubernetes_pvc
             - name: VOLUME_NAME
               value: storebase-pvc
             - name: STOREBASE_MOUNT
               value: /var/local/storeBase
-            - name: CONTAINER_ENV
-              value: kubernetes
             - name: PFCON_OP_IMAGE
               value: ${PFCON_OP_IMAGE}
-          command: ["pixi"]
-          args: ["run", "python", "-m", "pfcon"]
+            # the label of this deployment's jobs, by which `just nuke` removes them
+            - name: JOB_LABELS
+              value: ${JOB_LABELS}
+            - name: SWIFT_AUTH_URL
+              value: http://swift:8080/auth/v1.0
+            - name: S3_ENDPOINT_URL
+              value: http://s3-service:9000
           volumeMounts:
-            - mountPath: "/var/local/storeBase"
-              name: "storebase"
-            - mountPath: "/app/pfcon"
-              name: "pfcon-source"
-            - mountPath: "/app/tests"
-              name: "pfcon-tests"
+            - mountPath: /var/local/storeBase
+              name: storebase
+            - mountPath: /app/pfcon
+              name: pfcon-source
+            - mountPath: /app/tests
+              name: pfcon-tests
       volumes:
-        - name: "storebase"
+        - name: storebase
           persistentVolumeClaim:
             claimName: storebase-pvc
-        - name: "pfcon-source"
+        # the cluster's node must see the checkout at the same path (kind's extraMounts):
+        # `type: Directory` makes a missing one an error, not an empty folder
+        - name: pfcon-source
           hostPath:
             path: ${SOURCEDIR}/pfcon
-        - name: "pfcon-tests"
+            type: Directory
+        - name: pfcon-tests
           hostPath:
             path: ${SOURCEDIR}/tests
+            type: Directory
