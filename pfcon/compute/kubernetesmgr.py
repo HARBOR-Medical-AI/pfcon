@@ -36,9 +36,10 @@ class KubernetesManager(AbstractManager[V1Job]):
         self.kube_v1_batch_client = k_client.BatchV1Api()
 
     def schedule_job(self, image, command, name, resources_dict, env, uid, gid,
-                     mounts_dict, extra_labels=None) -> V1Job:
+                     mounts_dict, extra_labels=None, networks=None) -> V1Job:
         """
-        Schedule a new job and return the job object.
+        Schedule a new job and return the job object. ``networks`` is ignored: the
+        job's pod shares the cluster's network.
         """
         job_instance = self.create_job(image, command, name, resources_dict, env, uid,
                                        gid, mounts_dict, extra_labels=extra_labels)

@@ -74,6 +74,7 @@ Invariants enforced in the resources (keep them when changing anything):
 - **Parameter passing.** pfcon passes parameters to op workers as JSON files in the key dir (`job_params.json`, `upload_params.json`, `delete_params.json`), not on the command line.
 - **Run-as user.** Op-worker containers run as pfcon's own uid/gid (`pfcon_user=True`). Plugin containers run as `CONTAINER_USER`.
 - **Job-type labels.** Every container gets a `job_type` label, translated per backend via `AbstractManager.LABEL_KEYS`.
+- **Networks.** On Docker and Podman, Swift and S3 copy and upload jobs are created on pfcon's networks (found by `PFCON_SELECTOR`) and start only once they are on all of them: started first, a job's first request can fail before it joins them. Plugin jobs never join them.
 
 Only `zipfile` and `filesystem` storage handle data synchronously inside the plugin POST (`PluginJobList._process_data`).
 

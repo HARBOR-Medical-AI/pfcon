@@ -1,0 +1,208 @@
+"""
+Tests of DockerManager.schedule_job: how a job is created, joins its networks and
+starts. All but the last use a fake Docker client and need no daemon. The last runs on
+the engine of `just test-unit`, Docker or Podman, and skips without one.
+
+A Swift or S3 copy or upload job must be on pfcon's networks before it starts: started
+first, its first request could go out before it joined them, and fail.
+"""
+
+import uuid
+from unittest import mock
+
+import docker
+import pytest
+
+from pfcon.compute.abstractmgr import ManagerException
+from pfcon.compute.dockermgr import DockerManager
+
+IMAGE = "localhost/fnndsc/pfconopjob-s3:dev"
+COMMAND = ["python", "-m", "pfcon.copy_worker", "/share/outgoing"]
+RESOURCES = {
+    "number_of_workers": 1,
+    "cpu_limit": 1000,
+    "memory_limit": 200,
+    "gpu_limit": 0,
+}
+MOUNTS = {
+    "inputdir_source": None,
+    "inputdir_target": "/share/incoming",
+    "outputdir_source": "/storebase/key-jid-1",
+    "outputdir_target": "/share/outgoing",
+}
+CONFIG = {"JOB_LABELS": {"org.chrisproject.pfcon_dev": "job"}, "IGNORE_LIMITS": False}
+
+
+def schedule(client, networks=None):
+    mgr = DockerManager(CONFIG, docker_client=client)
+    return mgr.schedule_job(
+        IMAGE,
+        COMMAND,
+        "jid-1-copy",
+        RESOURCES,
+        ["S3_BUCKET_NAME=users"],
+        1001,
+        1002,
+        MOUNTS,
+        extra_labels={"job_type": "copy"},
+        networks=networks,
+    )
+
+
+def test_job_is_created_with_its_settings_then_started():
+    client = mock.MagicMock()
+
+    job = schedule(client)
+
+    assert job is client.containers.create.return_value
+    client.containers.create.assert_called_once_with(
+        IMAGE,
+        command=COMMAND,
+        name="jid-1-copy",
+        environment=["S3_BUCKET_NAME=users"],
+        restart_policy={"Name": "no", "MaximumRetryCount": 0},
+        detach=True,
+        labels={
+            "org.chrisproject.pfcon_dev": "job",
+            "org.chrisproject.job_type": "copy",
+        },
+        network=None,
+        nano_cpus=1000000000,
+        mem_reservation=200 * 1024 * 1024,
+        user=1001,
+        group_add=[1002],
+        volumes={"/storebase/key-jid-1": {"bind": "/share/outgoing", "mode": "rw"}},
+    )
+    client.networks.get.assert_not_called()
+    job.start.assert_called_once_with()
+
+
+def test_job_joins_its_networks_before_it_starts():
+    client = mock.MagicMock()
+
+    job = schedule(client, networks=["pfcon_remote", "pfcon_local"])
+
+    # created on the first network, joins the others, and only then starts
+    assert client.containers.create.call_args.kwargs["network"] == "pfcon_remote"
+    client.networks.get.assert_called_once_with("pfcon_local")
+    client.networks.get.return_value.connect.assert_called_once_with(job)
+    assert [name for name, _, _ in client.mock_calls] == [
+        "containers.create",
+        "networks.get",
+        "networks.get().connect",
+        "containers.create().start",
+    ]
+
+
+def test_no_network_found_creates_the_job_on_the_default_network():
+    """`get_pfcon_networks` gives [] when no container matches PFCON_SELECTOR."""
+    client = mock.MagicMock()
+
+    job = schedule(client, networks=[])
+
+    assert client.containers.create.call_args.kwargs["network"] is None
+    client.networks.get.assert_not_called()
+    job.start.assert_called_once_with()
+
+
+def test_missing_image_is_pulled():
+    client = mock.MagicMock()
+    container = mock.MagicMock()
+    client.containers.create.side_effect = [
+        docker.errors.ImageNotFound("missing"),
+        container,
+    ]
+
+    job = schedule(client)
+
+    client.images.pull.assert_called_once_with(IMAGE)
+    assert client.containers.create.call_count == 2
+    assert job is container
+    container.start.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failing", ["connect", "start"])
+def test_job_that_cannot_join_a_network_or_start_is_removed(failing):
+    """Left behind, a job that never started would block its rescheduling. The
+    engine's error becomes a ManagerException, which pfcon logs and answers with."""
+    client = mock.MagicMock()
+    container = client.containers.create.return_value
+    error = docker.errors.APIError("refused")
+    if failing == "connect":
+        client.networks.get.return_value.connect.side_effect = error
+    else:
+        container.start.side_effect = error
+
+    with pytest.raises(ManagerException, match="refused") as raised:
+        schedule(client, networks=["pfcon_remote", "pfcon_local"])
+
+    assert raised.value.status_code == 500
+    assert raised.value.__cause__ is error
+    container.remove.assert_called_once_with(force=True)
+    if failing == "connect":
+        container.start.assert_not_called()
+
+
+def test_failed_cleanup_does_not_hide_why_the_job_did_not_start(caplog):
+    client = mock.MagicMock()
+    container = client.containers.create.return_value
+    container.start.side_effect = docker.errors.APIError("refused")
+    container.remove.side_effect = docker.errors.APIError("gone away")
+
+    with pytest.raises(ManagerException, match="refused"):
+        schedule(client)
+
+    assert "gone away" in caplog.text
+
+
+def test_job_resolves_a_service_of_its_second_network_from_its_start(docker_client):
+    """On the real engine, the job's first command resolves a service that only its
+    second network knows: the job joined both networks before it started."""
+    suffix = uuid.uuid4().hex[:8]
+    labels = {"org.chrisproject.pfcon_dev": "job"}
+    volume = f"pfcon-test-{suffix}"
+    first = docker_client.networks.create(f"pfcon-test-first-{suffix}")
+    second = docker_client.networks.create(f"pfcon-test-second-{suffix}")
+    service = job = None
+    try:
+        service = docker_client.containers.run(
+            "alpine",
+            ["sleep", "120"],
+            name=f"pfcon-test-service-{suffix}",
+            labels=labels,
+            network=second.name,
+            detach=True,
+        )
+        mgr = DockerManager(
+            {"JOB_LABELS": labels, "IGNORE_LIMITS": True}, docker_client=docker_client
+        )
+        mounts = {**MOUNTS, "outputdir_source": volume}
+        job = mgr.schedule_job(
+            "alpine",
+            ["getent", "hosts", service.name],
+            f"pfcon-test-job-{suffix}",
+            RESOURCES,
+            [],
+            None,
+            None,
+            mounts,
+            networks=[first.name, second.name],
+        )
+
+        status = job.wait(timeout=60)["StatusCode"]
+
+        assert status == 0, job.logs().decode()
+        job.reload()
+        assert sorted(job.attrs["NetworkSettings"]["Networks"]) == sorted(
+            [first.name, second.name]
+        )
+    finally:
+        for container in (job, service):
+            if container is not None:
+                container.remove(force=True)
+        first.remove()
+        second.remove()
+        try:
+            docker_client.volumes.get(volume).remove()
+        except docker.errors.NotFound:
+            pass

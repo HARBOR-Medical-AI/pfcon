@@ -1,6 +1,6 @@
 
 import logging
-from typing import Optional
+from typing import List, Optional
 
 import docker
 from docker import DockerClient
@@ -49,26 +49,20 @@ def get_volume_from_pfcon(d: DockerClient, storebase_mount: str,
     return mountpoint
 
 
-def connect_to_pfcon_networks(container, pfcon_selector: Optional[str]) -> None:
+def get_pfcon_networks(pfcon_selector: Optional[str]) -> List[str]:
     """
-    Connect a Docker container to the same networks as the running pfcon container.
+    Get the names of the networks of the running pfcon container.
 
-    This is required for copy containers that must reach services only accessible
-    within pfcon's Docker network (e.g. swift_service for Swift storage).
+    Copy and upload containers join them to reach services only accessible within
+    pfcon's Docker network (e.g. swift_service for Swift storage).
     """
     d = docker.from_env()
     pfcon_containers = d.containers.list(filters={'label': pfcon_selector})
     if not pfcon_containers:
-        logger.warning('connect_to_pfcon_networks: no pfcon container found '
+        logger.warning('get_pfcon_networks: no pfcon container found '
                        'with selector %s', pfcon_selector)
-        return
-    pfcon_networks = pfcon_containers[0].attrs['NetworkSettings']['Networks']
-    for net_name in pfcon_networks:
-        try:
-            d.networks.get(net_name).connect(container)
-        except docker.errors.APIError as e:
-            logger.debug('Could not connect copy container to network %s: %s',
-                         net_name, e)
+        return []
+    return list(pfcon_containers[0].attrs['NetworkSettings']['Networks'])
 
 
 def get_image_from_pfcon(pfcon_selector: Optional[str]) -> str:

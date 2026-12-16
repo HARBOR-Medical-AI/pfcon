@@ -11,6 +11,7 @@ import logging
 from flask import current_app as app
 from flask_restful import abort, Resource
 
+from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import ManagerException, JobStatus
 from .compute.container_user import ContainerUser
 from .compute.dockermgr import DockerManager
@@ -139,7 +140,7 @@ class BaseJobList(Resource):
 
     def _schedule_container(self, image, cmd, job_name, resources_dict,
                             env_vars, mounts_dict, jid_for_response=None,
-                            pfcon_user=False, job_type=None):
+                            pfcon_user=False, job_type=None, networks=None):
         """
         Schedule a container on the compute cluster and return the standard
         response dict.
@@ -147,6 +148,8 @@ class BaseJobList(Resource):
         If pfcon_user is True the container runs as the same uid/gid as the
         pfcon process itself (useful for the delete worker so that it has the
         same filesystem permissions as the process that created the data).
+
+        The container joins the given networks before it starts.
         """
         jid = jid_for_response or job_name
 
@@ -169,7 +172,8 @@ class BaseJobList(Resource):
             job = compute_mgr.schedule_job(image, cmd, job_name,
                                            resources_dict, env_vars,
                                            uid, gid, mounts_dict,
-                                           extra_labels=extra_labels)
+                                           extra_labels=extra_labels,
+                                           networks=networks)
         except ManagerException as e:
             logger.error(f'Error from {self.container_env} while scheduling '
                          f'job {job_name}, detail: {str(e)}')
@@ -189,6 +193,17 @@ class BaseJobList(Resource):
             'timestamp': job_info.timestamp,
             'logs': ''
         }
+
+    def _storage_service_networks(self):
+        """
+        Get the networks a copy or upload job joins to reach the Swift or S3
+        service: pfcon's own, on Docker and Podman. None otherwise: other
+        storage needs no service, and on Kubernetes the job's pod shares the
+        cluster's network.
+        """
+        if self.storage_env in ('swift', 's3') and self.container_env == 'docker':
+            return get_pfcon_networks(app.config.get('PFCON_SELECTOR'))
+        return None
 
     def _get_op_image(self):
         """Get the PFCON_OP_IMAGE, aborting with 500 if not configured."""
