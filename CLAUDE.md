@@ -16,7 +16,9 @@ Three settings choose the stack, on the command line (`just storage=swift up`) o
 - the engine: Podman if installed, else Docker. `just prefer docker|podman` keeps it in `.preference`.
 
 ```bash
-just test-unit                                   # mocked API tests + tests/compute, no stack
+just check                                       # CI's Checks: format-check, lint, typecheck, scripts-test
+just format; just lint-fix                       # apply Ruff's style; apply Ruff's fixes for what lint reports
+just test-unit                                   # mocked API tests + tests/compute + tests/storage, no stack
 just storage=fslink up test-integration nuke     # start the stack, run its integration suite, remove everything (no nuke if a test fails)
 just storage=swift up                            # start pfcon (+ Swift); pfcon answers at localhost:30006
 just test tests/test_resources_mocked.py::TestCopyJobList::test_get_returns_server_info   # pytest in the running pfcon
@@ -41,18 +43,34 @@ just kind-delete                                 # the Docker stack needs port 3
 - The kind recipes tell a stopped cluster (after a reboot) from a missing one: `down`, `nuke` and `reap-jobs` fail on a stopped one, and `just kind-create` starts it.
 - Under rootless Podman, `dev-run` and `uv` run as root, which rootless Podman maps to your user. Podman's service must run (`systemctl --user start podman.service`); `just` refuses otherwise, and refuses Kubernetes. It refuses rootless Docker, which has no socket at `/var/run/docker.sock`, where pfcon and `tests/compute` look for Docker's.
 - pfcon still accepts `CONTAINER_ENV=swarm`, but it is unsupported: no recipe or CI job runs it.
+- The checks are CUBE's (`scripts/lint.py`, `comments.py`, `edit_hook.py`), at the versions of CUBE's lock. Format and lint read every Python file git lists; mypy checks `pfcon` and `scripts`, not the tests. `just check` builds the dev image first. `just code-setup` turns on `.githooks/pre-push`, which runs `just check`. `.claude/settings.json` runs `scripts/edit_hook.py` on each Python file you edit: fix what it reports at once.
+- Bandit's findings outside the tests are fixed, or marked `# nosec <ID> - <reason>` (dodgy's with `# noqa` too). Never silence the comment rules: rewrite the text, or fix a rule that misfires in `scripts/comments.py` and in CUBE's.
 
 Test suites:
 - `tests/test_resources_mocked.py` uses a mocked compute manager and a temporary storeBase. It needs no Docker daemon and is the place for most API/resource unit tests.
 - `tests/test_resources_{fslink,swift,s3,zipfile}.py` are integration tests. They schedule real containers through the running stack's compute; each builds its app with its own `STORAGE_ENV`, except zipfile's server-info test, which checks the stack's own settings. `just test-integration` picks the suite of the stack's storage mode. `filesystem` has none: it runs fslink's, which tests fslink storage.
-- `tests/compute/` holds compute-manager unit tests. The `docker_client` and `podman_client` fixtures skip when no daemon or socket is available. The Podman one always skips for now: it passes a `unix://` URL to `os.path.exists` (pull request 2 of #184 fixes it).
+- `tests/compute/` holds compute-manager unit tests. The `docker_client` and `podman_client` fixtures skip when no daemon or socket is available. `podman_client` takes the socket of `CONTAINER_HOST`, else the rootless one: `just test-unit` sets it under Podman, so the Podman tests run there and skip on Docker.
+- `tests/storage/` holds unit tests of the storage managers' requests and retries, with fake clients.
 - To run one unit test without a stack: `just dev-run python -m pytest tests/test_resources_mocked.py -k <name>`.
 
 CI (`.github/workflows/ci.yml`):
 - `Lockfiles are current` runs `uv lock --check`.
+- `Checks` runs the four checks of `just check`, each even when one before failed, on pull requests and pushes to master. The `Audit` workflow (`audit.yml`) runs `just audit` daily and on lockfile changes; it never blocks a merge.
 - One test job covers Docker and Podman with fslink, swift and s3, and kind with zipfile, fslink, swift and s3. Each runs `just up test-integration`, then `just nuke`; Docker's and Podman's fslink jobs run `just test-unit` too. On Docker and Podman, a container labelled like another stack's job must survive `just nuke`, and the storeBase must not.
 - `tests (CUBE)` runs CUBE's integration tests against images of `Dockerfile` and `opjob.Dockerfile`.
-- Only after all of them pass does `build` make the four images for linux/amd64, linux/arm64 and linux/ppc64le, pushing them on a push to master or a tag. A tag's version goes into `pfcon/__version__.py`.
+- Only after the lockfile and test jobs pass does `build` make the four images for linux/amd64, linux/arm64 and linux/ppc64le, pushing them on a push to master or a tag. A tag's version goes into `pfcon/__version__.py`.
+
+## Comments and docstrings
+
+- Comment why, not what. Code that explains itself gets no comment.
+- Docstrings follow PEP 257: a one-line imperative summary on the line of the opening quotes.
+- A function of 5 code lines or fewer gets a one-line docstring, if any. It says what the function is for, without repeating names from its own code.
+- Sentences: aim for 20 words and one comma; the checks refuse more than 25 words or 2 commas.
+  Comment blocks: 3 lines at most. Docstring and comment lines: 88 columns at most.
+- A method that overrides one of a base class carries `@override` (`typing`). mypy requires
+  it where it sees the base, as for the compute managers and the storage classes. Tests go
+  without it. Its docstring says what the method does, not that it overrides.
+- Run `just check` before reporting work as done.
 
 ## Architecture
 
@@ -82,18 +100,18 @@ Only `zipfile` and `filesystem` storage handle data synchronously inside the plu
 
 `opjob.Dockerfile` is a bare `python:3.13-alpine` image that contains only `pfcon/__init__.py`, the three `*_worker.py` modules and `pfcon/storage/`. The `-swift` and `-s3` variants add `python-swiftclient` / `boto3` at the versions of `uv.lock`: the `swift` and `s3` dependency groups of `pyproject.toml` name them. Therefore:
 - the worker modules and everything under `pfcon/storage/` must not import Flask, environs, docker, kubernetes, or `pfcon.config` / `pfcon.compute`;
-- swift/s3 imports must stay lazy (inside the branch that needs them);
+- swift/s3 imports must stay lazy (inside the branch that needs them; a type annotation imports them under `TYPE_CHECKING`);
 - new modules a worker needs must be added to `opjob.Dockerfile`;
 - a third-party package a worker needs goes in the `swift` or `s3` dependency group. The fslink image installs no package at all.
 
 ### Storage (`STORAGE_ENV`) × compute (`CONTAINER_ENV`)
 
-- Storage backends (`pfcon/storage/*_storage.py`) subclass `BaseStorage`.
+- Storage backends (`pfcon/storage/*_storage.py`) subclass `BaseStorage`. `SwiftManager` and `S3Manager` send each request but `create_container`'s through a `Retry` (`pfcon/storage/retry.py`): 5 attempts, 0.4 s apart, each error logged.
   - `zipfile` is the only out-of-network mode (`PFCON_INNETWORK=false`).
   - The in-network modes are `swift`, `s3`, `fslink` and `filesystem`; `filesystem` has no ChRIS-link support and no multiple input dirs.
   - ChRIS link (`.chrislink`) expansion lives in `BaseStorage.process_chrislink_files`.
 - **Security invariant.** `FSLinkStorage.get_data` deletes any `.chrislink` file or symlink that a plugin wrote into its output, and raises if it cannot. Only CUBE may author ChRIS links. Do not weaken this.
-- Compute backends (`pfcon/compute/{docker,swarm,kubernetes}mgr.py`) implement `AbstractManager` and are selected by `get_compute_mgr()`. `podman` is an alias for `docker`, and `openshift` uses `KubernetesManager`. But `Config` sets `JOB_NAMESPACE`, `NODE_SELECTOR` and `IMAGE_PULL_SECRETS` only for `kubernetes`, so every job call fails with `openshift` (pull request 2 of #184 fixes it). `swarmmgr.py` is unsupported: no recipe or CI job runs Swarm. Its copy and upload jobs do not join pfcon's network, so they cannot reach a Swift or S3 service that only that network resolves. There is no SLURM/`cromwell` support: config validation rejects it.
+- Compute backends (`pfcon/compute/{docker,swarm,kubernetes}mgr.py`) implement `AbstractManager` and are selected by `get_compute_mgr()`. `podman` is an alias for `docker`, and `openshift` uses `KubernetesManager`, with the same `JOB_NAMESPACE`, `NODE_SELECTOR` and `IMAGE_PULL_SECRETS`. Every manager returns a job's logs as text. The Kubernetes and Swarm managers turn the API errors of a job's creation and lookup into a `ManagerException` with `ManagerException.from_status`: a backend's 500 is pfcon's 503. `DockerManager` gives a missing job a 404 and a job that cannot start a 500; its other errors propagate. `swarmmgr.py` is unsupported: no recipe or CI job runs Swarm. Its copy and upload jobs do not join pfcon's network, so they cannot reach a Swift or S3 service that only that network resolves. There is no SLURM/`cromwell` support: config validation rejects it.
 - `Config.__init__` validates `CONTAINER_ENV` against `COMPUTE_VOLUME_TYPE` and fails fast:
   - docker: `docker_local_volume` or `host`
   - swarm: `host`
@@ -113,6 +131,6 @@ pfcon itself sees the storeBase at `STOREBASE_MOUNT` (default `/var/local/storeB
 - Any `APPLICATION_MODE` other than `production` selects `DevConfig`. `python -m pfcon` defaults it to `dev`; the dev compose file and k8s manifest set `development`. The production image runs `gunicorn ... pfcon.wsgi:application`, which defaults it to `production`.
 - `SERVER_VERSION` comes from `pfcon/__version__.py`, a placeholder that CI overwrites from the git tag. pfcon is not installed as a package: it lives in `/app` in the image, which `PYTHONPATH` names.
 - `DevConfig` hardcodes the credentials `pfcon` / `pfcon1234` and the dev Swift/MinIO credentials, and creates the Swift container or S3 bucket at startup.
-- `ProdConfig` reads `SECRET_KEY`, `PFCON_USER`, `PFCON_PASSWORD` and the storage credentials from the environment.
+- `ProdConfig` reads `SECRET_KEY`, `PFCON_USER`, `PFCON_PASSWORD` and the storage credentials from the environment. It refuses an empty `SECRET_KEY` at startup: PyJWT 2.15 refuses an empty key on every request.
 - `create_app(config_dict)` applies overrides after the env-based config. Tests use this to switch `STORAGE_ENV` / `PFCON_INNETWORK`.
 - Every route except `/auth-token/` and `/health/` requires a JWT `Bearer` token (`Auth.check_token`).
