@@ -47,7 +47,8 @@ opjob_suffix := if opjob_storage == "" { "" } else { "-" + opjob_storage }
 opjob_image := "localhost/fnndsc/pfconopjob" + opjob_suffix + ":dev"
 build_pfcon_image := engine + " build --build-arg ENVIRONMENT=local -t " + pfcon_image + " " + quote(justfile_directory())
 
-# The plugin the integration tests run, and the image `just lock` runs uv in.
+# The plugin the integration tests run, and the image `just lock` runs uv in. Its uv is the
+# one Dockerfile pins, whose comment lists every place that pins it.
 plugin_image := "docker.io/fnndsc/pl-simplefsapp"
 uv_image := "ghcr.io/astral-sh/uv:0.12.13-python3.13-trixie-slim"
 
@@ -74,10 +75,18 @@ kind_cluster := "pfcon-k8s"
 kind_node_image := "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 kubectl := "kubectl --context kind-" + kind_cluster
 cluster_answers := kubectl + " --request-timeout=5s get nodes > /dev/null 2>&1"
-registry := "localhost:5005"
+# The registry's host port, beside the stack's (30006, 30080, 30090 and 30091): macOS keeps
+# 5000 for AirPlay, 5001 is the port of kind's own guide, and 5005 is pfcon's own port, which
+# miniChRIS-docker publishes.
+registry_port := "30500"
+registry := "localhost:" + registry_port
 registry_container := kind_cluster + "-registry"
 registry_image := "docker.io/library/registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
 kube_selector := "app in (pfcon,swift,s3),env=development"
+
+# kind runs on Docker, as the recipes that inspect its containers do, whatever provider the
+# environment asks for.
+export KIND_EXPERIMENTAL_PROVIDER := "docker"
 
 # What docker-compose.yml and the Kubernetes manifests read.
 export PFCON_IMAGE := pfcon_image
@@ -121,11 +130,13 @@ reap-jobs: check-settings
 
 # tests/compute talks to the engine's socket, so this runs as root, without bytecode or
 # pytest's cache: it writes no file. `label=disable` lets it reach the socket on an SELinux
-# host, as in docker-compose.yml.
+# host, as in docker-compose.yml. The image is built first, from the build cache when nothing
+# changed, so that the tests run on the current lock.
 #
 # Run the unit tests: the mocked API tests and tests/compute. No stack is needed.
 [group('(3) development')]
-test-unit: check-socket check-image
+test-unit: check-socket check-builder
+    {{ build_pfcon_image }}
     {{ engine }} run --rm {{ if tty == "true" { "-t" } else { "" } }} --security-opt label=disable \
         -v {{ quote(justfile_directory() + ":/app:z") }} -w /app -e PYTHONDONTWRITEBYTECODE=1 \
         -v {{ quote(socket + ":/var/run/docker.sock") }} {{ pfcon_image }} \
@@ -167,7 +178,7 @@ logs *args:
 [group('(3) development')]
 [positional-arguments]
 dev-run +command: check-image
-    @{{ engine }} run --rm -i -u '{{ user }}' -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+    @{{ engine }} run --rm -i {{ if tty == "true" { "-t" } else { "" } }} -u '{{ user }}' -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
         -v {{ quote(justfile_directory() + ":/app:z") }} -w /app {{ pfcon_image }} "$@"
 
 # Refresh uv.lock from pyproject.toml.
@@ -285,13 +296,27 @@ kind-create:
     state=$({{ self }} _kind-state)
     exists=yes
     if [ "$state" = absent ]; then exists=no; port_free; fi
+    # a registry that listens on another port, such as one made for master's make.sh, is made again
+    published=$(docker container inspect -f '{{{{ range (index .HostConfig.PortBindings "5000/tcp") }}{{{{ .HostPort }}{{{{ end }}' \
+        {{ registry_container }} 2> /dev/null || true)
+    if [ -n "$published" ] && [ "$published" != {{ registry_port }} ]; then
+        echo "The registry {{ registry_container }} listens on port $published: making it again on {{ registry_port }}."
+        docker rm -f -v {{ registry_container }} > /dev/null
+    fi
     if ! docker container inspect {{ registry_container }} > /dev/null 2>&1; then
-        docker run -d --restart=always -p 127.0.0.1:5005:5000 --name {{ registry_container }} \
+        docker run -d --restart=always -p 127.0.0.1:{{ registry_port }}:5000 --name {{ registry_container }} \
             {{ registry_image }} > /dev/null
     elif [ "$(docker container inspect -f '{{{{ .State.Running }}' {{ registry_container }})" != true ]; then
         docker start {{ registry_container }} > /dev/null
     fi
     current=$(kubectl config current-context 2> /dev/null || true)
+    restore_context() {
+        if [ -n "$current" ] && [ "$(kubectl config current-context 2> /dev/null || true)" != "$current" ]; then
+            kubectl config use-context "$current" > /dev/null
+        fi
+    }
+    # also when kind fails, which can leave no current context
+    trap restore_context EXIT
     if [ "$exists" = yes ]; then
         {{ self }} _kind-checkout
         nodes=$({{ self }} _kind-nodes)
@@ -302,7 +327,8 @@ kind-create:
             fi
         done
         # Export the context again: it may be missing, or stale from an older cluster.
-        kind export kubeconfig --name {{ kind_cluster }} > /dev/null 2>&1
+        kind export kubeconfig --name {{ kind_cluster }} > /dev/null \
+            || { >&2 echo "kind cannot export the context of {{ kind_cluster }}."; exit 1; }
         echo "The kind cluster {{ kind_cluster }} is there."
     else
         kind create cluster --name {{ kind_cluster }} --wait 180s --config=- <<EOF
@@ -321,9 +347,7 @@ kind-create:
       - {containerPort: 30091, hostPort: 30091, listenAddress: 127.0.0.1}
     EOF
     fi
-    if [ -n "$current" ] && [ "$(kubectl config current-context 2> /dev/null || true)" != "$current" ]; then
-        kubectl config use-context "$current" > /dev/null
-    fi
+    restore_context
     # a node that was just started takes some seconds to serve its API, which `kubectl wait`
     # does not wait for
     for _ in $(seq 120); do
@@ -331,7 +355,7 @@ kind-create:
         sleep 1
     done
     {{ kubectl }} wait --for=condition=Ready nodes --all --timeout=180s > /dev/null
-    # the node pulls from localhost:5005 through the registry's container, on kind's network
+    # the node pulls from the registry's host port through its container, on kind's network
     if [ "$(docker container inspect -f '{{{{ json .NetworkSettings.Networks.kind }}' {{ registry_container }})" = null ]; then
         docker network connect kind {{ registry_container }}
     fi
@@ -368,14 +392,25 @@ check-settings:
 # Podman runs containers without its service, so `just test-unit` would pass with the
 # tests of tests/compute skipped. `podman info` can report a missing socket as there
 # (Podman 5.7), and the socket's file outlives the service: only a request tells. A remote
-# Podman, such as Podman Desktop's machine, has its socket in its VM.
+# Podman, such as Podman Desktop's machine, has its socket in its VM. Rootless Docker has
+# no socket at /var/run/docker.sock, where pfcon and tests/compute look for Docker's, and
+# its containers cannot write the checkout: it is refused.
 #
 # Fail unless the engine's socket answers: pfcon runs its jobs through it.
 [group('helper function')]
 check-socket:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ '{{ engine }}' = podman ] || exit 0
+    if [ '{{ engine }}' = docker ]; then
+        options=$(docker info --format '{{{{ .SecurityOptions }}' 2> /dev/null) \
+            || { >&2 echo "Docker does not answer: start it, or run 'just prefer podman'."; exit 1; }
+        case "$options" in
+        *name=rootless*)
+            >&2 echo "Rootless Docker is not supported: run Docker as root, or rootless Podman ('just prefer podman')."
+            exit 1 ;;
+        esac
+        exit 0
+    fi
     if [ -z '{{ socket }}' ]; then
         >&2 echo "Podman does not answer: start it, or run 'just prefer docker'."
         exit 1
@@ -427,7 +462,7 @@ check-cluster:
 
 # Build the development image if it is missing.
 [group('helper function')]
-check-image:
+check-image: check-builder
     @{{ engine }} image inspect {{ pfcon_image }} > /dev/null 2>&1 || {{ build_pfcon_image }}
 
 # ---------------------------------------------------------------------------------------
@@ -519,7 +554,8 @@ _nuke-docker:
     {{ compose_all }} down -v
     other={{ if engine == "docker" { "podman" } else { "docker" } }}
     if type "$other" > /dev/null 2>&1 \
-            && [ -n "$("$other" ps -q -f label={{ dev_label }} 2> /dev/null)" ]; then
+            && [ -n "$("$other" ps -q -f label={{ dev_label }} \
+                -f label=com.docker.compose.project.working_dir={{ quote(justfile_directory()) }} 2> /dev/null)" ]; then
         >&2 echo "pfcon's stack runs on $other, on this storeBase: run 'just engine=$other nuke'."
         exit 1
     fi

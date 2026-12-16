@@ -19,6 +19,7 @@ jobs:
   lockfiles:
     name: Lockfiles are current
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,6 +28,7 @@ jobs:
       # release commit. Bump the SHA and the version comment together, as in CUBE.
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
+          # the uv of Dockerfile, whose comment lists every place that pins it
           version: "0.12.13"
       # fails fast on a pyproject.toml edit without a matching `just lock`, rather than later
       # inside an image build with a less obvious message
@@ -132,9 +134,24 @@ jobs:
               done
             fi
           fi
+      # A job of another stack on the same engine, such as CUBE's, carries pfcon's job_type
+      # label too: `just nuke` must leave it, and still remove the storeBase.
+      - name: Start a job of another stack
+        if: ${{ always() && matrix.compute == 'docker' }}
+        run: |
+          ${{ matrix.engine }} run -d --name pfcon-ci-other-job --label org.chrisproject.job_type=plugin \
+            docker.io/library/alpine sleep 600
       - name: Tear down
         if: always()
         run: just nuke
+      - name: Check that the tear-down left the other stack's job
+        if: ${{ always() && matrix.compute == 'docker' }}
+        run: |
+          if ! ${{ matrix.engine }} container inspect pfcon-ci-other-job > /dev/null 2>&1; then
+            echo "::error::just nuke removed a job of another stack"; exit 1
+          fi
+          if [ -e CHRIS_REMOTE_FS ]; then echo "::error::just nuke left the storeBase"; exit 1; fi
+          ${{ matrix.engine }} rm -f pfcon-ci-other-job > /dev/null
 
   test-cube:
     name: tests (CUBE)
@@ -183,9 +200,18 @@ jobs:
     name: build (${{ matrix.image }})
     needs: [lockfiles, test, test-cube]
     runs-on: ubuntu-26.04
+    # QEMU builds arm64 and ppc64le: a hung build must not hold the runner for 6 hours
+    timeout-minutes: 60
+    # one build of an image per ref at a time, in order, so that an older run cannot push
+    # `latest` after a newer one
+    concurrency:
+      group: build-${{ github.ref }}-${{ matrix.image }}
+      cancel-in-progress: false
     # ghcr.io/fnndsc/pfcon* are FNNDSC's packages and this repository is HARBOR-Medical-AI's,
     # so the push logs in with the FNNDSC account in GHCR_USERNAME and GHCR_TOKEN, not GITHUB_TOKEN.
     strategy:
+      # one image's failure does not cancel the other three
+      fail-fast: false
       matrix:
         include:
           - { image: pfcon, file: Dockerfile, storage: '' }
@@ -246,6 +272,7 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/ppc64le
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # one cache per image, so the four builds do not overwrite each other's
+          # one cache per image, so the four builds do not overwrite each other's. A cache
+          # that cannot be saved must not fail a build whose images are pushed.
           cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }},ignore-error=true

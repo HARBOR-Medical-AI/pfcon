@@ -175,6 +175,6 @@ class TestFullLifecycleZipFile(ZipFileResourcesTests):
         except Exception:
             for suffix in ("", "-delete"):
                 self._remove_container(job_id + suffix)
-            if os.path.isdir(key_dir):
-                shutil.rmtree(key_dir)
+            # a failure here must not hide the test's own
+            shutil.rmtree(key_dir, ignore_errors=True)
             raise

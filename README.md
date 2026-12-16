@@ -35,12 +35,12 @@ just nuke         # stop it and remove its data
 pfcon is deployed either "in-network", with direct access to the storage that _CUBE_ uses,
 or "out-of-network":
 
-- **In-network**, _CUBE_ and pfcon share the storage. With `fslink`, Swift or S3, pfcon
-  first copies a job's input into its own folder, the "storeBase", then runs the plugin.
-  With Swift or S3, it then uploads the output. Each of these steps runs in a container of
-  its own. With `filesystem` there is no copy: the plugin reads its input where _CUBE_ keeps
-  it.
-- **Out-of-network**, _CUBE_ sends a job's input as a zip file in the request, and downloads
+- **In-network**: _CUBE_ and pfcon share the storage. With `fslink`, Swift or S3, a copy
+  step first puts a job's input into a folder of the job in the "storeBase", pfcon's storage
+  space. Then the plugin runs. With Swift or S3, an upload step then sends the output back.
+  Each of these steps runs in a container of its own. With `filesystem` there is no copy:
+  the plugin reads its input where _CUBE_ keeps it.
+- **Out-of-network**: _CUBE_ sends a job's input as a zip file in the request, and downloads
   its output as a zip file once the job is finished.
 
 The storage modes (`STORAGE_ENV`):
@@ -67,7 +67,8 @@ the API.
 
 Development is mainly supported on Linux. macOS works too, with Docker Desktop.
 
-Install Docker (version 27 or above) or Podman (version 5.4 or above), Docker Compose, and
+Install Docker (version 27 or above, not rootless) or Podman (version 5.4 or above, rootless
+or not), Docker Compose, and
 [just](https://github.com/casey/just?tab=readme-ov-file#installation) 1.29 or above.
 Distribution packages of just can be older: `just --version` tells. For Kubernetes,
 install [kind](https://kind.sigs.k8s.io/) 0.33 or above, `kubectl` and `envsubst` too.
@@ -111,8 +112,11 @@ Compute `docker` means the engine, whether Docker or Podman. `just unset-storage
 `just --list` lists them all. Every recipe exits with the status of what it ran, so a failing
 test fails its recipe.
 
-`pfcon/` and `tests/` are bind-mounted into the running pfcon, so an edit needs no rebuild:
-run `just test <args>` again. `just test-integration` runs the integration suite of the storage
+`pfcon/` and `tests/` are bind-mounted into the running pfcon, so an edit to pfcon's server or
+to the tests needs no rebuild: run `just test <args>` again. The op-job images hold their own
+copy of `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run `just up`, which
+rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
+development image itself. `just test-integration` runs the integration suite of the storage
 mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. To run
 one unit test without a stack, use `just dev-run python -m pytest tests/test_resources_mocked.py -k <name>`.
 
@@ -138,7 +142,7 @@ just kind-delete                                 # before you use the Docker sta
 
 - **The cluster** mounts the checkout that made it at the same path, so pfcon's pod runs your
   code. The recipes refuse a cluster made from another checkout. The cluster's registry at
-  `localhost:5005` holds the development images, which `just up` deploys by digest.
+  `localhost:30500` holds the development images, which `just up` deploys by digest.
 - **The host** reaches pfcon at `localhost:30006`, whether pfcon runs on Docker, Podman or
   kind. Swift answers at `localhost:30080`, and MinIO at `localhost:30090` (its console at
   `30091`). These ports listen on 127.0.0.1 only. The Docker or Podman stack uses the same
@@ -230,8 +234,8 @@ the `swift` and `s3` dependency groups name them.
 
 ### Swarm
 
-pfcon still accepts `CONTAINER_ENV=swarm`, unsupported: no recipe or CI job runs it. Its
-copy and upload jobs do not join pfcon's network, unlike Docker's. So they cannot reach a
+pfcon still accepts `CONTAINER_ENV=swarm`, but it is unsupported: no recipe or CI job runs it.
+Its copy and upload jobs do not join pfcon's network, unlike Docker's. So they cannot reach a
 Swift or S3 service that only that network resolves, such as the development stack's.
 
 ## Configuration
@@ -241,7 +245,7 @@ pfcon is configured by environment variables; `pfcon/config.py` reads them.
 ### How storage works
 
 pfcon manages data in a folder known as the "storeBase", a storage space visible to every
-node of your compute cluster. pfcon mounts it at `STOREBASE_MOUNT`.
+node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 
 - **Docker and Podman**, on a single machine: use a local volume, with
   `COMPUTE_VOLUME_TYPE=docker_local_volume` and `VOLUME_NAME=...`.
@@ -261,13 +265,13 @@ node of your compute cluster. pfcon mounts it at `STOREBASE_MOUNT`.
 | `PFCON_PASSWORD` | pfcon's auth user's password |
 | `PFCON_INNETWORK` | (bool) whether pfcon is deployed "in-network": `true` for every storage mode but `zipfile`, which needs `false` (default: `false`) |
 | `STORAGE_ENV` | one of: `swift`, `s3`, `fslink`, `filesystem`, `zipfile` (default: `swift` in-network, `zipfile` out-of-network) |
-| `STOREBASE_MOUNT` | where pfcon mounts the storeBase (default: `/var/local/storeBase`) |
+| `STOREBASE_MOUNT` | where pfcon sees the storeBase (default: `/var/local/storeBase`) |
 | `PFCON_OP_IMAGE` | image of the op-job containers (default: `ghcr.io/fnndsc/pfconopjob`). With `swift` or `s3`, use `ghcr.io/fnndsc/pfconopjob-swift` or `-s3` |
-| `CONTAINER_ENV` | one of: `docker` (`podman` is an alias), `kubernetes`, `swarm` (unsupported) (default: `docker`) |
+| `CONTAINER_ENV` | one of: `docker`, `kubernetes` and `swarm`, which is unsupported; `podman` is an alias of `docker` (default: `docker`) |
 | `COMPUTE_VOLUME_TYPE` | one of: `host`, `docker_local_volume`, `kubernetes_pvc` (default: `docker_local_volume` for `docker`, `kubernetes_pvc` for `kubernetes`) |
-| `STOREBASE` | required with `COMPUTE_VOLUME_TYPE=host`: the host's path of the storeBase, which job containers mount. pfcon mounts the same folder at `STOREBASE_MOUNT` |
+| `STOREBASE` | required with `COMPUTE_VOLUME_TYPE=host`: the host's path of the storeBase, which job containers mount. pfcon must see the same folder at `STOREBASE_MOUNT` |
 | `VOLUME_NAME` | name of the storeBase volume: the PersistentVolumeClaim, required with `kubernetes_pvc`; or the local volume, optional with `docker_local_volume`, where pfcon otherwise finds it through `PFCON_SELECTOR` |
-| `PFCON_SELECTOR` | label of pfcon's own container (default: `org.chrisproject.role=pfcon`). On Docker, pfcon joins its Swift and S3 copy and upload jobs to the networks of the container with this label. With `docker_local_volume`, it also finds the storeBase volume there |
+| `PFCON_SELECTOR` | label of pfcon's own container (default: `org.chrisproject.role=pfcon`). On Docker and Podman, pfcon's Swift and S3 copy and upload jobs start on the networks of the container with this label. With `docker_local_volume`, it also finds the storeBase volume there |
 | `CONTAINER_USER` | job container user in the form `UID:GID`, may be a range for random values |
 | `ENABLE_HOME_WORKAROUND` | if set to `yes`, set the job environment variable `HOME=/tmp` |
 | `SHM_SIZE` | size of `/dev/shm` in mebibytes (Docker, Podman and Kubernetes only) |

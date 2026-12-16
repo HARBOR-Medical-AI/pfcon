@@ -17,7 +17,9 @@
 FROM docker.io/library/python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # uv comes from PyPI, which has a wheel for each of the three platforms. Its own image has
-# no linux/ppc64le variant. Keep its version in step with CUBE's.
+# no linux/ppc64le variant. Keep its version in step with CUBE's, and with the three other
+# places that pin it: opjob.Dockerfile, the `Lockfiles are current` job of
+# .github/workflows/ci.yml, and `uv_image` in the justfile.
 RUN pip install --no-cache-dir --root-user-action=ignore uv==0.12.13
 
 # The environment lives in /opt/venv rather than in /app: `just test-unit` and `just dev-run`
@@ -32,7 +34,8 @@ RUN pip install --no-cache-dir --root-user-action=ignore uv==0.12.13
 # gunicorn's control socket is of no use here, and it logs a permission error when pfcon runs
 # as a user whose home it cannot write, such as an arbitrary UID on OpenShift.
 # GUNICORN_CMD_ARGS turns it off for every gunicorn that the image starts, also under a
-# command that replaces CMD, as CUBE's and the Helm chart's do.
+# command that replaces CMD, as CUBE's does. A deployment that sets GUNICORN_CMD_ARGS of its
+# own, as the Helm chart does, replaces this one, and must add --no-control-socket to it.
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -51,10 +54,17 @@ WORKDIR /app
 # `--locked` fails the build if uv.lock is stale rather than silently re-resolving; `--frozen`
 # would skip the check entirely and is the wrong choice here. Any ENVIRONMENT but the two below
 # fails the build, so that a typo cannot ship the dev group.
+#
+# Every dependency has a wheel for linux/amd64 and linux/arm64, so there uv builds nothing from
+# source (UV_NO_BUILD): a lock bump that drops a wheel then fails the build, instead of
+# building that package from source unnoticed. On linux/ppc64le, PyYAML has no wheel and builds
+# from its sdist, with the build tools that pyproject.toml pins.
 ARG ENVIRONMENT=production
+ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
+    if [ "$TARGETARCH" != ppc64le ]; then export UV_NO_BUILD=1; fi; \
     case "$ENVIRONMENT" in \
         production) uv sync --locked --no-dev ;; \
         local) uv sync --locked ;; \

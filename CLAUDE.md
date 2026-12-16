@@ -25,13 +25,13 @@ just dev-run <command>                           # a command in the dev image, a
 just docker-compose <args>                       # compose on the stack, e.g. `just storage=swift docker-compose logs swift_service`
 just down; just nuke                             # stop; stop and remove jobs, volumes and the storeBase
 
-# Kubernetes: a kind cluster of the recipes' own (pfcon-k8s, registry localhost:5005), Docker only
+# Kubernetes: a kind cluster of the recipes' own (pfcon-k8s, registry localhost:30500), Docker only
 just kind-create
 just compute=kubernetes storage=fslink up test-integration nuke
 just kind-delete                                 # the Docker stack needs port 30006 back
 ```
 
-- `pfcon/` and `tests/` are bind-mounted into the running pfcon (a `hostPath` on kind), so code edits need no rebuild. `just build` rebuilds the images after a change to a Dockerfile, `pyproject.toml` or `uv.lock`.
+- `pfcon/` and `tests/` are bind-mounted into the running pfcon (a `hostPath` on kind), so edits to pfcon's server and to the tests need no rebuild. The op-job images copy `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, or to a Dockerfile, `pyproject.toml` or `uv.lock`, run `just up`, which rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the development image itself.
 - `tests/compute/test_kubernetesmgr_responses.py` feeds the real kubernetes client canned API responses, written in the API server's JSON shape, through a fake HTTP layer. Extend it when pfcon reads a new field of a Job or a pod.
 - Local images are `localhost/fnndsc/pfcon:dev` and `localhost/fnndsc/pfconopjob[-swift|-s3]:dev`. On Kubernetes, `just build` pushes them to the kind registry and the deployment names them by digest.
 - Every `kubectl` call of the recipes that reaches a cluster passes `--context kind-pfcon-k8s`: never use the current context, which may be another cluster. The recipes refuse a kind cluster made from another checkout.
@@ -39,8 +39,8 @@ just kind-delete                                 # the Docker stack needs port 3
 - The dev pfcon container carries the label `org.chrisproject.role=pfcon-dev`, which its `PFCON_SELECTOR` names, so its Swift and S3 jobs join its own network. CUBE's pfcon is `org.chrisproject.role=pfcon`. So CUBE's stack can run on the same engine.
 - The dev pfcon container and `just test-unit` run with `label=disable`, so that they can use the engine's socket on an SELinux host. No CI job runs on such a host.
 - The kind recipes tell a stopped cluster (after a reboot) from a missing one: `down`, `nuke` and `reap-jobs` fail on a stopped one, and `just kind-create` starts it.
-- Under rootless Podman, `dev-run` and `uv` run as root, which rootless Podman maps to your user. Podman's service must run (`systemctl --user start podman.service`); `just` refuses otherwise, and refuses Kubernetes.
-- Swarm has no recipe: pfcon still accepts `CONTAINER_ENV=swarm`, unsupported: no recipe or CI job runs it.
+- Under rootless Podman, `dev-run` and `uv` run as root, which rootless Podman maps to your user. Podman's service must run (`systemctl --user start podman.service`); `just` refuses otherwise, and refuses Kubernetes. It refuses rootless Docker, which has no socket at `/var/run/docker.sock`, where pfcon and `tests/compute` look for Docker's.
+- pfcon still accepts `CONTAINER_ENV=swarm`, but it is unsupported: no recipe or CI job runs it.
 
 Test suites:
 - `tests/test_resources_mocked.py` uses a mocked compute manager and a temporary storeBase. It needs no Docker daemon and is the place for most API/resource unit tests.
@@ -50,7 +50,7 @@ Test suites:
 
 CI (`.github/workflows/ci.yml`):
 - `Lockfiles are current` runs `uv lock --check`.
-- One test job covers Docker and Podman with fslink, swift and s3, and kind with zipfile, fslink, swift and s3. Each runs `just up test-integration`, then `just nuke`; Docker's and Podman's fslink jobs run `just test-unit` too.
+- One test job covers Docker and Podman with fslink, swift and s3, and kind with zipfile, fslink, swift and s3. Each runs `just up test-integration`, then `just nuke`; Docker's and Podman's fslink jobs run `just test-unit` too. On Docker and Podman, a container labelled like another stack's job must survive `just nuke`, and the storeBase must not.
 - `tests (CUBE)` runs CUBE's integration tests against images of `Dockerfile` and `opjob.Dockerfile`.
 - Only after all of them pass does `build` make the four images for linux/amd64, linux/arm64 and linux/ppc64le, pushing them on a push to master or a tag. A tag's version goes into `pfcon/__version__.py`.
 
@@ -71,8 +71,8 @@ Invariants enforced in the resources (keep them when changing anything):
 - **Ordering guards (HTTP 409).** A plugin POST requires a successful copy job (in-network fslink/swift/s3). An upload POST requires a finished plugin job. A delete POST requires that no copy, plugin or upload sibling is still active.
 - **Idempotent POSTs.** Re-POSTing returns the existing container's status (`_check_existing_job`). A failed or undefined container is removed and rescheduled.
 - **No-ops are not errors.** In modes that don't need a step (copy outside fslink/swift/s3, upload outside swift/s3, delete with no key dir), the step returns `finishedSuccessfully` with a `*Skipped` message. `GET` on any list route returns server info, including `requires_copy_job` and `requires_upload_job`, which clients use to discover this.
-- **Parameter passing.** pfcon passes parameters to op workers as JSON files in the key dir (`job_params.json`, `upload_params.json`, `delete_params.json`), not on the command line.
-- **Run-as user.** Op-worker containers run as pfcon's own uid/gid (`pfcon_user=True`). Plugin containers run as `CONTAINER_USER`.
+- **Parameter passing.** pfcon passes parameters to op jobs as JSON files in the key dir (`job_params.json`, `upload_params.json`, `delete_params.json`), not on the command line.
+- **Run-as user.** Op-job containers run as pfcon's own uid/gid (`pfcon_user=True`). Plugin containers run as `CONTAINER_USER`.
 - **Job-type labels.** Every container gets a `job_type` label, translated per backend via `AbstractManager.LABEL_KEYS`.
 - **Networks.** On Docker and Podman, Swift and S3 copy and upload jobs are created on pfcon's networks (found by `PFCON_SELECTOR`) and start only once they are on all of them: started first, a job's first request can fail before it joins them. Plugin jobs never join them.
 
@@ -105,7 +105,7 @@ Only `zipfile` and `filesystem` storage handle data synchronously inside the plu
 pfcon itself sees the storeBase at `STOREBASE_MOUNT` (default `/var/local/storeBase`). Compute backends see it through `STOREBASE` (a host path), a Docker volume, or a PVC. Per job:
 - `key-<jid>/incoming/` receives the copied input. Plugins always see it at `/share/incoming`.
 - `key-<jid>/outgoing/` holds the output for swift/s3/zipfile, seen at `/share/outgoing`. For fslink and filesystem the output is written directly to the client-supplied `output_dir` path in the shared FS.
-- Op workers mount the key dir itself at `/share/outgoing`. The fslink copy worker also gets the storeBase root, read-only, at `/share/incoming`.
+- Op-job containers mount the key dir itself at `/share/outgoing`. The fslink copy job also gets the storeBase root, read-only, at `/share/incoming`.
 
 ### Configuration
 
