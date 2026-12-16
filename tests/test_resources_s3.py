@@ -14,7 +14,6 @@ Tests the full lifecycle:
   DELETE /copyjobs/id/, /pluginjobs/id/, /uploadjobs/id/, /deletejobs/id/
 """
 
-import io
 import logging
 import os
 import shutil

@@ -363,7 +363,8 @@ class PluginJobList(BaseJobList):
                 output_dir = "key-" + job_id + "/outgoing"
                 outgoing_dir = os.path.join(self.storebase_mount, output_dir)
                 os.makedirs(outgoing_dir, exist_ok=True)
-                os.chmod(outgoing_dir, 0o777)
+                # the plugin runs as CONTAINER_USER, which can be any UID of a range
+                os.chmod(outgoing_dir, 0o777)  # nosec B103 - the plugin writes its output here
             else:
                 output_dir = args.output_dir.strip("/")
 
