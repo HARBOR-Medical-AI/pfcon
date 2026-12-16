@@ -31,6 +31,9 @@ podman_info := if engine == "podman" { `podman info --format '{{ .Host.RemoteSoc
 # The engine's socket, through which pfcon and tests/compute run containers.
 socket := if engine == "podman" { replace_regex(podman_info, ' .*$', '') } else { "/var/run/docker.sock" }
 
+# `just test-unit` mounts the socket at /var/run/docker.sock, where tests/compute finds Podman's.
+podman_host := if engine == "podman" { "-e CONTAINER_HOST=unix:///var/run/docker.sock" } else { "" }
+
 # Under rootless Podman a container's root is you, and any other user maps to a
 # subordinate UID that cannot write the checkout. So there, containers run as root.
 uid_gid := `id -u` + ":" + `id -g`
@@ -144,16 +147,17 @@ reap-jobs: check-settings
 # tests/compute talks to the engine's socket, so this runs as root, without bytecode or
 # pytest's cache: it writes no file. `label=disable` lets it reach the socket on an SELinux
 # host, as in docker-compose.yml. The image is built first, from the build cache when nothing
-# changed, so that the tests run on the current lock.
+# changed, so that the tests run on the current lock. Under Podman, CONTAINER_HOST names its
+# socket to the Podman tests of tests/compute, which skip without it.
 #
-# Run the unit tests: the mocked API tests and tests/compute. No stack is needed.
+# Run the unit tests: the mocked API tests, tests/compute and tests/storage. No stack is needed.
 [group('(3) development')]
 test-unit: check-socket check-builder
     {{ build_pfcon_image }}
     {{ engine }} run --rm {{ if tty == "true" { "-t" } else { "" } }} --security-opt label=disable \
         -v {{ quote(justfile_directory() + ":/app:z") }} -w /app -e PYTHONDONTWRITEBYTECODE=1 \
-        -v {{ quote(socket + ":/var/run/docker.sock") }} {{ pfcon_image }} \
-        python -m pytest -p no:cacheprovider --color=yes tests/test_resources_mocked.py tests/compute
+        -v {{ quote(socket + ":/var/run/docker.sock") }} {{ podman_host }} {{ pfcon_image }} \
+        python -m pytest -p no:cacheprovider --color=yes tests/test_resources_mocked.py tests/compute tests/storage
 
 # Start pfcon, then run the integration tests of the storage mode in it: they run real jobs.
 [group('(3) development')]

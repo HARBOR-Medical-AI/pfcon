@@ -5,6 +5,8 @@ container. Unlike the 'filesystem' storage this supports ChRIS links.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any, override
 import datetime
 import os
 import shutil
@@ -19,13 +21,16 @@ logger = logging.getLogger(__name__)
 
 
 class FSLinkStorage(BaseStorage):
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-        self.fs_mount_base_dir = config.get("STOREBASE_MOUNT")
+        self.fs_mount_base_dir: str = config["STOREBASE_MOUNT"]
 
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
+    @override
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         """Copy all the files from the filesystem tree under each input folder (storage
         prefix) in the specified data list into the specified job incoming directory.
         """
@@ -36,8 +41,8 @@ class FSLinkStorage(BaseStorage):
 
         for storage_path in data:
             storage_path = storage_path.strip("/")
-            file_paths = set()
-            visited_paths = set()
+            file_paths: set[str] = set()
+            visited_paths: set[str] = set()
 
             self._find_all_file_paths(storage_path, file_paths, visited_paths)
 
@@ -69,7 +74,8 @@ class FSLinkStorage(BaseStorage):
             "path": job_incoming_dir,
         }
 
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
+    @override
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
         """List the output files' relative paths from the folder specified by
         the job_output_path keyword argument which in turn is relative to the filesystem
         base directory (assumed to be the storebase mount directory).
@@ -156,7 +162,8 @@ class FSLinkStorage(BaseStorage):
             )
             raise
 
-    def delete_data(self, job_dir):
+    @override
+    def delete_data(self, job_dir: str) -> None:
         """Delete job data from the local storage."""
         shutil.rmtree(job_dir)
 

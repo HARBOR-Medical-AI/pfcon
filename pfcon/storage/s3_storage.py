@@ -3,6 +3,8 @@ configured to directly download the data from s3 object storage.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any, override
 import datetime
 import os
 import json
@@ -18,15 +20,18 @@ logger = logging.getLogger(__name__)
 
 
 class S3Storage(BaseStorage):
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
         self.s3_manager = S3Manager(
-            config.get("S3_BUCKET_NAME"), config.get("S3_CONNECTION_PARAMS")
+            config["S3_BUCKET_NAME"], config["S3_CONNECTION_PARAMS"]
         )
 
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
+    @override
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         """Fetch the files with prefixes in the data list from s3 storage into the
         specified incoming directory.
         """
@@ -37,8 +42,8 @@ class S3Storage(BaseStorage):
 
         for s3_path in data:
             s3_path = s3_path.strip("/")
-            obj_paths = set()
-            visited_paths = set()
+            obj_paths: set[str] = set()
+            visited_paths: set[str] = set()
 
             self._find_all_storage_object_paths(s3_path, obj_paths, visited_paths)
 
@@ -79,7 +84,8 @@ class S3Storage(BaseStorage):
             "path": job_incoming_dir,
         }
 
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
+    @override
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
         """Upload output files from the specified outgoing directory into s3 storage
         with the prefix specified by job_output_path keyword argument.
         Then create job json file ready for transmission to a remote origin. The json
@@ -89,7 +95,9 @@ class S3Storage(BaseStorage):
         self.upload_data(job_id, job_outgoing_dir, **kwargs)
         return self.get_output_metadata(job_id, job_outgoing_dir, **kwargs)
 
-    def get_output_metadata(self, job_id, job_outgoing_dir, **kwargs):
+    def get_output_metadata(
+        self, job_id: str, job_outgoing_dir: str, **kwargs: Any
+    ) -> io.BytesIO:
         """Walk the local outgoing directory and return a BytesIO JSON object
         containing the job_output_path and the list of relative file paths.
         No network I/O is performed.
@@ -110,7 +118,7 @@ class S3Storage(BaseStorage):
         data = {"job_output_path": s3_output_path, "rel_file_paths": s3_rel_file_paths}
         return io.BytesIO(json.dumps(data).encode())
 
-    def upload_data(self, job_id, job_outgoing_dir, **kwargs):
+    def upload_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> None:
         """Upload output files from the specified outgoing directory into s3
         storage with the prefix specified by job_output_path keyword argument.
         Already-uploaded files are skipped to ensure idempotency.

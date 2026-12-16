@@ -16,6 +16,11 @@ import json
 import os
 import sys
 import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # the storage clients are imported where they are used
+    from pfcon.storage.s3_storage import S3Storage
+    from pfcon.storage.swift_storage import SwiftStorage
 
 logging.basicConfig(
     level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
@@ -42,6 +47,7 @@ def main():
 
     logger.info(f"Starting {storage_env} upload for job {job_id} to {job_output_path}")
 
+    storage: S3Storage | SwiftStorage
     if storage_env == "s3":
         config = {
             "S3_BUCKET_NAME": os.environ["S3_BUCKET_NAME"],

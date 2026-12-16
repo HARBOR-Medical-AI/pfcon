@@ -2077,6 +2077,8 @@ class TestConfigValidation(TestCase):
             "CONTAINER_ENV",
             "VOLUME_NAME",
             "JOB_NAMESPACE",
+            "NODE_SELECTOR",
+            "IMAGE_PULL_SECRETS",
             "STOREBASE",
         )
         saved = {
@@ -2162,6 +2164,27 @@ class TestConfigValidation(TestCase):
             }
         )
         self.assertEqual(app.config["COMPUTE_VOLUME_TYPE"], "host")
+
+    def test_openshift_reads_the_settings_of_kubernetes_jobs(self):
+        app = self._create_app(
+            {
+                "CONTAINER_ENV": "openshift",
+                "VOLUME_NAME": "storebase-pvc",
+                "JOB_NAMESPACE": "chris-jobs",
+                "NODE_SELECTOR": "kubernetes.io/arch=amd64",
+                "IMAGE_PULL_SECRETS": "regcred,mirror",
+            }
+        )
+        self.assertEqual(app.config["JOB_NAMESPACE"], "chris-jobs")
+        self.assertEqual(app.config["NODE_SELECTOR"], {"kubernetes.io/arch": "amd64"})
+        self.assertEqual(app.config["IMAGE_PULL_SECRETS"], ["regcred", "mirror"])
+
+    def test_openshift_jobs_go_to_the_default_namespace_by_default(self):
+        app = self._create_app(
+            {"CONTAINER_ENV": "openshift", "VOLUME_NAME": "storebase-pvc"}
+        )
+        self.assertEqual(app.config["JOB_NAMESPACE"], "default")
+        self.assertIsNone(app.config["IMAGE_PULL_SECRETS"])
 
     def _create_production_app(self, secret_key):
         """Create the app with ProdConfig, whose secrets come from the environment."""

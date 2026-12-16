@@ -1,9 +1,11 @@
 import os
+from collections.abc import Mapping
+from typing import Any
 
 from flask import Flask, request
 from flask_restful import Api
 
-from .config import DevConfig, ProdConfig
+from .config import Config, DevConfig, ProdConfig
 from pfcon.resources import (
     HealthCheck,
     Auth,
@@ -19,8 +21,9 @@ from pfcon.resources import (
 )
 
 
-def create_app(config_dict=None):
+def create_app(config_dict: Mapping[str, Any] | None = None) -> Flask:
     app_mode = os.environ.get("APPLICATION_MODE", default="production")
+    config_obj: Config
     if app_mode == "production":
         config_obj = ProdConfig()
     else:
@@ -31,7 +34,7 @@ def create_app(config_dict=None):
     app.config.update(config_dict or {})
 
     @app.before_request
-    def hook():
+    def hook() -> None:
         if request.endpoint and request.endpoint not in ("api.auth", "api.healthcheck"):
             Auth.check_token()
 

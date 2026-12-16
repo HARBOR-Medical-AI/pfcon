@@ -1,4 +1,4 @@
-import os.path
+import os
 
 import pytest
 import docker
@@ -15,9 +15,15 @@ def docker_client() -> DockerClient:
     return client
 
 
+def podman_socket() -> str:
+    """Return the path of Podman's socket: CONTAINER_HOST's, else the rootless one."""
+    rootless = f"unix:///run/user/{os.getuid()}/podman/podman.sock"
+    return (os.environ.get("CONTAINER_HOST") or rootless).removeprefix("unix://")
+
+
 @pytest.fixture(scope="session")
 def podman_client() -> DockerClient:
-    sock = f"unix:///run/user/{os.getuid()}/podman/podman.sock"
+    sock = podman_socket()
     if not os.path.exists(sock):
-        raise pytest.skip(f"{sock} not found")
-    return docker.DockerClient(base_url=sock)
+        pytest.skip(f"{sock} not found")
+    return docker.DockerClient(base_url=f"unix://{sock}")

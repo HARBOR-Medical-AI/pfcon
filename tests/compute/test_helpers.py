@@ -1,11 +1,25 @@
+import os
+
 from docker import DockerClient
 from docker.models.volumes import Volume
 import pfcon.compute._helpers as helpers
 
 from contextlib import contextmanager
 
+from .conftest import podman_socket
+
 
 STOREBASE_MOUNT = "/var/local/storeBase"
+
+
+def test_podman_socket_is_the_path_of_container_host(monkeypatch):
+    monkeypatch.setenv("CONTAINER_HOST", "unix:///var/run/docker.sock")
+    assert podman_socket() == "/var/run/docker.sock"
+
+
+def test_podman_socket_is_the_rootless_one_by_default(monkeypatch):
+    monkeypatch.delenv("CONTAINER_HOST", raising=False)
+    assert podman_socket() == f"/run/user/{os.getuid()}/podman/podman.sock"
 
 
 def test_podman_storebase_volume_name(podman_client):

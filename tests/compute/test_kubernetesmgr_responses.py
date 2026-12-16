@@ -143,6 +143,23 @@ class TestKubernetesManagerResponses(unittest.TestCase):
     def test_job_with_an_empty_status(self):
         self.assertEqual(self.info({}).status, JobStatus.started)
 
+    def test_job_without_a_status(self):
+        self.assertEqual(self.info(None).status, JobStatus.started)
+
+    def test_failed_job_without_a_message(self):
+        failed = {"conditions": [{"type": "Failed", "status": "True"}], "failed": 1}
+        info = self.info(failed)
+        self.assertEqual((info.status, info.message), (JobStatus.finishedWithError, ""))
+
+    def test_logs_of_a_pod_without_a_status(self):
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+        pods = pod("Pending", {})
+        del pods["items"][0]["status"]
+        self.server.route("GET", "/pods?", 200, pods)
+        self.server.route("GET", "/log", 200, b"starting\n", "text/plain")
+        logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, "starting\n")
+
     def test_api_errors(self):
         """A missing job keeps its 404, and a server error becomes a 503."""
         for status, expected in ((404, 404), (500, 503)):

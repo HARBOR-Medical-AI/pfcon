@@ -6,12 +6,18 @@ and container removal logic that all job-type resources reuse.
 
 import os
 import logging
+from typing import Any
 
 from flask import current_app as app
 from flask_restful import abort, Resource
 
 from .compute._helpers import get_pfcon_networks
-from .compute.abstractmgr import ManagerException, JobStatus
+from .compute.abstractmgr import (
+    AbstractManager,
+    ManagerException,
+    JobStatus,
+    MountsDict,
+)
 from .compute.container_user import ContainerUser
 from .compute.dockermgr import DockerManager
 from .compute.kubernetesmgr import KubernetesManager
@@ -21,16 +27,15 @@ from .compute.swarmmgr import SwarmManager
 logger = logging.getLogger(__name__)
 
 
-def get_compute_mgr(container_env):
+def get_compute_mgr(container_env: str) -> AbstractManager[Any]:
     if container_env in ("docker", "podman"):
         return DockerManager(app.config)
     elif container_env == "swarm":
         return SwarmManager(app.config)
     elif container_env in ("kubernetes", "openshift"):
         return KubernetesManager(app.config)
-    elif container_env == "cromwell":
-        raise ValueError("cromwell not supported")
-    return None
+    # Config refuses any other CONTAINER_ENV at startup
+    raise ValueError(f"Unsupported CONTAINER_ENV {container_env!r}")
 
 
 class BaseJobList(Resource):
@@ -42,14 +47,14 @@ class BaseJobList(Resource):
     def __init__(self):
         super().__init__()
 
-        self.storage_env = app.config.get("STORAGE_ENV")
-        self.pfcon_innetwork = app.config.get("PFCON_INNETWORK")
-        self.storebase_mount = app.config.get("STOREBASE_MOUNT")
-        self.container_env = app.config.get("CONTAINER_ENV")
-        self.compute_volume_type = app.config.get("COMPUTE_VOLUME_TYPE")
+        self.storage_env: str = app.config["STORAGE_ENV"]
+        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
+        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
+        self.container_env: str = app.config["CONTAINER_ENV"]
+        self.compute_volume_type: str = app.config["COMPUTE_VOLUME_TYPE"]
         self.user = ContainerUser.parse(app.config.get("CONTAINER_USER"))
 
-        self.job_logs_tail = app.config.get("JOB_LOGS_TAIL")
+        self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
         self.str_app_container_inputdir = "/share/incoming"
         self.str_app_container_outputdir = "/share/outgoing"
 
@@ -79,7 +84,9 @@ class BaseJobList(Resource):
                 ]
         return response
 
-    def _build_key_mounts(self, job_id, inputdir_source_override=None):
+    def _build_key_mounts(
+        self, job_id: str, inputdir_source_override: str | None = None
+    ) -> MountsDict:
         """Build a mounts_dict for containers that mount the storebase key
         directory. Handles host, docker_local_volume, and kubernetes_pvc
         volume types.
@@ -88,7 +95,7 @@ class BaseJobList(Resource):
         inputdir_source (used e.g. for fslink copy where inputdir is the
         storebase root).
         """
-        mounts_dict = {
+        mounts_dict: MountsDict = {
             "inputdir_source": None,
             "inputdir_target": self.str_app_container_inputdir,
             "outputdir_source": "",
@@ -97,7 +104,7 @@ class BaseJobList(Resource):
         key_subpath = "key-" + job_id
 
         if self.compute_volume_type in ("host", "docker_local_volume"):
-            storebase = app.config.get("STOREBASE")
+            storebase: str = app.config["STOREBASE"]
             if inputdir_source_override is not None:
                 mounts_dict["inputdir_source"] = inputdir_source_override
             else:
@@ -112,10 +119,10 @@ class BaseJobList(Resource):
 
         return mounts_dict
 
-    def _build_swift_env(self):
+    def _build_swift_env(self) -> list[str]:
         """Return env var list with Swift credentials for op containers."""
-        swift_params = app.config.get("SWIFT_CONNECTION_PARAMS")
-        swift_container = app.config.get("SWIFT_CONTAINER_NAME")
+        swift_params = app.config["SWIFT_CONNECTION_PARAMS"]
+        swift_container = app.config["SWIFT_CONTAINER_NAME"]
         return [
             f"SWIFT_AUTH_URL={swift_params['authurl']}",
             f"SWIFT_USERNAME={swift_params['user']}",
@@ -123,10 +130,10 @@ class BaseJobList(Resource):
             f"SWIFT_CONTAINER_NAME={swift_container}",
         ]
 
-    def _build_s3_env(self):
+    def _build_s3_env(self) -> list[str]:
         """Return env var list with S3 credentials for op containers."""
-        s3_params = app.config.get("S3_CONNECTION_PARAMS")
-        s3_bucket = app.config.get("S3_BUCKET_NAME")
+        s3_params = app.config["S3_CONNECTION_PARAMS"]
+        s3_bucket = app.config["S3_BUCKET_NAME"]
         return [
             f"S3_ENDPOINT_URL={s3_params['endpoint_url']}",
             f"S3_ACCESS_KEY={s3_params['access_key']}",
@@ -161,6 +168,8 @@ class BaseJobList(Resource):
 
         logger.info(f"Scheduling job {job_name} on the {self.container_env} cluster")
 
+        uid: int | None
+        gid: int | None
         if pfcon_user:
             uid = os.getuid()
             gid = os.getgid()
@@ -217,7 +226,7 @@ class BaseJobList(Resource):
         cluster's network.
         """
         if self.storage_env in ("swift", "s3") and self.container_env == "docker":
-            return get_pfcon_networks(app.config.get("PFCON_SELECTOR"))
+            return get_pfcon_networks(app.config["PFCON_SELECTOR"])
         return None
 
     def _get_op_image(self):
@@ -252,8 +261,6 @@ class BaseJobList(Resource):
                 f"Job {job_name} already exists (status: {job_info.status.value})"
             )
             job_logs = compute_mgr.get_job_logs(job, self.job_logs_tail)
-            if isinstance(job_logs, bytes):
-                job_logs = job_logs.decode(encoding="utf-8", errors="replace")
 
             return True, {
                 "compute": {
@@ -278,12 +285,12 @@ class BaseJob(Resource):
     def __init__(self):
         super().__init__()
 
-        self.storage_env = app.config.get("STORAGE_ENV")
-        self.pfcon_innetwork = app.config.get("PFCON_INNETWORK")
-        self.storebase_mount = app.config.get("STOREBASE_MOUNT")
-        self.container_env = app.config.get("CONTAINER_ENV")
+        self.storage_env: str = app.config["STORAGE_ENV"]
+        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
+        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
+        self.container_env: str = app.config["CONTAINER_ENV"]
         self.compute_mgr = get_compute_mgr(self.container_env)
-        self.job_logs_tail = app.config.get("JOB_LOGS_TAIL")
+        self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
 
     def _get_job_status(self, job_name, jid_for_response=None):
         """Query the compute manager for a container's status and return
@@ -307,8 +314,6 @@ class BaseJob(Resource):
         )
 
         job_logs = self.compute_mgr.get_job_logs(job, self.job_logs_tail)
-        if isinstance(job_logs, bytes):
-            job_logs = job_logs.decode(encoding="utf-8", errors="replace")
 
         return {
             "compute": {

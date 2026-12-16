@@ -3,6 +3,8 @@ configured to receive a zip file with the data.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any, override
 import datetime
 import zipfile
 import os
@@ -15,11 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 class ZipFileStorage(BaseStorage):
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
+    @override
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         """Unpack and store the files/directories in the input zip stream data at the
         specified incoming directory.
         """
@@ -39,7 +44,8 @@ class ZipFileStorage(BaseStorage):
             "path": job_incoming_dir,
         }
 
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
+    @override
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
         """Create job zip file ready for transmission to a remote origin from the
         outgoing directory.
         """

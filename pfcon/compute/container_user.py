@@ -30,7 +30,7 @@ class ContainerUser:
         return self.__get_value(self.gid)
 
     @staticmethod
-    def __get_value(s: None | int | tuple[int, int]) -> int:
+    def __get_value(s: None | int | tuple[int, int]) -> int | None:
         if s is None or isinstance(s, int):
             return s
         lo, hi = s
