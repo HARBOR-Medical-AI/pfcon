@@ -1,6 +1,9 @@
 """Module containining the base abstract class for handling data storage."""
 
+import io
 import logging
+from collections.abc import Mapping
+from typing import Any
 import os
 import abc
 import shutil, errno
@@ -10,12 +13,14 @@ logger = logging.getLogger(__name__)
 
 
 class BaseStorage(abc.ABC):
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         self.config = config
 
     @abc.abstractmethod
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         """Store the files/directories specified in the input data at the specified
         local incoming directory. The data parameter and its interpretation depends on
         the concrete storage subclass.
@@ -23,24 +28,24 @@ class BaseStorage(abc.ABC):
         ...
 
     @abc.abstractmethod
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
         """Return the data from the local outgoing directory. The returned data and its
         interpretation depends on the concrete storage subclass.
         """
         ...
 
-    def delete_data(self, job_dir):
+    def delete_data(self, job_dir: str) -> None:
         """Delete job data from the local storage."""
         shutil.rmtree(job_dir)
 
-    def process_chrislink_files(self, job_incoming_dir):
+    def process_chrislink_files(self, job_incoming_dir: str) -> int:
         """Rearrange the local job incoming directory tree by creating folders that trace
         the source dirs pointed by ChRIS link files.
         """
         self.job_incoming_dir = job_incoming_dir
-        self._linked_paths = set()
+        self._linked_paths: set[str] = set()
         self._nlinks = 0
-        self._already_copied_src_set = set()
+        self._already_copied_src_set: set[str] = set()
 
         self._process_chrislink_files(job_incoming_dir)
 

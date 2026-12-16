@@ -2,7 +2,8 @@
 jobs (short-lived services) as well as manage their state in the cluster.
 """
 
-from typing import AnyStr
+from collections.abc import Mapping, Sequence
+from typing import Any, override
 
 import docker
 from docker.models.services import Service
@@ -15,32 +16,35 @@ from .abstractmgr import (
     Image,
     TimeStamp,
     JobName,
+    MountsDict,
+    ResourcesDict,
 )
 
 
 class SwarmManager(AbstractManager[Service]):
     LABEL_KEYS = {"job_type": "org.chrisproject.job_type"}
 
-    def __init__(self, config_dict=None):
-        super().__init__(config_dict)
+    def __init__(self, config_dict: Mapping[str, Any] | None = None) -> None:
+        super().__init__(config_dict or {})
 
-        if self.config is None:
+        if config_dict is None:
             self.docker_client = docker.from_env()
         else:
-            self.docker_client = docker.from_env(environment=self.config)
+            self.docker_client = docker.from_env(environment=config_dict)
 
+    @override
     def schedule_job(
         self,
-        image,
-        command,
-        name,
-        resources_dict,
-        env,
-        uid,
-        gid,
-        mounts_dict,
-        extra_labels=None,
-        networks=None,
+        image: Image,
+        command: list[str],
+        name: JobName,
+        resources_dict: ResourcesDict,
+        env: list[str],
+        uid: int | None,
+        gid: int | None,
+        mounts_dict: MountsDict,
+        extra_labels: Mapping[str, str] | None = None,
+        networks: Sequence[str] | None = None,
     ) -> Service:
         """Schedule a new job and return the job (swarm service) object. ``networks`` is
         ignored: Swarm is unsupported, and its jobs do not join pfcon's network.
@@ -73,7 +77,7 @@ class SwarmManager(AbstractManager[Service]):
             user = str(uid) if gid is None else f"{uid}:{gid}"
 
         try:
-            job = self.docker_client.services.create(
+            job: Service = self.docker_client.services.create(
                 image,
                 command,
                 name=name,
@@ -85,30 +89,28 @@ class SwarmManager(AbstractManager[Service]):
                 tty=True,
             )
         except docker.errors.APIError as e:
-            status_code = (
-                503 if e.response.status_code == 500 else e.response.status_code
-            )
-            raise ManagerException(str(e), status_code=status_code)
+            raise ManagerException.from_status(str(e), e.status_code)
         return job
 
-    def get_job(self, name) -> Service:
+    @override
+    def get_job(self, name: JobName) -> Service:
         """Get a previously scheduled job object."""
         try:
-            job = self.docker_client.services.get(name)
+            job: Service = self.docker_client.services.get(name)
         except docker.errors.NotFound as e:
             raise ManagerException(str(e), status_code=404)
         except docker.errors.APIError as e:
-            status_code = (
-                503 if e.response.status_code == 500 else e.response.status_code
-            )
-            raise ManagerException(str(e), status_code=status_code)
+            raise ManagerException.from_status(str(e), e.status_code)
         except docker.errors.InvalidVersion as e:
             raise ManagerException(str(e), status_code=400)
         return job
 
-    def get_job_logs(self, job: Service, tail: int) -> AnyStr:
-        return b"".join(job.logs(stdout=True, stderr=True, tail=tail))
+    @override
+    def get_job_logs(self, job: Service, tail: int) -> str:
+        logs = b"".join(job.logs(stdout=True, stderr=True, tail=str(tail)))
+        return logs.decode(encoding="utf-8", errors="replace")
 
+    @override
     def get_job_info(self, job: Service) -> JobInfo:
         """Get the job's info for a previously scheduled job object."""
         task = self.get_job_task(job)
@@ -123,8 +125,8 @@ class SwarmManager(AbstractManager[Service]):
             )
 
         return JobInfo(
-            name=JobName(job.name),
-            image=task["Spec"]["ContainerSpec"]["Image"],
+            name=JobName(job.name or ""),
+            image=Image(task["Spec"]["ContainerSpec"]["Image"]),
             cmd=" ".join(task["Spec"]["ContainerSpec"]["Command"]),
             timestamp=TimeStamp(task["Status"]["Timestamp"]),
             message=self.__get_message_from(task),
@@ -132,16 +134,18 @@ class SwarmManager(AbstractManager[Service]):
         )
 
     @classmethod
-    def __get_message_from(cls, task: dict) -> str:
+    def __get_message_from(cls, task: dict[str, Any]) -> str:
         if cls.__was_oom_killed(task):
             return "shutdown by docker swarm (out of memory)"
-        return task["Status"]["Message"]
+        message: str = task["Status"]["Message"]
+        return message
 
     @staticmethod
-    def __was_oom_killed(task: dict) -> bool:
-        return (
-            task["Status"]["State"] == "shutdown"
-            and task["Status"]["ContainerStatus"]["ExitCode"] == 137
+    def __was_oom_killed(task: dict[str, Any]) -> bool:
+        status = task["Status"]
+        return bool(
+            status["State"] == "shutdown"
+            and status["ContainerStatus"]["ExitCode"] == 137
         )
 
     @staticmethod
@@ -172,11 +176,12 @@ class SwarmManager(AbstractManager[Service]):
             return JobStatus.finishedSuccessfully
         return JobStatus.undefined
 
-    def remove_job(self, job):
+    @override
+    def remove_job(self, job: Service) -> None:
         """Remove a previously scheduled job."""
         job.remove()
 
-    def get_job_task(self, job):
+    def get_job_task(self, job: Service) -> dict[str, Any] | None:
         """Get the job's task for a previously scheduled job object."""
-        tasks = job.tasks()
+        tasks: list[dict[str, Any]] = job.tasks()
         return tasks[0] if tasks else None

@@ -1,6 +1,7 @@
 import logging
 import shlex
-from typing import List, Optional, AnyStr
+from collections.abc import Mapping, Sequence
+from typing import Any, override
 
 from docker import DockerClient
 from docker.types import DeviceRequest
@@ -28,31 +29,34 @@ class DockerManager(AbstractManager[Container]):
 
     LABEL_KEYS = {"job_type": "org.chrisproject.job_type"}
 
-    def __init__(self, config_dict=None, docker_client: DockerClient = None):
+    def __init__(
+        self, config_dict: Mapping[str, Any], docker_client: DockerClient | None = None
+    ) -> None:
         super().__init__(config_dict)
 
         # these should be part of the AbstractManager.schedule_job signature,
         # but I'm putting it here to keep the PR diff small
-        self.job_labels = config_dict.get("JOB_LABELS")
-        self.ignore_limits = config_dict.get("IGNORE_LIMITS")
+        self.job_labels: dict[str, str] = config_dict.get("JOB_LABELS") or {}
+        self.ignore_limits = bool(config_dict.get("IGNORE_LIMITS"))
 
         if docker_client is not None:
             self.__docker = docker_client
         else:
             self.__docker = docker.from_env()
 
+    @override
     def schedule_job(
         self,
         image: Image,
-        command: List[str],
+        command: list[str],
         name: JobName,
         resources_dict: ResourcesDict,
-        env: List[str],
-        uid: Optional[int],
-        gid: Optional[int],
+        env: list[str],
+        uid: int | None,
+        gid: int | None,
         mounts_dict: MountsDict,
-        extra_labels: Optional[dict] = None,
-        networks: Optional[List[str]] = None,
+        extra_labels: Mapping[str, str] | None = None,
+        networks: Sequence[str] | None = None,
     ) -> Container:
 
         if resources_dict["number_of_workers"] != 1:
@@ -75,7 +79,7 @@ class DockerManager(AbstractManager[Container]):
             }
         volumes = {"volumes": vol}
 
-        limits = {}
+        limits: dict[str, Any] = {}
         if not self.ignore_limits:
             limits["nano_cpus"] = int(resources_dict["cpu_limit"] * 1e6)
             limits["mem_reservation"] = resources_dict["memory_limit"] * 1024 * 1024
@@ -85,13 +89,13 @@ class DockerManager(AbstractManager[Container]):
                 DeviceRequest(count=resources_dict["gpu_limit"], capabilities=[["gpu"]])
             ]
 
-        user_spec = {}
+        user_spec: dict[str, Any] = {}
         if uid is not None:
             user_spec["user"] = uid
         if gid is not None:
             user_spec["group_add"] = [gid]
 
-        shm_size = {}
+        shm_size: dict[str, str] = {}
         if (s := self.config.get("SHM_SIZE")) is not None:
             shm_size["shm_size"] = s.as_mb()
 
@@ -99,7 +103,7 @@ class DockerManager(AbstractManager[Container]):
 
         # The job starts only once it is on all its networks: started first, it could
         # make its first request before it joined them, and fail.
-        first_network, *other_networks = networks or [None]
+        first_network = networks[0] if networks else None
         job = self._create_container(
             image=image,
             command=command,
@@ -115,7 +119,7 @@ class DockerManager(AbstractManager[Container]):
             **volumes,
         )
         try:
-            for network in other_networks:
+            for network in (networks or [])[1:]:
                 self.__docker.networks.get(network).connect(job)
             job.start()
         except docker.errors.APIError as e:
@@ -141,7 +145,7 @@ class DockerManager(AbstractManager[Container]):
                 "Could not remove job %s, which did not start: %s", job.name, e
             )
 
-    def _create_container(self, image: Image, **kwargs) -> Container:
+    def _create_container(self, image: Image, **kwargs: Any) -> Container:
         """Create a container, pulling its image if it is missing, as
         ``containers.run`` does.
         """
@@ -151,18 +155,22 @@ class DockerManager(AbstractManager[Container]):
             self.__docker.images.pull(image)
             return self.__docker.containers.create(image, **kwargs)
 
+    @override
     def get_job(self, name: JobName) -> Container:
         try:
             return self.__docker.containers.get(name)
         except docker.errors.NotFound as e:
             raise ManagerException(str(e), status_code=404)
 
-    def get_job_logs(self, job: Container, tail: int) -> AnyStr:
-        return job.logs(stdout=True, stderr=True, tail=tail)
+    @override
+    def get_job_logs(self, job: Container, tail: int) -> str:
+        logs: bytes = job.logs(stdout=True, stderr=True, tail=tail)
+        return logs.decode(encoding="utf-8", errors="replace")
 
+    @override
     def get_job_info(self, job: Container) -> JobInfo:
         return JobInfo(
-            name=JobName(job.name),
+            name=JobName(job.name or ""),
             image=Image(job.attrs["Config"]["Image"]),
             cmd=shlex.join(job.attrs["Config"]["Cmd"]),
             timestamp=_get_timestamp_from(job),
@@ -170,15 +178,16 @@ class DockerManager(AbstractManager[Container]):
             status=_get_status_from(job),
         )
 
-    def remove_job(self, job: Container):
+    @override
+    def remove_job(self, job: Container) -> None:
         job.remove(force=True)
 
 
 def _get_timestamp_from(c: Container) -> TimeStamp:
     state = c.attrs["State"]
     if state["FinishedAt"] != "0001-01-01T00:00:00Z":
-        return state["FinishedAt"]
-    return state["StartedAt"]
+        return TimeStamp(state["FinishedAt"])
+    return TimeStamp(state["StartedAt"])
 
 
 def _get_status_from(c: Container) -> JobStatus:

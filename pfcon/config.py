@@ -106,7 +106,8 @@ class Config:
             if docker_cert_path:
                 self.DOCKER_CERT_PATH = docker_cert_path
 
-        if self.CONTAINER_ENV == "kubernetes":
+        # OpenShift runs its jobs with KubernetesManager too
+        if self.CONTAINER_ENV in ("kubernetes", "openshift"):
             self.JOB_NAMESPACE = env("JOB_NAMESPACE", "default")
             self.NODE_SELECTOR = env.dict("NODE_SELECTOR", {})
             image_pull_secrets = env("IMAGE_PULL_SECRETS", "")

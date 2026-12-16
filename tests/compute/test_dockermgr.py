@@ -1,5 +1,5 @@
-"""Tests of DockerManager.schedule_job: how a job is created, joins its networks and
-starts. All but the last use a fake Docker client and need no daemon. The last runs on
+"""Tests of DockerManager: how a job is created, joins its networks and starts, and its
+logs. All but the last use a fake Docker client and need no daemon. The last runs on
 the engine of `just test-unit`, Docker or Podman, and skips without one.
 
 A Swift or S3 copy or upload job must be on pfcon's networks before it starts: started
@@ -74,6 +74,15 @@ def test_job_is_created_with_its_settings_then_started():
     )
     client.networks.get.assert_not_called()
     job.start.assert_called_once_with()
+
+
+def test_job_logs_are_text_even_when_not_utf8():
+    mgr = DockerManager(CONFIG, docker_client=mock.MagicMock())
+    job = mock.MagicMock()
+    job.logs.return_value = b"done \xff\n"
+
+    assert mgr.get_job_logs(job, 100) == "done \ufffd\n"
+    job.logs.assert_called_once_with(stdout=True, stderr=True, tail=100)
 
 
 def test_job_joins_its_networks_before_it_starts():

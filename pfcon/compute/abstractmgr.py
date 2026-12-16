@@ -1,13 +1,21 @@
 from abc import ABC, abstractmethod
-from typing import Generic, TypeVar, NewType, Optional, TypedDict, AnyStr, List
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar, Generic, TypeVar, NewType, TypedDict
 from dataclasses import dataclass
 from enum import Enum
 
 
 class ManagerException(Exception):
-    def __init__(self, msg, **kwargs):
-        self.status_code = kwargs.get("status_code")
+    """An error of the compute environment, with the HTTP status that pfcon answers."""
+
+    def __init__(self, msg: str, status_code: int = 500) -> None:
+        self.status_code = status_code
         super().__init__(msg)
+
+    @classmethod
+    def from_status(cls, msg: str, status: int | None) -> "ManagerException":
+        """Wrap a failed request to the backend: its 500 is a 503, no status a 500."""
+        return cls(msg, 503 if status == 500 else (status or 500))
 
 
 class JobStatus(Enum):
@@ -72,7 +80,7 @@ class ResourcesDict(TypedDict):
 
 
 class MountsDict(TypedDict):
-    inputdir_source: Optional[str]
+    inputdir_source: str | None
     """
     Source input directory for the input mount.
 
@@ -105,14 +113,14 @@ class AbstractManager(ABC, Generic[J]):
     # concrete label key used on this backend. Subclasses override with the
     # key format idiomatic to their engine (reverse-DNS for Docker,
     # prefix/name for Kubernetes).
-    LABEL_KEYS: dict = {}
+    LABEL_KEYS: ClassVar[dict[str, str]] = {}
 
-    def __init__(self, config_dict: dict = None):
+    def __init__(self, config_dict: Mapping[str, Any]) -> None:
         super().__init__()
 
         self.config = config_dict
 
-    def translate_labels(self, labels: Optional[dict]) -> dict:
+    def translate_labels(self, labels: Mapping[str, str] | None) -> dict[str, str]:
         """Translate a dict of semantic labels (e.g. ``{'job_type': 'plugin'}``)
         into the concrete label keys for this backend. Unknown keys are
         passed through unchanged.
@@ -125,15 +133,15 @@ class AbstractManager(ABC, Generic[J]):
     def schedule_job(
         self,
         image: Image,
-        command: List[str],
+        command: list[str],
         name: JobName,
         resources_dict: ResourcesDict,
-        env: List[str],
-        uid: Optional[int],
-        gid: Optional[int],
+        env: list[str],
+        uid: int | None,
+        gid: int | None,
         mounts_dict: MountsDict,
-        extra_labels: Optional[dict] = None,
-        networks: Optional[List[str]] = None,
+        extra_labels: Mapping[str, str] | None = None,
+        networks: Sequence[str] | None = None,
     ) -> J:
         """Schedule a new job and return the job object.
 
@@ -150,7 +158,7 @@ class AbstractManager(ABC, Generic[J]):
         ...
 
     @abstractmethod
-    def get_job_logs(self, job: J, tail: int) -> AnyStr:
+    def get_job_logs(self, job: J, tail: int) -> str:
         """Get the logs (combined stdout+stdin) from a previously scheduled job object.
 
         :param job: the job which to get the logs for
@@ -164,6 +172,6 @@ class AbstractManager(ABC, Generic[J]):
         ...
 
     @abstractmethod
-    def remove_job(self, job: J):
+    def remove_job(self, job: J) -> None:
         """Remove a previously scheduled job."""
         ...

@@ -27,9 +27,15 @@ import json
 import os
 import sys
 import logging
+from typing import TYPE_CHECKING
 
+from pfcon.storage.base_storage import BaseStorage
 from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.delete_worker import do_delete
+
+if TYPE_CHECKING:  # the storage clients are imported where they are used
+    from pfcon.storage.s3_storage import S3Storage
+    from pfcon.storage.swift_storage import SwiftStorage
 
 
 logging.basicConfig(
@@ -80,6 +86,7 @@ def do_copy(key_dir):
 
     logger.info(f"Starting file fetch ({storage_env}) for job {job_id}")
 
+    storage: BaseStorage
     if storage_env == "fslink":
         config = {"STOREBASE_MOUNT": "/share/incoming"}
         storage = FSLinkStorage(config)
@@ -130,6 +137,7 @@ def do_upload(key_dir):
 
     logger.info(f"Starting {storage_env} upload for job {job_id} to {job_output_path}")
 
+    storage: S3Storage | SwiftStorage
     if storage_env == "s3":
         from pfcon.storage.s3_storage import S3Storage
 

@@ -1,21 +1,23 @@
+import io
 import json
 import os
 import logging
 import zipfile
+from collections.abc import Collection
 from datetime import datetime, timedelta
 import jwt
-from typing import List, Collection
 
 from flask import request, send_file, current_app as app
 from flask_restful import reqparse, abort, Resource
 from werkzeug.exceptions import HTTPException
 
+from .storage.base_storage import BaseStorage
 from .storage.zip_file_storage import ZipFileStorage
 from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
-from .compute.abstractmgr import JobStatus, ManagerException
+from .compute.abstractmgr import JobStatus, ManagerException, MountsDict
 from .base_resources import BaseJobList, BaseJob, get_compute_mgr
 
 
@@ -56,7 +58,7 @@ class Auth(Resource):
 
     @staticmethod
     def check_token():
-        bearer_token = request.headers.get("Authorization")
+        bearer_token = request.headers.get("Authorization", "")
 
         if not bearer_token:
             abort(401, message="Missing authorization header.")
@@ -384,7 +386,7 @@ class PluginJobList(BaseJobList):
             input_dir = args.input_dirs[0].strip("/")
             output_dir = args.output_dir.strip("/")
             incoming_dir = os.path.join(self.storebase_mount, input_dir)
-            storage = FileSystemStorage(app.config)
+            storage: BaseStorage = FileSystemStorage(app.config)
 
             try:
                 d_info = storage.store_data(job_id, incoming_dir, None)
@@ -439,7 +441,7 @@ class PluginJobList(BaseJobList):
             "memory_limit": args.memory_limit,
             "gpu_limit": args.gpu_limit,
         }
-        mounts_dict = {
+        mounts_dict: MountsDict = {
             "inputdir_source": None,
             "inputdir_target": self.str_app_container_inputdir,
             "outputdir_source": "",
@@ -447,7 +449,7 @@ class PluginJobList(BaseJobList):
         }
 
         if self.compute_volume_type in ("host", "docker_local_volume"):
-            storebase = app.config.get("STOREBASE")
+            storebase: str = app.config["STOREBASE"]
             mounts_dict["inputdir_source"] = os.path.join(storebase, input_dir)
             mounts_dict["outputdir_source"] = os.path.join(storebase, output_dir)
         elif self.compute_volume_type == "kubernetes_pvc":
@@ -508,17 +510,18 @@ class PluginJobFile(Resource):
     def __init__(self):
         super().__init__()
 
-        self.storage_env = app.config.get("STORAGE_ENV")
-        self.pfcon_innetwork = app.config.get("PFCON_INNETWORK")
-        self.storebase_mount = app.config.get("STOREBASE_MOUNT")
+        self.storage_env: str = app.config["STORAGE_ENV"]
+        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
+        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
 
     def get(self, job_id):
-        content = b""
+        # an out-of-network pfcon has zipfile storage only: Config refuses another
+        content = io.BytesIO()
         download_name = f"{job_id}.zip"
         mimetype = "application/zip"
 
         if self.pfcon_innetwork and self.storage_env in ("filesystem", "fslink"):
-            job_output_path = request.args.get("job_output_path")
+            job_output_path = request.args.get("job_output_path", "")
 
             if not job_output_path:
                 abort(400, message="job_output_path: query parameter is required")
@@ -529,6 +532,7 @@ class PluginJobFile(Resource):
             if not os.path.isdir(outgoing_dir):
                 abort(404)
 
+            storage: BaseStorage
             if self.storage_env == "filesystem":
                 storage = FileSystemStorage(app.config)
             else:
@@ -547,7 +551,7 @@ class PluginJobFile(Resource):
             mimetype = "application/json"
 
         elif self.pfcon_innetwork and self.storage_env in ("swift", "s3"):
-            job_output_path = request.args.get("job_output_path")
+            job_output_path = request.args.get("job_output_path", "")
 
             if job_output_path:
                 job_output_path = job_output_path.lstrip("/")
@@ -557,12 +561,13 @@ class PluginJobFile(Resource):
                 if not os.path.exists(outgoing_dir):
                     os.mkdir(outgoing_dir)
 
+                object_storage: SwiftStorage | S3Storage
                 if self.storage_env == "swift":
-                    storage = SwiftStorage(app.config)
+                    object_storage = SwiftStorage(app.config)
                 else:
-                    storage = S3Storage(app.config)
+                    object_storage = S3Storage(app.config)
                 try:
-                    content = storage.get_output_metadata(
+                    content = object_storage.get_output_metadata(
                         job_id, outgoing_dir, job_output_path=job_output_path
                     )
                 except HTTPException:
@@ -877,8 +882,8 @@ def _build_app_cmd(args, args_path_flags, entrypoint, plugin_type, inputdir, out
 
 
 def localize_path_args(
-    args: List[str], path_flags: Collection[str], input_dir: str
-) -> List[str]:
+    args: list[str], path_flags: Collection[str], input_dir: str
+) -> list[str]:
     """Replace the strings following path flags with the input directory.
 
     https://github.com/FNNDSC/CHRIS_docs/blob/7ac85e9ae1070947e6e2cda62747b427028229b0/SPEC.adoc#path-arguments

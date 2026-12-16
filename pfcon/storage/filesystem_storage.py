@@ -5,6 +5,8 @@ directly mounted into the plugin container.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any, override
 import datetime
 import os
 import json
@@ -18,13 +20,16 @@ logger = logging.getLogger(__name__)
 
 
 class FileSystemStorage(BaseStorage):
-    def __init__(self, config):
+    def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-        self.fs_mount_base_dir = config.get("STOREBASE_MOUNT")
+        self.fs_mount_base_dir: str = config["STOREBASE_MOUNT"]
 
-    def store_data(self, job_id, job_incoming_dir, data, **kwargs):
+    @override
+    def store_data(
+        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
+    ) -> dict[str, Any]:
         """Count the number of files in the specified job incoming directory."""
         nfiles = 0
         for root, dirs, files in os.walk(job_incoming_dir):
@@ -38,7 +43,8 @@ class FileSystemStorage(BaseStorage):
             "path": job_incoming_dir,
         }
 
-    def get_data(self, job_id, job_outgoing_dir, **kwargs):
+    @override
+    def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
         """List the output files' relative paths from the folder specified by
         the job_output_path keyword argument which in turn is relative to the filesystem
         base directory (assumed to be the storebase mount directory).
@@ -65,6 +71,7 @@ class FileSystemStorage(BaseStorage):
         }
         return io.BytesIO(json.dumps(data).encode())
 
-    def delete_data(self, job_dir):
+    @override
+    def delete_data(self, job_dir: str) -> None:
         """Delete job data from the local storage."""
         pass

@@ -15,6 +15,25 @@ import urllib3
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
 
 JOB_PATH = "/apis/batch/v1/namespaces/default/jobs/jid-1"
+RESOURCES = {
+    "number_of_workers": 1,
+    "cpu_limit": 1000,
+    "memory_limit": 300,
+    "gpu_limit": 0,
+}
+MOUNTS = {
+    "inputdir_source": None,
+    "inputdir_target": "/share/incoming",
+    "outputdir_source": "key-jid-1",
+    "outputdir_target": "/share/outgoing",
+}
+
+
+def schedule(mgr):
+    """Schedule the job jid-1 with a manager."""
+    return mgr.schedule_job(
+        "img", ["python", "x"], "jid-1", RESOURCES, [], None, None, MOUNTS
+    )
 
 
 def job(status):
@@ -91,16 +110,21 @@ class FakeApiServer:
 
 class TestKubernetesManagerResponses(unittest.TestCase):
     def setUp(self):
-        from pfcon.compute.kubernetesmgr import KubernetesManager
-
         self.server = FakeApiServer()
         patcher = mock.patch.object(urllib3.PoolManager, "urlopen", self.server.urlopen)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.mgr = self.manager(
+            {"VOLUME_NAME": "pvc", "JOB_NAMESPACE": "default", "JOB_LABELS": {}}
+        )
+
+    @staticmethod
+    def manager(config):
+        """Return a KubernetesManager of this config, outside any cluster."""
+        from pfcon.compute.kubernetesmgr import KubernetesManager
+
         with mock.patch("pfcon.compute.kubernetesmgr.k_config.load_incluster_config"):
-            self.mgr = KubernetesManager(
-                {"VOLUME_NAME": "pvc", "JOB_NAMESPACE": "default", "JOB_LABELS": {}}
-            )
+            return KubernetesManager(config)
 
     def info(self, status):
         self.server.route("GET", JOB_PATH, 200, job(status))
@@ -143,6 +167,23 @@ class TestKubernetesManagerResponses(unittest.TestCase):
     def test_job_with_an_empty_status(self):
         self.assertEqual(self.info({}).status, JobStatus.started)
 
+    def test_job_without_a_status(self):
+        self.assertEqual(self.info(None).status, JobStatus.started)
+
+    def test_failed_job_without_a_message(self):
+        failed = {"conditions": [{"type": "Failed", "status": "True"}], "failed": 1}
+        info = self.info(failed)
+        self.assertEqual((info.status, info.message), (JobStatus.finishedWithError, ""))
+
+    def test_logs_of_a_pod_without_a_status(self):
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+        pods = pod("Pending", {})
+        del pods["items"][0]["status"]
+        self.server.route("GET", "/pods?", 200, pods)
+        self.server.route("GET", "/log", 200, b"starting\n", "text/plain")
+        logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, "starting\n")
+
     def test_api_errors(self):
         """A missing job keeps its 404, and a server error becomes a 503."""
         for status, expected in ((404, 404), (500, 503)):
@@ -154,6 +195,61 @@ class TestKubernetesManagerResponses(unittest.TestCase):
                 with self.assertRaises(ManagerException) as cm:
                     self.mgr.get_job("jid-1")
                 self.assertEqual(cm.exception.status_code, expected)
+
+    def test_requests_go_to_the_configured_namespace(self):
+        mgr = self.manager({"VOLUME_NAME": "pvc", "JOB_NAMESPACE": "chris-jobs"})
+        jobs = "/apis/batch/v1/namespaces/chris-jobs/jobs"
+        self.server.route("POST", jobs, 201, job({}))
+        self.server.route("GET", jobs + "/jid-1", 200, job({"active": 1}))
+        self.server.route("DELETE", jobs + "/jid-1", 200, {"kind": "Status"})
+        self.server.route(
+            "GET", "/namespaces/chris-jobs/pods?", 200, pod("Running", {})
+        )
+        self.server.route(
+            "GET", "/namespaces/chris-jobs/pods/jid-1-abcde/log", 200, b"", "text/plain"
+        )
+
+        schedule(mgr)
+        mgr.get_job_logs(mgr.get_job("jid-1"), 10)
+        mgr.remove_job(mgr.get_job("jid-1"))
+
+        self.assertEqual(len(self.server.requests), 6)
+
+    def test_a_config_without_a_namespace_means_default(self):
+        mgr = self.manager({"VOLUME_NAME": "pvc"})
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+
+        self.assertEqual(mgr.get_job("jid-1").metadata.name, "jid-1")
+
+    def test_job_creation_errors(self):
+        """A conflict keeps its 409, and a server error becomes a 503."""
+        for status, expected in ((409, 409), (500, 503)):
+            with self.subTest(status=status):
+                self.server.routes.clear()
+                self.server.route(
+                    "POST", "/namespaces/default/jobs", status, {"kind": "Status"}
+                )
+                with self.assertRaises(ManagerException) as cm:
+                    schedule(self.mgr)
+                self.assertEqual(cm.exception.status_code, expected)
+
+    def test_logs_that_the_api_server_cannot_give(self):
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+        self.server.route("GET", "/pods?", 200, pod("Running", {"running": {}}))
+        not_found = {"kind": "Status", "message": "pods not found", "code": 404}
+        self.server.route("GET", "/log", 404, not_found)
+
+        with self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
+            logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, "Error: check pfcon logs.")
+
+    def test_logs_of_a_container_without_a_state(self):
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}))
+        self.server.route("GET", "/pods?", 200, pod("Pending", None))
+        self.server.route("GET", "/log", 200, b"waiting\n", "text/plain")
+
+        logs = self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
+        self.assertEqual(logs, "waiting\n")
 
     def test_logs_come_back_verbatim(self):
         """A log that looks like JSON stays text, and an OOM kill follows it. The pods
