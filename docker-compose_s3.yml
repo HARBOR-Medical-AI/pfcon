@@ -1,0 +1,30 @@
+# Override of docker-compose.yml for S3 storage. Do not use it directly: run
+# `just storage=s3 up`, or `just set-storage s3` then `just up`.
+
+services:
+  pfcon:
+    depends_on:
+      - s3-service
+
+  # CUBE's MinIO. On the host its API answers at localhost:30090 and its console at
+  # localhost:30091, as on kind.
+  s3-service:
+    # MinIO's own images are no longer on Docker Hub. Chainguard's free tier publishes only
+    # its latest build, so the image is pinned by the digest of its multi-arch index, as in
+    # CUBE. To move to a newer build, replace the digest with what `docker buildx imagetools
+    # inspect cgr.dev/chainguard/minio:latest` prints as `Digest:`, in kubernetes/s3.yaml too.
+    image: cgr.dev/chainguard/minio@sha256:8cde9032435b9e5c99e2b19a72307e42ee733c8f7e00c918752a146564acae0e
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - s3_storage:/data
+    ports:
+      - "127.0.0.1:30090:9000"
+      - "127.0.0.1:30091:9001"
+    networks:
+      - remote
+
+volumes:
+  s3_storage:

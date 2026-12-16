@@ -1,0 +1,24 @@
+# Override of docker-compose.yml for Swift storage. Do not use it directly: run
+# `just storage=swift up`, or `just set-storage swift` then `just up`.
+
+services:
+  pfcon:
+    depends_on:
+      - swift_service
+
+  # CUBE's Swift. On the host it answers at localhost:30080, as on kind.
+  swift_service:
+    image: ${SWIFT_IMAGE:-ghcr.io/fnndsc/docker-swift-onlyone}
+    init: true
+    volumes:
+      - swift_storage:/srv
+    environment:
+      - SWIFT_USERNAME=chris:chris1234
+      - SWIFT_KEY=testing
+    ports:
+      - "127.0.0.1:30080:8080"
+    networks:
+      - remote
+
+volumes:
+  swift_storage:
