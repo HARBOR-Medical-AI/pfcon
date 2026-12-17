@@ -375,3 +375,26 @@ def test_a_link_to_a_file_stages_the_file_alone(backend):
     # the link expands to the file's folder, which holds the linked file only
     assert result["nfiles"] == 1
     assert backend.staged() == [f"{expanded(UPLOADS)}_x/scan.dcm"]
+
+
+@pytest.mark.parametrize(
+    "target", [OUTPUT, os.path.dirname(OUTPUT)], ids=["output", "parent"]
+)
+def test_a_link_to_the_output_or_a_folder_above_it_fails_the_copy(backend, target):
+    # the plugin writes its output there, so its input may not hold it
+    backend.link(f"{INPUT}/out", target)
+
+    with pytest.raises(ValueError, match="Invalid input path"):
+        backend.store(INPUT)
+
+
+def test_a_link_to_a_folder_that_the_output_path_extends_is_followed(backend):
+    # the output's parent, pl-dsdircopy_2, extends this folder's path but is not in it
+    near = os.path.dirname(OUTPUT).removesuffix("_2")
+    backend.put(f"{near}/f.txt", "f")
+    backend.link(f"{INPUT}/near", near)
+
+    result = backend.store(INPUT)
+
+    assert result["nfiles"] == 1
+    assert backend.staged() == [f"{expanded(near)}/f.txt"]

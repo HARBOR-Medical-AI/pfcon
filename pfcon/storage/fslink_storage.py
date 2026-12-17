@@ -202,7 +202,7 @@ class FSLinkStorage(BaseStorage):
                         )
                         raise
 
-                    if f"{job_output_path}/".startswith(linked_path.rstrip("/") + "/"):
+                    if in_tree(job_output_path, linked_path):
                         # link files are not allowed to point to the job output dir or
                         # any of its ancestors
                         logger.error(
