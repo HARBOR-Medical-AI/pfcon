@@ -1,10 +1,49 @@
-"""Path helpers of CUBE's core/storage/storagemanager.py that pfcon's storage uses.
+"""The storage managers' base classes and path helpers, after CUBE's core/storage.
 
-Their names, signatures and docstrings are CUBE's, so that a fix ports as a diff. The
-module imports only the standard library, since the op-job images run it.
+Their names, signatures and docstrings are those of CUBE's storagemanager.py, so that a
+fix ports as a diff. They are what pfcon's storage uses, and what CUBE's path contract
+tests. The transfers between storage and local files are pfcon's own: CUBE copies
+objects within storage instead. The op-job images run this module, so it imports only
+the standard library.
 """
 
-from typing import Optional
+import abc
+import os
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    FIRST_EXCEPTION,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
+from contextlib import AbstractContextManager
+from typing import (
+    Any,
+    AnyStr,
+    Callable,
+    Iterable,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    override,
+)
+
+
+class StorageObject(NamedTuple):
+    """An object in storage: its path and its size in bytes."""
+
+    path: str
+    size: int
+
+
+def is_plain_path(path: str) -> bool:
+    """Return whether a path is plain: no name in it is empty, '.' or '..'."""
+    # So a plain path neither starts nor ends with a slash. It names the same place on
+    # every storage, while '..' names the folder above only on a filesystem.
+    return all(name not in ("", ".", "..") for name in path.split("/"))
 
 
 def in_tree(path: str, folder: str) -> bool:
@@ -20,3 +59,234 @@ def tree_relative(path: str, folder: str) -> Optional[str]:
     # its tree such as a/data_old/x.
     folder, path = folder.rstrip("/"), path.rstrip("/")
     return path[len(folder) + 1 :] if path.startswith(folder + "/") else None
+
+
+def each_at_once(function: Callable, items: Iterable[tuple], workers: int) -> None:
+    """Call ``function(*item)`` for each of ``items``, on ``workers`` threads.
+
+    ``items`` may be a generator of any length. At most twice as many items as threads
+    are submitted and not done at any time. A call that raises stops it: the calls not
+    started are cancelled, and those already running are waited for. Then its
+    exception is raised. An exception raised by ``items``, or in the calling thread
+    while it waits (a task's soft time limit), stops it the same way. It too is raised
+    only once the running calls have ended, so that nothing they do comes after it.
+    """
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending: Set[Future] = set()
+        try:
+            for item in items:
+                if len(pending) >= 2 * workers:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    _raise_failure(done)
+                pending.add(pool.submit(function, *item))
+            done, pending = wait(pending, return_when=FIRST_EXCEPTION)
+            _raise_failure(done)
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
+
+
+def _raise_failure(done: Set[Future]) -> None:
+    """Raise the exception of a finished call that raised, if any did."""
+    for future in done:
+        future.result()
+
+
+class StorageManager(abc.ABC):
+    """Interface between ChRIS and its file storage backend.
+
+    ``StorageManager`` methods implement helper functions for browsing stored files and
+    retrieving file data. These functions are analogous to ``ls``, ``stat``, and
+    ``cat`` commands.
+
+    A path names an object or a folder on every backend, as on a filesystem. The
+    operations on paths reach the object at the path and the objects under the folder
+    it names. That holds for ls and path_exists. They never reach the objects of a
+    sibling whose name only starts with it (``a/data_2`` beside ``a/data``). A path that
+    ends with a slash names a folder only, and the empty path names nothing.
+    """
+
+    @abc.abstractmethod
+    def create_container(self) -> None:
+        """Create the container where all ChRIS file data is to be stored.
+
+        For Swift, a container is... a container. For S3, a container is a bucket.
+
+        For a plain filesystem, a container is simply the top-level/parent directory.
+        """
+        ...
+
+    @abc.abstractmethod
+    def ls(self, path: str, limit: Optional[int] = None) -> List[str]:
+        """Return the object at ``path`` and the objects under the folder ``path``.
+
+        With ``limit`` (1 or more), it returns that many at most, in no given order. The
+        listing stops there, however many there are.
+        """
+        ...
+
+    @abc.abstractmethod
+    def tree(self, path: str) -> Iterator[StorageObject]:
+        """Yield what ``ls(path)`` lists, with sizes, as the listing reads them.
+
+        These are the object at ``path`` and the objects under the folder ``path``.
+        Swift and S3 leave out every key that ends with a slash (the marker of a
+        folder).
+        """
+        ...
+
+    @abc.abstractmethod
+    def path_exists(self, path: str) -> bool:
+        """Return whether an object is at ``path`` or under the folder ``path``."""
+        ...
+
+    @abc.abstractmethod
+    def obj_exists(self, file_path: str) -> bool:
+        """Return whether the given path is an existing file."""
+        ...
+
+    def upload_obj(
+        self, file_path: str, contents: AnyStr, content_type: Optional[str] = None
+    ) -> None:
+        """Upload file data to the storage service.
+
+        :param file_path: file path to upload to
+        :param contents: file data
+        :param content_type: optional media type, e.g. "text/plain"
+        """
+        ...
+
+    @abc.abstractmethod
+    def download_obj(self, file_path: str) -> bytes:
+        """Download file data from the storage service."""
+        ...
+
+    def delete_obj(self, file_path: str) -> None:
+        """Delete the object at ``file_path``.
+
+        One that is not there counts as deleted (by another task, say). That is no
+        error, and no request is made again for it.
+        """
+        ...
+
+    def is_missing(self, error: Exception) -> bool:
+        """Return whether an error of this manager says that an object is not there."""
+        # a filesystem's FileNotFoundError: Swift and S3 say it their own way
+        return isinstance(error, FileNotFoundError)
+
+    # pfcon's own: a copy job moves files from storage into the storeBase
+
+    @abc.abstractmethod
+    def download_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
+        """Write the object of each (object, local file) pair to its file.
+
+        A file's folders are made. A file is in one pair only: two transfers to one file
+        at once would mix their bytes. A missing object raises an error that
+        ``is_missing`` accepts, and the pairs not started are not transferred.
+        """
+        ...
+
+
+class ObjectStorageManager(StorageManager):
+    """What Swift and S3 do alike.
+
+    They list objects by a raw prefix of their names. So the listing of ``a/data``
+    holds the objects of ``a/data_2`` too. The operations on paths list a path's
+    objects with ``_tree``, which keeps to the path.
+    """
+
+    #: how many transfers ``download_objs`` and ``upload_objs`` make at once
+    TRANSFER_THREADS = 8
+    #: the most bytes of a file that a download holds at once
+    CHUNK_SIZE = 2**20
+
+    @abc.abstractmethod
+    def _objects(
+        self, prefix: str, limit: Optional[int] = None
+    ) -> Iterator[StorageObject]:
+        """Yield every object whose name starts with ``prefix``, with its size.
+
+        They come in the order of their names, ``limit`` of them at most when given. A
+        page of a listing is read at a time.
+        """
+        ...
+
+    def _tree(self, path: str, limit: Optional[int] = None) -> Iterator[StorageObject]:
+        """Yield the object at ``path``, then the objects under the folder ``path``.
+
+        It yields ``limit`` of them at most. Swift and S3 list names in their binary
+        order, where a name comes before every longer name that starts with it. So a
+        listing of one object by the prefix ``path`` holds the object at ``path`` when
+        there is one. A ``path`` that ends with a slash names the folder only.
+        """
+        folder = path.rstrip("/")
+        if not folder:
+            return
+
+        if path == folder:
+            first = next(self._objects(folder, 1), None)
+
+            if first is not None and first.path == folder:
+                yield first
+                if limit is not None:
+                    limit -= 1
+
+        if limit is None or limit > 0:
+            yield from self._objects(folder + "/", limit)
+
+    @override
+    def ls(self, path: str, limit: Optional[int] = None) -> List[str]:
+        return [obj.path for obj in self._tree(path, limit)]
+
+    @override
+    def tree(self, path: str) -> Iterator[StorageObject]:
+        return (obj for obj in self._tree(path) if not obj.path.endswith("/"))
+
+    @override
+    def path_exists(self, path: str) -> bool:
+        return next(self._tree(path, 1), None) is not None
+
+    @override
+    def download_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
+        """Write each pair's object to its file, several at once."""
+
+        def download(client: Any, obj_path: str, file_path: str) -> None:
+            os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
+            self._download(client, obj_path, file_path)
+
+        self._transfer(download, pairs)
+
+    def upload_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
+        """Store each pair's local file as its object, several at once."""
+        self._transfer(self._upload, pairs)
+
+    def _transfer(
+        self,
+        transfer: Callable[[Any, str, str], None],
+        pairs: Iterable[Tuple[str, str]],
+    ) -> None:
+        """Move each pair's bytes, several pairs at once."""
+        # A transfer waits on the service most of the time, so several at once end
+        # sooner. Each thread transfers with the client that _clients gives it.
+        with self._clients() as client:
+
+            def run(obj_path: str, file_path: str) -> None:
+                transfer(client(), obj_path, file_path)
+
+            each_at_once(run, pairs, self.TRANSFER_THREADS)
+
+    @abc.abstractmethod
+    def _clients(self) -> AbstractContextManager[Callable[[], Any]]:
+        """Return a context whose value gives each thread of a transfer its client."""
+        ...
+
+    @abc.abstractmethod
+    def _download(self, client: Any, obj_path: str, file_path: str) -> None:
+        """Write an object to a file a chunk at a time, from its start at each try."""
+        ...
+
+    @abc.abstractmethod
+    def _upload(self, client: Any, obj_path: str, file_path: str) -> None:
+        """Send an open file to an object, from its start at each try."""
+        ...

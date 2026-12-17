@@ -34,7 +34,7 @@ class S3Storage(BaseStorage):
     def store_data(
         self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        """Fetch the files under each prefix of the data into the incoming directory."""
+        """Fetch the files at or under each input path into the incoming directory."""
         self.job_id = job_id
         self.job_output_path = kwargs["job_output_path"]
 
@@ -115,7 +115,7 @@ class S3Storage(BaseStorage):
         return io.BytesIO(json.dumps(data).encode())
 
     def upload_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> None:
-        """Upload the outgoing files to S3, under the prefix job_output_path.
+        """Upload the outgoing files to S3, under the folder job_output_path.
 
         Files that are already there are skipped, so that the upload is idempotent.
         """
@@ -158,7 +158,7 @@ class S3Storage(BaseStorage):
                             raise
 
     def _find_all_storage_object_paths(self, storage_path, obj_paths, visited_paths):
-        """Find all object paths under a storage path (prefix), following ChRIS links.
+        """Find the object paths at or under a storage path, following ChRIS links.
 
         The obj_paths set argument collects them.
         """
@@ -170,17 +170,13 @@ class S3Storage(BaseStorage):
             job_output_path = self.job_output_path
 
             try:
-                l_ls = self.s3_manager.ls(storage_path)
+                l_ls = [obj.path for obj in self.s3_manager.tree(storage_path)]
             except Exception as e:
                 logger.error(
                     f"Error while listing s3 storage files in {storage_path} "
                     f"for job {job_id}, detail: {str(e)}"
                 )
                 raise
-
-            # The listing by prefix also holds siblings that start alike: x2 for x.
-            # A folder marker, an empty object whose name ends in /, is not a file.
-            l_ls = [p for p in l_ls if in_tree(p, storage_path) and not p.endswith("/")]
 
             for obj_path in l_ls:
                 if obj_path.endswith(".chrislink"):

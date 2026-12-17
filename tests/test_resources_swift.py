@@ -34,10 +34,24 @@ from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.swiftmanager import SwiftManager
 
-from linked_copy_jobs import LinkedFolderCopyJobs
+from linked_copy_jobs import ObjectCopyJobs
+from path_contract import PathContractTests
+from transfer_contract import TransferContractTests
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
+
+# the dev stack's Swift service, and its container for the tests
+SWIFT_SETTINGS = {
+    "SWIFT_CONTAINER_NAME": "users",
+    "SWIFT_CONNECTION_PARAMS": {
+        "user": "chris:chris1234",
+        "key": "testing",
+        "authurl": os.environ.get(
+            "SWIFT_AUTH_URL", "http://swift_service:8080/auth/v1.0"
+        ),
+    },
+}
 
 
 class NewResourcesSwiftTests(TestCase):
@@ -50,14 +64,7 @@ class NewResourcesSwiftTests(TestCase):
             {
                 "PFCON_INNETWORK": True,
                 "STORAGE_ENV": "swift",
-                "SWIFT_CONTAINER_NAME": "users",
-                "SWIFT_CONNECTION_PARAMS": {
-                    "user": "chris:chris1234",
-                    "key": "testing",
-                    "authurl": os.environ.get(
-                        "SWIFT_AUTH_URL", "http://swift_service:8080/auth/v1.0"
-                    ),
-                },
+                **SWIFT_SETTINGS,
             }
         )
         self.client = self.app.test_client()
@@ -444,7 +451,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
                 shutil.rmtree(key_dir)
 
 
-class TestLinkedFolderCopySwift(LinkedFolderCopyJobs, NewResourcesSwiftTests):
+class TestLinkedFolderCopySwift(ObjectCopyJobs, NewResourcesSwiftTests):
     """Copy jobs whose input links folders named alike, in swift mode."""
 
     def put_file(self, path, content):
@@ -531,3 +538,39 @@ class TestDeleteJobNoDataSwift(NewResourcesSwiftTests):
         self.assertEqual(response.status_code, 201)
         self.assertJobSucceeded(response)
         self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
+
+
+class TestSwiftManagerPathContract(PathContractTests, TransferContractTests, TestCase):
+    """The storage managers' path contract, on the stack's Swift service."""
+
+    def setUp(self):
+        self.manager = SwiftManager(
+            SWIFT_SETTINGS["SWIFT_CONTAINER_NAME"],
+            SWIFT_SETTINGS["SWIFT_CONNECTION_PARAMS"],
+        )
+        self.delete_test_objects()  # what a run that was killed left
+        self.addCleanup(self.delete_test_objects)
+
+    def test_a_limited_listing_goes_a_page_at_a_time_after_a_marker(self):
+        self.manager.PAGE_SIZE = 2
+        names = [f"test/pages/{i}" for i in range(5)]
+        self.upload(*names)
+        requests, list_page = [], self.manager._list
+
+        def recorded(conn, prefix, marker, limit):
+            requests.append((prefix, marker, limit))
+            return list_page(conn, prefix, marker, limit)
+
+        self.manager._list = recorded
+
+        self.assertEqual(self.manager.ls("test/pages", limit=5), names)
+        # the object at the path, then the folder's pages, each after the last name
+        self.assertEqual(
+            requests,
+            [
+                ("test/pages", "", 1),
+                ("test/pages/", "", 2),
+                ("test/pages/", "test/pages/1", 2),
+                ("test/pages/", "test/pages/3", 1),
+            ],
+        )

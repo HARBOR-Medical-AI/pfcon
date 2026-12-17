@@ -1,0 +1,74 @@
+"""The contract of pfcon's transfers between storage and local files.
+
+It is mixed into the tests of each manager that transfers files, beside CUBE's path
+contract (path_contract.py). They give it ``self.manager``, and delete what it leaves
+under ``test/``.
+"""
+
+import os
+import tempfile
+
+
+class TransferContractTests:
+    """A file comes down as its object holds it, and goes up as it is."""
+
+    def local_folder(self):
+        """Return a new local folder, removed after the test."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return folder.name
+
+    def test_files_go_up_and_come_down_whole(self):
+        self.manager.CHUNK_SIZE = 4  # each download but the empty one takes several
+        contents = {
+            "test/xfer/a.txt": b"several chunks of bytes",
+            "test/xfer/sub/empty": b"",
+            "test/xfer/sub/a b,ü#?%20.txt": b"an odd name",
+        }
+        sent = os.path.join(self.local_folder(), "sent")
+        os.mkdir(sent)
+        uploads = []
+        for i, (obj_path, data) in enumerate(contents.items()):
+            file_path = os.path.join(sent, str(i))
+            with open(file_path, "wb") as f:
+                f.write(data)
+            uploads.append((obj_path, file_path))
+
+        self.manager.upload_objs(uploads)
+        received = self.local_folder()
+        downloads = [(obj, os.path.join(received, obj)) for obj in contents]
+        self.manager.download_objs(downloads)  # each file's folders are made
+
+        self.assertEqual(
+            sorted(self.manager.tree("test/xfer")),
+            sorted((obj_path, len(data)) for obj_path, data in contents.items()),
+        )
+        for obj_path, file_path in downloads:
+            with self.subTest(obj_path=obj_path), open(file_path, "rb") as f:
+                self.assertEqual(f.read(), contents[obj_path])
+
+    def test_a_download_writes_its_file_anew(self):
+        self.manager.upload_obj("test/anew.txt", b"test/anew.txt")
+        file_path = os.path.join(self.local_folder(), "anew.txt")
+        with open(file_path, "wb") as f:  # as a job's earlier try may have left it
+            f.write(b"longer than the object, from another try")
+
+        self.manager.download_objs([("test/anew.txt", file_path)])
+
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), b"test/anew.txt")
+
+    def test_a_missing_object_raises_an_error_that_says_so_and_writes_no_file(self):
+        file_path = os.path.join(self.local_folder(), "none.txt")
+
+        for name, download in (
+            ("download_obj", lambda: self.manager.download_obj("test/none.txt")),
+            (
+                "download_objs",
+                lambda: self.manager.download_objs([("test/none.txt", file_path)]),
+            ),
+        ):
+            with self.subTest(name), self.assertRaises(Exception) as missing:
+                download()
+            self.assertTrue(self.manager.is_missing(missing.exception))
+        self.assertFalse(os.path.exists(file_path))

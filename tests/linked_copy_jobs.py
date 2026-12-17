@@ -1,7 +1,8 @@
 """Copy jobs whose inputs or links name folders alike, run by each in-network suite.
 
 The integration suites of fslink, Swift and S3 mix LinkedFolderCopyJobs into a test
-case of their own. The jobs run in the op-job images, through the stack's compute.
+case of their own. Swift and S3 mix in ObjectCopyJobs, which extends it. The jobs run
+in the op-job images, through the stack's compute.
 """
 
 import os
@@ -117,3 +118,24 @@ class LinkedFolderCopyJobs:
         staged = self.copy(job_id, f"{UPLOADS}/x", f"{UPLOADS}/x2")
 
         self.assertEqual(staged, ["a.txt", "b.txt"])
+
+
+class ObjectCopyJobs(LinkedFolderCopyJobs):
+    """Copy jobs whose storage lists objects by a prefix of their names: Swift and S3.
+
+    Such a listing holds what a folder does not: siblings whose names start alike, and
+    folder markers (empty objects whose names end with a slash).
+    """
+
+    def test_copy_stages_the_inputs_files_only_not_its_markers_or_a_sibling(self):
+        job_id = self.new_job("markers-sibling")
+        for marker in (f"{INPUT}/", f"{INPUT}/sub/"):
+            self.put_file(marker, "")
+        self.put_file(f"{INPUT}/a.txt", "a")
+        self.put_file(f"{INPUT}/sub/b.txt", "b")
+        self.put_file(f"{INPUT}2/c.txt", "c")
+        self.put_file(f"{INPUT}-x.txt", "x")
+
+        staged = self.copy(job_id, INPUT)
+
+        self.assertEqual(staged, ["a.txt", "sub/b.txt"])
