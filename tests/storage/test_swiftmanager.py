@@ -2,9 +2,9 @@
 
 SwiftManagerListingTests are CUBE's, for the operations pfcon keeps. They keep CUBE's
 test names, but its tests of walk test tree, and those of copies test the transfers.
-The other classes are pfcon's own. SwiftManagerRequestTests check what the manager asks
-its connection. SwiftManagerPathTests run it on a fake connection that keeps objects in
-memory and lists them as Swift does.
+SwiftManagerPathOpsTests, CUBE's name, runs the contracts on a fake connection. That
+keeps objects in memory and lists them as Swift does. The other tests are pfcon's own.
+SwiftManagerRequestTests check what the manager asks its connection, for instance.
 """
 
 import os
@@ -15,6 +15,7 @@ from unittest import TestCase, mock
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from swiftclient.client import Connection
 from swiftclient.exceptions import ClientException
+from urllib3.exceptions import HTTPError, ProtocolError
 
 from path_contract import PathContractTests
 from pfcon.storage.retry import Retry
@@ -364,16 +365,25 @@ class SwiftManagerRequestTests(TestCase):
         self.conn = self.manager._conn = mock.Mock()
 
     def test_client_errors_are_tried_five_times_but_a_missing_object(self):
+        # urllib3's errors come from a body: requests wraps those of a request
         self.assertEqual(
             self.manager.retry,
             Retry(
-                ClientException,
+                (ClientException, HTTPError),
                 attempts=5,
                 delay=0,
                 gives_up_on=self.manager.is_missing,
             ),
         )
         self.assertEqual(SwiftManager("container", {}).retry.delay, 0.4)
+
+    def test_a_request_that_swiftclient_gave_up_on_is_not_made_again(self):
+        # swiftclient tried it again already: more tries would only delay the failure
+        self.conn.get_object.side_effect = RequestsConnectionError("connection refused")
+
+        with self.assertRaises(RequestsConnectionError):
+            self.manager.download_obj("a/1")
+        self.assertEqual(self.conn.get_object.call_count, 1)
 
     def test_each_request_is_made_again_after_an_error(self):
         busy = ClientException("busy", http_status=503)
@@ -501,7 +511,7 @@ def fake_manager(swift):
     return manager
 
 
-class SwiftManagerPathTests(PathContractTests, TransferContractTests, TestCase):
+class SwiftManagerPathOpsTests(PathContractTests, TransferContractTests, TestCase):
     """The path contract on SwiftManager's code, with Swift in memory."""
 
     def setUp(self):
@@ -592,6 +602,54 @@ class SwiftManagerPathTests(PathContractTests, TransferContractTests, TestCase):
         self.assertEqual(len(tries), 2)
         with open(file_path, "rb") as f:
             self.assertEqual(f.read(), b"0123456789")
+
+    def cut_midway(self, times):
+        """Make a body fail after its first chunk, that many times."""
+        get_object, tries = FakeConnection.get_object, []
+
+        def cut(conn, container, name, resp_chunk_size=None, **kwargs):
+            tries.append(name)
+            headers, chunks = get_object(conn, container, name, resp_chunk_size)
+
+            def body():
+                yield next(chunks)
+                if len(tries) <= times:
+                    # as swiftclient raises it once it stops resuming the body
+                    raise ProtocolError("Connection broken: IncompleteRead")
+                yield from chunks
+
+            return headers, body()
+
+        self.enterContext(mock.patch.object(FakeConnection, "get_object", cut))
+        return tries
+
+    def test_a_body_cut_once_swiftclient_stops_resuming_it_is_downloaded_again(self):
+        self.swift.objects["test/a.txt"] = b"0123456789"
+        self.manager.CHUNK_SIZE = 4
+        tries = self.cut_midway(times=1)
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with self.assertLogs("pfcon.storage.retry", "ERROR"):
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 2)
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), b"0123456789")
+
+    def test_a_download_cut_at_each_try_leaves_no_part_of_its_file(self):
+        self.swift.objects["test/a.txt"] = b"0123456789"
+        self.manager.CHUNK_SIZE = 4
+        tries = self.cut_midway(times=5)
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with (
+            self.assertLogs("pfcon.storage.retry", "ERROR"),
+            self.assertRaises(ProtocolError),
+        ):
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 5)
+        self.assertFalse(os.path.exists(file_path))
 
     def test_an_upload_tried_again_sends_its_file_from_the_start(self):
         put_object, tries = FakeConnection.put_object, []

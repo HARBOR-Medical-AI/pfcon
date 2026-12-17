@@ -5,6 +5,7 @@ import threading
 from itertools import islice
 from typing import AnyStr, Iterator, Optional
 
+from pfcon.storage.retry import Retry
 from pfcon.storage.storagemanager import ObjectStorageManager, StorageObject
 
 
@@ -12,12 +13,14 @@ class MemoryStorage(ObjectStorageManager):
     """Objects in a dict: an object store as Swift and S3 are.
 
     Its listing of a prefix holds the names that start with it, in their order. A
-    transfer moves a chunk at a time, and its client is the thread that makes it.
+    transfer moves a chunk at a time, and its client is the thread that makes it. A
+    ConnectionError is its error that a try may mend.
     """
 
     def __init__(self, *paths):
         self.objects = {path: path.encode() for path in paths}
         self.clients = set()  # the clients that transfers had: one per thread
+        self.retry = Retry(ConnectionError, delay=0, gives_up_on=self.is_missing)
 
     def create_container(self) -> None:
         pass

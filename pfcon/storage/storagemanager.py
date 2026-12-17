@@ -4,10 +4,11 @@ Their names, signatures and docstrings are those of CUBE's storagemanager.py, so
 fix ports as a diff. They are what pfcon's storage uses, and what CUBE's path contract
 tests. The transfers between storage and local files are pfcon's own: CUBE copies
 objects within storage instead. The op-job images run this module, so it imports only
-the standard library.
+the standard library and retry.py.
 """
 
 import abc
+import contextlib
 import os
 from concurrent.futures import (
     FIRST_COMPLETED,
@@ -30,6 +31,8 @@ from typing import (
     Tuple,
     override,
 )
+
+from .retry import Retry
 
 
 class StorageObject(NamedTuple):
@@ -177,14 +180,39 @@ class StorageManager(abc.ABC):
 
     # pfcon's own: a copy job moves files from storage into the storeBase
 
-    @abc.abstractmethod
+    #: how many transfers ``download_objs`` and ``upload_objs`` make at once
+    TRANSFER_THREADS = 8
+    #: the most bytes of a file that a download holds at once
+    CHUNK_SIZE = 2**20
+
     def download_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
         """Write the object of each (object, local file) pair to its file.
 
         A file's folders are made. A file is in one pair only: two transfers to one file
         at once would mix their bytes. A missing object raises an error that
-        ``is_missing`` accepts, and the pairs not started are not transferred.
+        ``is_missing`` accepts, and the pairs not started are not transferred. A
+        download that fails leaves no file at its path, not even one that was there.
         """
+        with self._downloader() as download:
+
+            def run(obj_path: str, file_path: str) -> None:
+                os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
+                try:
+                    download(obj_path, file_path)
+                except BaseException:
+                    # A part of the file would pass for the whole. A copy job tried
+                    # again writes it anew. Should the removal fail, the error stays.
+                    with contextlib.suppress(OSError):
+                        os.remove(file_path)
+                    raise
+
+            # A download waits on its storage most of the time, so several at once end
+            # sooner.
+            each_at_once(run, pairs, self.TRANSFER_THREADS)
+
+    @abc.abstractmethod
+    def _downloader(self) -> AbstractContextManager[Callable[[str, str], None]]:
+        """Return a context whose value writes an object to its file, in any thread."""
         ...
 
 
@@ -196,10 +224,9 @@ class ObjectStorageManager(StorageManager):
     objects with ``_tree``, which keeps to the path.
     """
 
-    #: how many transfers ``download_objs`` and ``upload_objs`` make at once
-    TRANSFER_THREADS = 8
-    #: the most bytes of a file that a download holds at once
-    CHUNK_SIZE = 2**20
+    # pfcon's own: the retries of each request and transfer, which a missing object
+    # ends at once
+    retry: Retry
 
     @abc.abstractmethod
     def _objects(
@@ -248,33 +275,27 @@ class ObjectStorageManager(StorageManager):
         return next(self._tree(path, 1), None) is not None
 
     @override
-    def download_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
-        """Write each pair's object to its file, several at once."""
-
-        def download(client: Any, obj_path: str, file_path: str) -> None:
-            os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
-            self._download(client, obj_path, file_path)
-
-        self._transfer(download, pairs)
+    def _downloader(self) -> AbstractContextManager[Callable[[str, str], None]]:
+        return self._transfers(self._download)
 
     def upload_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
         """Store each pair's local file as its object, several at once."""
-        self._transfer(self._upload, pairs)
+        with self._transfers(self._upload) as upload:
+            each_at_once(upload, pairs, self.TRANSFER_THREADS)
 
-    def _transfer(
-        self,
-        transfer: Callable[[Any, str, str], None],
-        pairs: Iterable[Tuple[str, str]],
-    ) -> None:
-        """Move each pair's bytes, several pairs at once."""
-        # A transfer waits on the service most of the time, so several at once end
-        # sooner. Each thread transfers with the client that _clients gives it.
+    @contextlib.contextmanager
+    def _transfers(
+        self, transfer: Callable[[Any, str, str], None]
+    ) -> Iterator[Callable[[str, str], None]]:
+        """Yield what moves a file with its thread's client, under the retries."""
+        # Each try moves the whole file from its start, so a body cut short is tried
+        # again as a request that fails is.
         with self._clients() as client:
 
-            def run(obj_path: str, file_path: str) -> None:
-                transfer(client(), obj_path, file_path)
+            def retried(obj_path: str, file_path: str) -> None:
+                self.retry(lambda: transfer(client(), obj_path, file_path))
 
-            each_at_once(run, pairs, self.TRANSFER_THREADS)
+            yield retried
 
     @abc.abstractmethod
     def _clients(self) -> AbstractContextManager[Callable[[], Any]]:
@@ -283,10 +304,10 @@ class ObjectStorageManager(StorageManager):
 
     @abc.abstractmethod
     def _download(self, client: Any, obj_path: str, file_path: str) -> None:
-        """Write an object to a file a chunk at a time, from its start at each try."""
+        """Write an object to a file from its start, a chunk at a time, in one try."""
         ...
 
     @abc.abstractmethod
     def _upload(self, client: Any, obj_path: str, file_path: str) -> None:
-        """Send an open file to an object, from its start at each try."""
+        """Send a file to an object from its start, in one try."""
         ...

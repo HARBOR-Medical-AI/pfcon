@@ -16,7 +16,12 @@ from typing import Any, AnyStr, Callable, Iterator, List, Optional, override
 import boto3
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    IncompleteReadError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+)
 
 from .retry import Retry
 from .storagemanager import ObjectStorageManager, StorageObject
@@ -35,6 +40,17 @@ _S3_CLIENT_CONFIG = Config(
 )
 
 
+@contextlib.contextmanager
+def _stalls_cut_short() -> Iterator[None]:
+    """Raise a body read that times out as a body cut short, which is tried again."""
+    # botocore tries again a request that stalls, then raises ReadTimeoutError. A body
+    # that stalls raises it too, untried, as a read a few tries may mend.
+    try:
+        yield
+    except ReadTimeoutError as e:
+        raise ResponseStreamingError(error=e) from e
+
+
 class S3Manager(ObjectStorageManager):
     #: the most keys S3 returns in one listing request
     PAGE_SIZE = 1000
@@ -43,8 +59,12 @@ class S3Manager(ObjectStorageManager):
         self.bucket_name = bucket_name
         self.conn_params = conn_params
         self._client: BaseClient | None = None
-        # each request but create_container's, though not a missing object's again
-        self.retry = Retry(ClientError, gives_up_on=self.is_missing)
+        # Each request but create_container's, though not a missing object's again,
+        # and each body cut short. botocore tries a request's own errors again itself.
+        self.retry = Retry(
+            (ClientError, ResponseStreamingError, IncompleteReadError),
+            gives_up_on=self.is_missing,
+        )
 
     def __get_client(self) -> BaseClient:
         """Connect to S3-compatible storage and return the client object."""
@@ -161,7 +181,8 @@ class S3Manager(ObjectStorageManager):
 
         def download() -> bytes:
             resp = client.get_object(Bucket=self.bucket_name, Key=file_path)
-            data: bytes = resp["Body"].read()
+            with _stalls_cut_short():
+                data: bytes = resp["Body"].read()
             return data
 
         return self.retry(download)
@@ -199,21 +220,15 @@ class S3Manager(ObjectStorageManager):
 
     @override
     def _download(self, client: BaseClient, obj_path: str, file_path: str) -> None:
-        # A request made again writes the file from its start. The file opens once S3
-        # has the object, and the body closes even when a write fails.
-        def download() -> None:
-            body = client.get_object(Bucket=self.bucket_name, Key=obj_path)["Body"]
-            with contextlib.closing(body), open(file_path, "wb") as f:
-                for chunk in body.iter_chunks(self.CHUNK_SIZE):
-                    f.write(chunk)
-
-        self.retry(download)
+        # The file opens once S3 has the object, and the body closes even when a write
+        # fails.
+        body = client.get_object(Bucket=self.bucket_name, Key=obj_path)["Body"]
+        with contextlib.closing(body), open(file_path, "wb") as f, _stalls_cut_short():
+            for chunk in body.iter_chunks(self.CHUNK_SIZE):
+                f.write(chunk)
 
     @override
     def _upload(self, client: BaseClient, obj_path: str, file_path: str) -> None:
-        # botocore sends the file a block at a time, from its start at each try
-        def upload() -> None:
-            with open(file_path, "rb") as f:
-                client.put_object(Bucket=self.bucket_name, Key=obj_path, Body=f)
-
-        self.retry(upload)
+        # botocore sends the file a block at a time
+        with open(file_path, "rb") as f:
+            client.put_object(Bucket=self.bucket_name, Key=obj_path, Body=f)

@@ -3,8 +3,9 @@
 S3ManagerListingTests are CUBE's, for the operations pfcon keeps. They keep CUBE's test
 names, but its tests of walk test tree, and those of copies test the transfers. The
 other tests are pfcon's own. S3ManagerRequestTests check what the manager asks its
-client. A fake client that keeps objects in memory runs the contracts. A real botocore
-client on a Stubber checks the requests against botocore's model of S3.
+client. S3ManagerPathOpsTests, CUBE's name, runs the contracts on a fake client that
+keeps objects in memory. A real botocore client on a Stubber checks the requests
+against botocore's model of S3.
 """
 
 import io
@@ -14,9 +15,16 @@ from unittest import TestCase, mock
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    IncompleteReadError,
+    ResponseStreamingError,
+)
+from botocore.exceptions import ReadTimeoutError as BotoReadTimeoutError
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from path_contract import PathContractTests
 from pfcon.storage.retry import Retry
@@ -234,10 +242,14 @@ class S3ManagerRequestTests(TestCase):
         self.client = self.manager._client = mock.Mock()
 
     def test_client_errors_are_tried_five_times_but_a_missing_object(self):
+        # the errors of a body cut short: botocore tries a request's again itself
         self.assertEqual(
             self.manager.retry,
             Retry(
-                ClientError, attempts=5, delay=0, gives_up_on=self.manager.is_missing
+                (ClientError, ResponseStreamingError, IncompleteReadError),
+                attempts=5,
+                delay=0,
+                gives_up_on=self.manager.is_missing,
             ),
         )
         self.assertEqual(S3Manager("bucket", {}).retry.delay, 0.4)
@@ -317,6 +329,27 @@ class S3ManagerRequestTests(TestCase):
                     self.assertEqual(operation(self.manager), result)
                 self.assertEqual(request.call_count, 2)
 
+    def test_a_request_that_botocore_gave_up_on_is_not_made_again(self):
+        # botocore tried it again already: more tries would only delay the failure
+        self.client.head_object.side_effect = EndpointConnectionError(
+            endpoint_url="http://s3-service:9000"
+        )
+
+        with self.assertRaises(EndpointConnectionError):
+            self.manager.obj_exists("a/1")
+        self.assertEqual(self.client.head_object.call_count, 1)
+
+    def test_a_request_that_stalls_is_not_made_again(self):
+        # botocore tried it again already: only a body that stalls is cut short
+        self.client.get_object.side_effect = BotoReadTimeoutError(
+            endpoint_url="http://s3-service:9000"
+        )
+        file_path = os.path.join(temporary_folder(self), "a.txt")
+
+        with self.assertRaises(BotoReadTimeoutError):
+            self.manager.download_objs([("a/1", file_path)])
+        self.assertEqual(self.client.get_object.call_count, 1)
+
     def test_a_download_is_retried(self):
         self.client.get_object.side_effect = [
             ClientError({"Error": {"Code": "500"}}, "GetObject"),
@@ -391,7 +424,7 @@ class FakeS3:
         self.objects.pop(Key, None)  # S3 answers 204 for a key it does not have
 
 
-class S3ManagerPathTests(PathContractTests, TransferContractTests, TestCase):
+class S3ManagerPathOpsTests(PathContractTests, TransferContractTests, TestCase):
     """The path contract on S3Manager's code, with S3 in memory."""
 
     def setUp(self):
@@ -450,6 +483,102 @@ class S3ManagerPathTests(PathContractTests, TransferContractTests, TestCase):
             self.s3.requests,
             [("GetObject", "test/none.txt"), ("HeadObject", "test/none.txt")],
         )
+
+    def broken_bodies(self, times, broken):
+        """Make the bodies of the first downloads broken ones, from their data."""
+        get_object, tries = self.s3.get_object, []
+
+        def get(Bucket, Key):
+            tries.append(Key)
+            resp = get_object(Bucket, Key)
+            if len(tries) <= times:
+                resp["Body"] = broken(self.s3.objects[Key])
+            return resp
+
+        self.s3.get_object = get
+        return tries
+
+    def test_a_body_cut_midway_is_downloaded_again(self):
+        self.manager.CHUNK_SIZE = 4
+        self.s3.objects["test/a.txt"] = b"0123456789"
+        tries = self.broken_bodies(1, CutStream.body)
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with self.assertLogs("pfcon.storage.retry", "ERROR") as logs:
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 2)
+        self.assertIn("Connection broken", logs.output[0])
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), b"0123456789")
+
+    def test_a_body_that_stalls_midway_is_downloaded_again(self):
+        self.manager.CHUNK_SIZE = 4
+        self.s3.objects["test/a.txt"] = b"0123456789"
+        tries = self.broken_bodies(1, StalledStream.body)
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with self.assertLogs("pfcon.storage.retry", "ERROR") as logs:
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 2)
+        self.assertIn("Read timeout on endpoint URL", logs.output[0])
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), b"0123456789")
+
+    def test_a_link_file_whose_body_stalls_is_read_again(self):
+        # the walk reads each link file with download_obj
+        self.s3.objects["test/x.chrislink"] = b"home/u/uploads"
+        tries = self.broken_bodies(1, StalledStream.body)
+
+        with self.assertLogs("pfcon.storage.retry", "ERROR"):
+            self.assertEqual(
+                self.manager.download_obj("test/x.chrislink"), b"home/u/uploads"
+            )
+        self.assertEqual(len(tries), 2)
+
+    def test_a_body_shorter_than_its_length_is_downloaded_again(self):
+        self.s3.objects["test/a.txt"] = b"0123456789"
+        tries = self.broken_bodies(
+            1, lambda data: StreamingBody(io.BytesIO(data[:5]), 10)
+        )
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with self.assertLogs("pfcon.storage.retry", "ERROR"):
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 2)
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), b"0123456789")
+
+    def test_a_download_cut_at_each_try_leaves_no_part_of_its_file(self):
+        self.manager.CHUNK_SIZE = 4
+        self.s3.objects["test/a.txt"] = b"0123456789"
+        tries = self.broken_bodies(5, CutStream.body)
+        file_path = os.path.join(self.local_folder(), "a.txt")
+
+        with (
+            self.assertLogs("pfcon.storage.retry", "ERROR"),
+            self.assertRaises(ResponseStreamingError),
+        ):
+            self.manager.download_objs([("test/a.txt", file_path)])
+
+        self.assertEqual(len(tries), 5)
+        self.assertFalse(os.path.exists(file_path))
+
+
+class CutStream(io.BytesIO):
+    """A raw response stream whose connection breaks after its first 4 bytes."""
+
+    def read(self, size=-1):
+        if self.tell() >= 4:
+            raise ProtocolError("Connection broken: IncompleteRead")
+        return super().read(4 if size is None or size < 0 else min(size, 4))
+
+    @classmethod
+    def body(cls, data):
+        """Return a body of botocore's whose stream breaks, holding the data."""
+        return StreamingBody(cls(data), len(data))
 
 
 @pytest.fixture
@@ -575,3 +704,13 @@ def test_an_upload_sends_the_open_file(stubbed, tmp_path):
     assert operation == "PutObject"
     assert type(params["Body"]).__name__ == "BufferedReader"
     assert params["Body"].name == str(tmp_path / "a.txt")
+
+
+class StalledStream(CutStream):
+    """A raw response stream that stops sending after its first 4 bytes."""
+
+    def read(self, size=-1):
+        # a read of the whole body waits for its end, which never comes
+        if self.tell() >= 4 or size is None or size < 0:
+            raise ReadTimeoutError(None, "http://s3-service:9000", "Read timed out.")
+        return io.BytesIO.read(self, min(size, 4))
