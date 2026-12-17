@@ -37,7 +37,7 @@ dev = [
     "mypy>=2.4.1",  # used by `just typecheck`
     "types-docker>=7.2.0.20261204",  # docker's type hints, for `just typecheck`
     "bandit>=1.9.4",  # used by `just lint`
-    "pylint>=4.0.8",  # used by `just lint`
+    "pylint>=4.0.9",  # used by `just lint`
     "flake8>=7.3",  # used by `just lint` for the pyflakes Codacy's Prospector runs
     "dodgy>=0.2.1",  # used by `just lint`, as by Codacy's Prospector
 ]
