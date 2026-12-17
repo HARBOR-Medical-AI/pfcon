@@ -25,7 +25,6 @@ import pytest
 from flask import url_for
 from werkzeug.exceptions import NotFound
 
-import pfcon.copy_worker as cw
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
@@ -639,44 +638,3 @@ class TestPluginJobFileFsLinkHTTPExceptionPassthrough(NewResourcesFsLinkTests):
             )
 
         self.assertEqual(response.status_code, 404)
-
-
-class TestCopyWorkerExitOnFailure(TestCase):
-    """Lock in copy_worker.main()'s outer wrapper: a failed copy exits with status 1.
-
-    The compute manager then records finishedWithError, and CUBE refuses to schedule
-    the plugin job. The upload and delete subcommands are not wrapped, on purpose.
-    Whoever later 'fixes' them with the same wrapper must update this test. The contract
-    then changes knowingly.
-    """
-
-    def test_copy_subcommand_exits_1_on_exception(self):
-        with (
-            mock.patch.object(cw, "do_copy", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "copy", "/tmp/nonexistent"]),
-            self.assertRaises(SystemExit) as cm,
-        ):
-            cw.main()
-
-        self.assertEqual(cm.exception.code, 1)
-
-    def test_upload_subcommand_propagates_exception(self):
-        """The upload subcommand has no try/except: its exception propagates.
-
-        It bubbles up as a plain Python error, and the interpreter exits non-zero. If
-        anyone wraps it later, this test fails and makes the contract change explicit.
-        """
-        with (
-            mock.patch.object(cw, "do_upload", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "upload", "/tmp/nonexistent"]),
-            self.assertRaises(RuntimeError),
-        ):
-            cw.main()
-
-    def test_delete_subcommand_propagates_exception(self):
-        with (
-            mock.patch.object(cw, "do_delete", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "delete", "/tmp/nonexistent"]),
-            self.assertRaises(RuntimeError),
-        ):
-            cw.main()

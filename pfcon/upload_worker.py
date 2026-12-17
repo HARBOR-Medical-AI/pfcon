@@ -17,11 +17,9 @@ import json
 import os
 import sys
 import logging
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:  # the storage clients are imported where they are used
-    from pfcon.storage.s3_storage import S3Storage
-    from pfcon.storage.swift_storage import SwiftStorage
+from pfcon.storage.worker_storage import object_storage_from_env
+
 
 logging.basicConfig(
     level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
@@ -48,33 +46,7 @@ def main():
 
     logger.info(f"Starting {storage_env} upload for job {job_id} to {job_output_path}")
 
-    storage: S3Storage | SwiftStorage
-    if storage_env == "s3":
-        config = {
-            "S3_BUCKET_NAME": os.environ["S3_BUCKET_NAME"],
-            "S3_CONNECTION_PARAMS": {
-                "endpoint_url": os.environ["S3_ENDPOINT_URL"],
-                "access_key": os.environ["S3_ACCESS_KEY"],
-                "secret_key": os.environ["S3_SECRET_KEY"],
-                "region_name": os.environ.get("S3_REGION_NAME", "us-east-1"),
-            },
-        }
-        from pfcon.storage.s3_storage import S3Storage
-
-        storage = S3Storage(config)
-    else:
-        config = {
-            "SWIFT_CONTAINER_NAME": os.environ["SWIFT_CONTAINER_NAME"],
-            "SWIFT_CONNECTION_PARAMS": {
-                "user": os.environ["SWIFT_USERNAME"],
-                "key": os.environ["SWIFT_KEY"],
-                "authurl": os.environ["SWIFT_AUTH_URL"],
-            },
-        }
-        from pfcon.storage.swift_storage import SwiftStorage
-
-        storage = SwiftStorage(config)
-
+    storage = object_storage_from_env(storage_env)
     storage.upload_data(job_id, outgoing_dir, job_output_path=job_output_path)
 
     logger.info(f"{storage_env} upload completed for job {job_id}")
