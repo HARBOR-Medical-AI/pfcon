@@ -1,12 +1,12 @@
 """Run the Python checks of ``just lint``, and fix or format the files it lists.
 
-This is CUBE's script, without Pylint's Django plugin. It runs the tools behind nearly
-all of Codacy's Python findings. Bandit reads pyproject.toml, as Codacy's does. pyflakes
-and dodgy are what Codacy's Prospector runs. Pylint runs with the rules of CUBE's
-standard on Codacy. Ruff checks the docstring and comment rules of pyproject.toml, and
-comments.py the rest. Every issue is listed, whatever master has. A line that
-Prospector reads as a file-wide noqa, in a string or not, is an issue too. It would hide
-every pyflakes and dodgy issue there.
+It started as CUBE's script, without Pylint's Django plugin. It runs the tools behind
+nearly all of Codacy's Python findings. Bandit reads pyproject.toml, as Codacy's does.
+pyflakes and dodgy are what Codacy's Prospector runs. Pylint runs with the rules of
+CUBE's standard on Codacy. Ruff checks the docstring and comment rules of
+pyproject.toml, and comments.py the rest. Every issue is listed, whatever master has. A
+line that Prospector reads as a file-wide noqa, in a string or not, is an issue too. It
+would hide every pyflakes and dodgy issue there.
 
     just lint
     just lint-fix [--unsafe]

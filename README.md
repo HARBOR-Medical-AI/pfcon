@@ -270,10 +270,9 @@ they are never silenced. Silence a false positive of another tool as the code do
 `just audit` lists the known advisories of the locked packages. CI runs it daily and on
 lockfile changes, without blocking a merge.
 
-The checkers, and the scripts of `scripts/`, are _CUBE_'s, at the versions of its lock.
-A new Ruff, mypy or Pylint can fail every pull request. Bump one alone, with
-`just lock-upgrade <tool>`, in _CUBE_ and pfcon together, each in a pull request that fixes
-what it reports. A rule of `scripts/comments.py` that misfires gets fixed in both too.
+The checkers, and the scripts of `scripts/`, started as _CUBE_'s. pfcon changes them as
+its own needs require. A new Ruff, mypy or Pylint can fail every pull request: bump one
+with `just lock-upgrade <tool>`, and fix what it reports in the same pull request.
 
 ### Swarm
 
