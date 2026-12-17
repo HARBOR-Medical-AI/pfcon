@@ -33,10 +33,23 @@ from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.s3manager import S3Manager
 
-from linked_copy_jobs import LinkedFolderCopyJobs
+from linked_copy_jobs import ObjectCopyJobs
+from path_contract import PathContractTests
+from transfer_contract import TransferContractTests
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
+
+# the dev stack's MinIO service, and its bucket for the tests
+S3_SETTINGS = {
+    "S3_BUCKET_NAME": "users",
+    "S3_CONNECTION_PARAMS": {
+        "endpoint_url": "http://s3-service:9000",
+        "access_key": "minioadmin",
+        "secret_key": "minioadmin",
+        "region_name": "us-east-1",
+    },
+}
 
 
 class NewResourcesS3Tests(TestCase):
@@ -49,13 +62,7 @@ class NewResourcesS3Tests(TestCase):
             {
                 "PFCON_INNETWORK": True,
                 "STORAGE_ENV": "s3",
-                "S3_BUCKET_NAME": "users",
-                "S3_CONNECTION_PARAMS": {
-                    "endpoint_url": "http://s3-service:9000",
-                    "access_key": "minioadmin",
-                    "secret_key": "minioadmin",
-                    "region_name": "us-east-1",
-                },
+                **S3_SETTINGS,
             }
         )
         self.client = self.app.test_client()
@@ -438,7 +445,7 @@ class TestUploadIdempotencyS3(NewResourcesS3Tests):
                 shutil.rmtree(key_dir)
 
 
-class TestLinkedFolderCopyS3(LinkedFolderCopyJobs, NewResourcesS3Tests):
+class TestLinkedFolderCopyS3(ObjectCopyJobs, NewResourcesS3Tests):
     """Copy jobs whose input links folders named alike, in s3 mode."""
 
     def put_file(self, path, content):
@@ -525,3 +532,33 @@ class TestDeleteJobNoDataS3(NewResourcesS3Tests):
         self.assertEqual(response.status_code, 201)
         self.assertJobSucceeded(response)
         self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
+
+
+class TestS3ManagerPathContract(PathContractTests, TransferContractTests, TestCase):
+    """The storage managers' path contract, on the stack's MinIO service."""
+
+    def setUp(self):
+        self.manager = S3Manager(
+            S3_SETTINGS["S3_BUCKET_NAME"], S3_SETTINGS["S3_CONNECTION_PARAMS"]
+        )
+        self.delete_test_objects()  # what a run that was killed left
+        self.addCleanup(self.delete_test_objects)
+
+    def test_a_listing_goes_a_page_at_a_time_after_a_token(self):
+        self.manager.PAGE_SIZE = 2
+        names = [f"test/pages/{i}" for i in range(5)]
+        self.upload(*names)
+        requests, list_page = [], self.manager._list
+
+        def recorded(client, request):
+            requests.append(dict(request))  # the manager changes it for the next page
+            return list_page(client, request)
+
+        self.manager._list = recorded
+
+        self.assertEqual(self.manager.ls("test/pages/"), names)
+        self.assertEqual(self.manager.ls("test/pages/", limit=3), names[:3])
+        self.assertEqual(
+            [(r["MaxKeys"], "ContinuationToken" in r) for r in requests],
+            [(2, False), (2, True), (2, True), (2, False), (1, True)],
+        )
