@@ -2,7 +2,8 @@
 
 The input is a plugin's output, which may hold .chrislink files: CUBE writes them in
 pl-dircopy's output. Each test of store_data runs on fslink, Swift and S3, unless its
-fixture names fewer. Swift and S3 run on an object store in memory, through the code
+fixture names fewer. They share one walk, over their managers' trees. fslink runs on a
+temporary storeBase. Swift and S3 run on an object store in memory, through the code
 that lists a path's folder for both managers. The zipfile storage has no walk: it tests
 the link expansion alone.
 """
@@ -18,6 +19,9 @@ import pytest
 
 from pfcon.storage.base_storage import BaseStorage
 from pfcon.storage.fslink_storage import FSLinkStorage
+from pfcon.storage.input_walker import InputWalker
+from pfcon.storage.managed_storage import ManagedStorage
+from pfcon.storage.plain_fs import FilesystemManager
 from pfcon.storage.s3_storage import S3Storage
 from pfcon.storage.swift_storage import SwiftStorage
 from pfcon.storage.zip_file_storage import ZipFileStorage
@@ -28,8 +32,6 @@ JOB_ID = "chris-jid-1"
 UPLOADS = "home/foo/uploads"
 INPUT = "home/foo/feeds/feed_1/pl-dircopy_1/data"
 OUTPUT = "home/foo/feeds/feed_1/pl-dircopy_1/pl-dsdircopy_2/data"
-
-REAL_WALK = os.walk
 
 
 def expanded(path):
@@ -75,6 +77,18 @@ class StagingBackend(ABC):
         return files_under(self.incoming)
 
 
+class WalkedFilesystemManager(FilesystemManager):
+    """A storeBase that records each path whose tree is listed."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.walked: list[str] = []
+
+    def tree(self, path):
+        self.walked.append(path)
+        return super().tree(path)
+
+
 class FSLinkBackend(StagingBackend):
     """fslink storage on a temporary storeBase."""
 
@@ -82,7 +96,7 @@ class FSLinkBackend(StagingBackend):
         super().__init__(tmp_path)
         self.storebase = tmp_path / "storeBase"
         self.storage = FSLinkStorage({"STOREBASE_MOUNT": str(self.storebase)})
-        self._walked: list[str] = []
+        self.storage.manager = WalkedFilesystemManager(str(self.storebase))
 
     def put(self, path, content):
         """Write a file of the given text at a path of the storeBase."""
@@ -92,27 +106,8 @@ class FSLinkBackend(StagingBackend):
 
     @property
     def walked(self):
-        """The storage paths that os.walk read, in order."""
-        return self._walked
-
-    def store(self, *inputs):
-        """Stage the input paths, with each folder walked in name order."""
-        # os.walk follows the filesystem's order. In name order x.chrislink comes
-        # before x2.chrislink, which exposes a check that compares paths as strings.
-        with mock.patch("os.walk", side_effect=self._sorted_walk):
-            return super().store(*inputs)
-
-    def _sorted_walk(self, top, *args, **kwargs):
-        """Walk a tree as os.walk does, in name order, and record the path walked."""
-        self._walked.append(os.path.relpath(top, self.storebase))
-        return self._in_name_order(REAL_WALK(top, *args, **kwargs))
-
-    @staticmethod
-    def _in_name_order(walk):
-        """Yield the steps of a walk with their folders and files sorted."""
-        for root, dirs, files in walk:
-            dirs.sort()
-            yield root, dirs, sorted(files)
+        """The storage paths that the walk listed, in order."""
+        return self.storage.manager.walked
 
 
 class WalkedMemoryStorage(MemoryStorage):
@@ -130,15 +125,14 @@ class WalkedMemoryStorage(MemoryStorage):
 class ObjectBackend(StagingBackend):
     """Swift or S3 storage on an in-memory manager."""
 
-    storage_class: ClassVar[type[BaseStorage]]
-    manager_attribute: ClassVar[str]
+    storage_class: ClassVar[type[ManagedStorage]]
     settings: ClassVar[dict[str, Any]]
 
     def __init__(self, tmp_path):
         super().__init__(tmp_path)
         self.manager = WalkedMemoryStorage()
         self.storage = self.storage_class(self.settings)
-        setattr(self.storage, self.manager_attribute, self.manager)
+        self.storage.manager = self.manager
 
     def put(self, path, content):
         """Store an object of the given text."""
@@ -154,7 +148,6 @@ class SwiftBackend(ObjectBackend):
     """Swift storage on an in-memory manager."""
 
     storage_class = SwiftStorage
-    manager_attribute = "swift_manager"
     settings = {"SWIFT_CONTAINER_NAME": "users", "SWIFT_CONNECTION_PARAMS": {}}
 
 
@@ -162,7 +155,6 @@ class S3Backend(ObjectBackend):
     """S3 storage on an in-memory manager."""
 
     storage_class = S3Storage
-    manager_attribute = "s3_manager"
     settings = {"S3_BUCKET_NAME": "users", "S3_CONNECTION_PARAMS": {}}
 
 
@@ -575,6 +567,38 @@ def test_a_link_to_the_output_or_a_folder_above_it_fails_the_copy(backend, targe
         backend.store(INPUT)
 
 
+def test_a_link_to_the_output_given_with_slashes_around_it_fails_the_copy(backend):
+    # CUBE's output_dir reaches the copy worker as CUBE gives it
+    backend.link(f"{INPUT}/out", os.path.dirname(OUTPUT))
+
+    with pytest.raises(ValueError, match="Invalid input path"):
+        backend.storage.store_data(
+            JOB_ID, str(backend.incoming), [INPUT], job_output_path=f"/{OUTPUT}/"
+        )
+
+
+def test_an_input_with_slashes_around_it_stages_its_files_below_it(backend):
+    backend.put(f"{UPLOADS}/x/sub/a.txt", "a")
+
+    result = backend.store(f"/{UPLOADS}/x/")
+
+    assert result["nfiles"] == 1
+    assert backend.staged() == ["sub/a.txt"]
+
+
+def test_a_key_with_dot_dot_names_is_staged_inside_the_incoming_dir(object_backend):
+    # another tool may write any key: a '..' name went outside the incoming dir
+    object_backend.put(f"{UPLOADS}/x/../../escape.txt", "e")
+
+    result = object_backend.store(f"{UPLOADS}/x")
+
+    assert result["nfiles"] == 1
+    assert object_backend.staged() == ["escape.txt"]
+    assert sorted(p.name for p in object_backend.incoming.parent.iterdir()) == [
+        "incoming"
+    ]
+
+
 def test_a_link_to_a_folder_that_the_output_path_extends_is_followed(backend):
     # the output's parent, pl-dsdircopy_2, extends this folder's path but is not in it
     near = os.path.dirname(OUTPUT).removesuffix("_2")
@@ -585,3 +609,196 @@ def test_a_link_to_a_folder_that_the_output_path_extends_is_followed(backend):
 
     assert result["nfiles"] == 1
     assert backend.staged() == [f"{expanded(near)}/f.txt"]
+
+
+@pytest.fixture
+def fslink(tmp_path):
+    """Return fslink storage on a temporary storeBase."""
+    return FSLinkBackend(tmp_path)
+
+
+def put_secret(backend):
+    """Store a file of user v, which no input of user foo holds."""
+    backend.put("home/v/uploads/secret.txt", "v's")
+
+
+def test_a_symbolic_link_to_a_file_in_an_input_is_left_out(fslink, caplog):
+    put_secret(fslink)
+    fslink.put(f"{INPUT}/own.txt", "own")
+    # a plugin wrote it in its output, which is this job's input
+    os.symlink(
+        "/".join([".."] * 5) + "/v/uploads/secret.txt", fslink.storebase / INPUT / "s"
+    )
+    assert (fslink.storebase / INPUT / "s").read_text() == "v's"
+
+    result = fslink.store(INPUT)
+
+    assert result["nfiles"] == 1
+    assert fslink.staged() == ["own.txt"]
+    assert f"Leaving {INPUT}/s out: it is a symbolic link" in caplog.text
+
+
+def test_a_link_to_an_output_replaced_by_a_symbolic_link_stages_none_of_it(
+    fslink, caplog
+):
+    put_secret(fslink)
+    replaced = "home/foo/feeds/feed_2/pl-evil_3/data"
+    (fslink.storebase / replaced).parent.mkdir(parents=True)
+    os.symlink("../../../../v/uploads", fslink.storebase / replaced)
+    assert (fslink.storebase / replaced / "secret.txt").read_text() == "v's"
+    fslink.link(f"{INPUT}/evil", replaced)
+
+    result = fslink.store(INPUT)
+
+    assert result["nfiles"] == 0
+    assert fslink.staged() == []
+    assert "symbolic link" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "target", ["home/foo/../v/uploads", "home/./v/uploads", "home//v", ""], ids=repr
+)
+def test_a_link_path_that_is_not_plain_fails_the_copy(backend, target):
+    # fslink staged user v's files for '..' and the whole storeBase for an empty one
+    put_secret(backend)
+    backend.link(f"{INPUT}/x", target)
+
+    with pytest.raises(ValueError, match="Invalid input path"):
+        backend.store(INPUT)
+    assert "secret.txt" not in str(backend.staged())
+
+
+@pytest.mark.parametrize("path", ["home/foo/../v/uploads", "", "/"], ids=repr)
+def test_an_input_path_that_is_not_plain_fails_the_copy(backend, path):
+    put_secret(backend)
+
+    with pytest.raises(ValueError, match="Invalid input path"):
+        backend.store(path)
+    assert backend.staged() == []
+
+
+def test_a_link_path_loses_the_slashes_around_it_before_it_is_walked(backend):
+    # fslink walked a leading slash from the filesystem's root, and the expansion
+    # then deleted the whole input
+    backend.put(f"{INPUT}/own.txt", "own")
+    backend.put(f"{UPLOADS}/x/f.txt", "f")
+    backend.link(f"{INPUT}/x", f"/{UPLOADS}/x/")
+
+    result = backend.store(INPUT)
+
+    assert result["nfiles"] == 2
+    assert backend.staged() == [f"{expanded(UPLOADS)}_x/f.txt", "own.txt"]
+
+
+def test_two_inputs_whose_files_land_at_one_place_stage_the_last_one(backend):
+    # as the extraction of CUBE's zip does, which writes both
+    backend.put(f"{UPLOADS}/a/f.txt", "of a")
+    backend.put(f"{UPLOADS}/b/f.txt", "of b")
+
+    result = backend.store(f"{UPLOADS}/a", f"{UPLOADS}/b")
+
+    assert result["nfiles"] == 1
+    assert (backend.incoming / "f.txt").read_text() == "of b"
+
+
+def test_a_file_that_two_inputs_reach_is_staged_once_for_the_first(backend):
+    # as CUBE's zip adds a file once, under the first input that reaches it
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+    backend.put(f"{UPLOADS}/b.txt", "b")
+
+    result = backend.store(f"{UPLOADS}/x", UPLOADS)
+
+    assert result["nfiles"] == 2
+    assert backend.staged() == ["a.txt", "b.txt"]
+
+
+def test_an_input_with_nothing_to_fetch_makes_no_transfer(backend):
+    # Swift would still be asked for a token
+    with mock.patch.object(backend.storage.manager, "download_objs") as download_objs:
+        result = backend.store(f"{UPLOADS}/none")
+
+    download_objs.assert_not_called()
+    assert result["nfiles"] == 0
+
+
+def test_links_to_a_folder_and_to_a_file_in_it_expand_once(backend):
+    backend.put(f"{UPLOADS}/x/scan.dcm", "scan")
+    backend.put(f"{UPLOADS}/x/other.dcm", "other")
+    backend.link(f"{INPUT}/a", f"{UPLOADS}/x")
+    backend.link(f"{INPUT}/b", f"{UPLOADS}/x/scan.dcm")
+
+    result = backend.store(INPUT)
+
+    # both expand to the folder x, which is copied once
+    assert result["nfiles"] == 2
+    assert backend.staged() == [
+        f"{expanded(UPLOADS)}_x/other.dcm",
+        f"{expanded(UPLOADS)}_x/scan.dcm",
+    ]
+
+
+def test_a_link_file_met_twice_is_read_once(backend):
+    backend.put(f"{UPLOADS}/y/f.txt", "f")
+    backend.link(f"{UPLOADS}/x/sub/y", f"{UPLOADS}/y")
+    # x/sub is walked first, then x, whose listing holds the link file again
+    backend.link(f"{INPUT}/a", f"{UPLOADS}/x/sub")
+    backend.link(f"{INPUT}/b", f"{UPLOADS}/x")
+
+    with mock.patch.object(
+        InputWalker, "read", autospec=True, side_effect=InputWalker.read
+    ) as read:
+        backend.store(INPUT)
+
+    read_paths = [c.args[1] for c in read.call_args_list]
+    assert read_paths.count(f"{UPLOADS}/x/sub/y.chrislink") == 1
+
+
+def test_a_download_that_fails_fails_the_copy(backend, caplog):
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+    missing = FileNotFoundError("gone since its listing")
+
+    with (
+        mock.patch.object(
+            backend.storage.manager, "download_objs", side_effect=missing
+        ),
+        pytest.raises(FileNotFoundError),
+    ):
+        backend.store(f"{UPLOADS}/x")
+    assert f"Error while fetching the input files of job {JOB_ID}" in caplog.text
+
+
+def test_a_listing_that_fails_fails_the_copy(backend, caplog):
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+    tree = backend.storage.manager.tree
+
+    def cut_short(path):
+        yield from tree(path)
+        raise ValueError("The listing is cut short without a continuation token")
+
+    with (
+        mock.patch.object(backend.storage.manager, "tree", cut_short),
+        pytest.raises(ValueError, match="cut short"),
+    ):
+        backend.store(f"{UPLOADS}/x")
+    assert f"Error while listing storage files in {UPLOADS}/x" in caplog.text
+
+
+def test_two_keys_of_one_file_are_one_transfer(object_backend):
+    object_backend.put(f"{UPLOADS}/x/f.txt", "first")
+    object_backend.put(f"{UPLOADS}/x/./f.txt", "second")
+
+    result = object_backend.store(f"{UPLOADS}/x")
+
+    assert result["nfiles"] == 1
+    assert object_backend.staged() == ["f.txt"]
+
+
+def test_a_key_that_names_no_file_below_its_input_is_left_out(object_backend, caplog):
+    object_backend.put(f"{UPLOADS}/x/a.txt", "a")
+    object_backend.put(f"{UPLOADS}/x/..", "its names all go")
+
+    result = object_backend.store(f"{UPLOADS}/x")
+
+    assert result["nfiles"] == 1
+    assert object_backend.staged() == ["a.txt"]
+    assert f"Leaving {UPLOADS}/x/.. out: it names no file" in caplog.text

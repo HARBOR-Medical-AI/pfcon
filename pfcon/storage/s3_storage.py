@@ -6,83 +6,27 @@ An in-network pfcon uses it to download the data from S3 object storage directly
 import logging
 from collections.abc import Mapping
 from typing import Any, override
-import datetime
 import os
 import json
 import io
 
 from botocore.exceptions import ClientError
 
-from .base_storage import BaseStorage
-from .storagemanager import in_tree
+from .managed_storage import ManagedStorage
 from .s3manager import S3Manager
 
 
 logger = logging.getLogger(__name__)
 
 
-class S3Storage(BaseStorage):
+class S3Storage(ManagedStorage):
     def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-        self.s3_manager = S3Manager(
+        self.manager = S3Manager(
             config["S3_BUCKET_NAME"], config["S3_CONNECTION_PARAMS"]
         )
-
-    @override
-    def store_data(
-        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
-    ) -> dict[str, Any]:
-        """Fetch the files at or under each input path into the incoming directory."""
-        self.job_id = job_id
-        self.job_output_path = kwargs["job_output_path"]
-
-        all_obj_paths = set()
-
-        for s3_path in data:
-            s3_path = s3_path.strip("/")
-            obj_paths: set[str] = set()
-            visited_paths: set[str] = set()
-
-            self._find_all_storage_object_paths(s3_path, obj_paths, visited_paths)
-
-            for obj_path in obj_paths:
-                if obj_path not in all_obj_paths:  # download a given file only once
-                    try:
-                        contents = self.s3_manager.download_obj(obj_path)
-                    except ClientError as e:
-                        logger.error(
-                            f"Error while downloading file {obj_path} from s3 "
-                            f"storage for job {job_id}, detail: {str(e)}"
-                        )
-                        raise
-
-                    rel_file_path = self.incoming_path(obj_path, s3_path)
-                    local_file_path = os.path.join(job_incoming_dir, rel_file_path)
-
-                    try:
-                        with open(local_file_path, "wb") as f:
-                            f.write(contents)
-                    except FileNotFoundError:
-                        os.makedirs(os.path.dirname(local_file_path))
-                        with open(local_file_path, "wb") as f:
-                            f.write(contents)
-
-                    all_obj_paths.add(obj_path)
-
-        nfiles = len(all_obj_paths)
-        logger.info(f"{nfiles} files fetched from s3 storage for job {job_id}")
-
-        nlinks = self.process_chrislink_files(job_incoming_dir)
-        nfiles -= nlinks
-
-        return {
-            "jid": job_id,
-            "nfiles": nfiles,
-            "timestamp": f"{datetime.datetime.now()}",
-            "path": job_incoming_dir,
-        }
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
@@ -121,7 +65,7 @@ class S3Storage(BaseStorage):
         """
         s3_output_path = kwargs["job_output_path"]
         try:
-            files_already_in_s3 = set(self.s3_manager.ls(s3_output_path))
+            files_already_in_s3 = set(self.manager.ls(s3_output_path))
         except ClientError as e:
             logger.error(
                 f"Error while listing s3 storage files in {s3_output_path} "
@@ -142,7 +86,7 @@ class S3Storage(BaseStorage):
                     if s3_file_path not in files_already_in_s3:
                         try:
                             with open(local_file_path, "rb") as f:
-                                self.s3_manager.upload_obj(s3_file_path, f.read())
+                                self.manager.upload_obj(s3_file_path, f.read())
                         except ClientError as e:
                             logger.error(
                                 f"Error while uploading file {s3_file_path} "
@@ -156,52 +100,3 @@ class S3Storage(BaseStorage):
                                 f"job {job_id}, detail: {str(e)}"
                             )
                             raise
-
-    def _find_all_storage_object_paths(self, storage_path, obj_paths, visited_paths):
-        """Find the object paths at or under a storage path, following ChRIS links.
-
-        The obj_paths set argument collects them.
-        """
-        if not any(
-            in_tree(storage_path, p) for p in visited_paths
-        ):  # avoid infinite loops
-            visited_paths.add(storage_path)
-            job_id = self.job_id
-            job_output_path = self.job_output_path
-
-            try:
-                l_ls = [obj.path for obj in self.s3_manager.tree(storage_path)]
-            except Exception as e:
-                logger.error(
-                    f"Error while listing s3 storage files in {storage_path} "
-                    f"for job {job_id}, detail: {str(e)}"
-                )
-                raise
-
-            for obj_path in l_ls:
-                if obj_path.endswith(".chrislink"):
-                    try:
-                        linked_path = (
-                            self.s3_manager.download_obj(obj_path).decode().strip()
-                        )
-                    except Exception as e:
-                        logger.error(
-                            f"Error while downloading file {obj_path} from "
-                            f"s3 storage for job {job_id}, detail: {str(e)}"
-                        )
-                        raise
-
-                    if in_tree(job_output_path, linked_path):
-                        # link files are not allowed to point to the job output dir or
-                        # any of its ancestors
-                        logger.error(
-                            f"Found invalid input path {linked_path} for job "
-                            f"{job_id} pointing to an ancestor of the job "
-                            f"output dir: {job_output_path}"
-                        )
-                        raise ValueError(f"Invalid input path: {linked_path}")
-
-                    self._find_all_storage_object_paths(
-                        linked_path, obj_paths, visited_paths
-                    )  # recursive call
-                obj_paths.add(obj_path)

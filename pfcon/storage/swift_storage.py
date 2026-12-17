@@ -6,83 +6,27 @@ An in-network pfcon uses it to download the data from Swift object storage direc
 import logging
 from collections.abc import Mapping
 from typing import Any, override
-import datetime
 import os
 import json
 import io
 
 from swiftclient.exceptions import ClientException
 
-from .base_storage import BaseStorage
-from .storagemanager import in_tree
+from .managed_storage import ManagedStorage
 from .swiftmanager import SwiftManager
 
 
 logger = logging.getLogger(__name__)
 
 
-class SwiftStorage(BaseStorage):
+class SwiftStorage(ManagedStorage):
     def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
-        self.swift_manager = SwiftManager(
+        self.manager = SwiftManager(
             config["SWIFT_CONTAINER_NAME"], config["SWIFT_CONNECTION_PARAMS"]
         )
-
-    @override
-    def store_data(
-        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
-    ) -> dict[str, Any]:
-        """Fetch the files at or under each input path into the incoming directory."""
-        self.job_id = job_id
-        self.job_output_path = kwargs["job_output_path"]
-
-        all_obj_paths = set()
-
-        for swift_path in data:
-            swift_path = swift_path.strip("/")
-            obj_paths: set[str] = set()
-            visited_paths: set[str] = set()
-
-            self._find_all_storage_object_paths(swift_path, obj_paths, visited_paths)
-
-            for obj_path in obj_paths:
-                if obj_path not in all_obj_paths:  # download a given file only once
-                    try:
-                        contents = self.swift_manager.download_obj(obj_path)
-                    except ClientException as e:
-                        logger.error(
-                            f"Error while downloading file {obj_path} from swift "
-                            f"storage for job {job_id}, detail: {str(e)}"
-                        )
-                        raise
-
-                    rel_file_path = self.incoming_path(obj_path, swift_path)
-                    local_file_path = os.path.join(job_incoming_dir, rel_file_path)
-
-                    try:
-                        with open(local_file_path, "wb") as f:
-                            f.write(contents)
-                    except FileNotFoundError:
-                        os.makedirs(os.path.dirname(local_file_path))
-                        with open(local_file_path, "wb") as f:
-                            f.write(contents)
-
-                    all_obj_paths.add(obj_path)
-
-        nfiles = len(all_obj_paths)
-        logger.info(f"{nfiles} files fetched from swift storage for job {job_id}")
-
-        nlinks = self.process_chrislink_files(job_incoming_dir)
-        nfiles -= nlinks
-
-        return {
-            "jid": job_id,
-            "nfiles": nfiles,
-            "timestamp": f"{datetime.datetime.now()}",
-            "path": job_incoming_dir,
-        }
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
@@ -124,7 +68,7 @@ class SwiftStorage(BaseStorage):
         """
         swift_output_path = kwargs["job_output_path"]
         try:
-            files_already_in_swift = set(self.swift_manager.ls(swift_output_path))
+            files_already_in_swift = set(self.manager.ls(swift_output_path))
         except ClientException as e:
             logger.error(
                 f"Error while listing swift storage files in {swift_output_path} "
@@ -145,7 +89,7 @@ class SwiftStorage(BaseStorage):
                     if swift_file_path not in files_already_in_swift:
                         try:
                             with open(local_file_path, "rb") as f:
-                                self.swift_manager.upload_obj(swift_file_path, f.read())
+                                self.manager.upload_obj(swift_file_path, f.read())
                         except ClientException as e:
                             logger.error(
                                 f"Error while uploading file {swift_file_path} "
@@ -159,52 +103,3 @@ class SwiftStorage(BaseStorage):
                                 f"job {job_id}, detail: {str(e)}"
                             )
                             raise
-
-    def _find_all_storage_object_paths(self, storage_path, obj_paths, visited_paths):
-        """Find the object paths at or under a storage path, following ChRIS links.
-
-        The obj_paths set argument collects them.
-        """
-        if not any(
-            in_tree(storage_path, p) for p in visited_paths
-        ):  # avoid infinite loops
-            visited_paths.add(storage_path)
-            job_id = self.job_id
-            job_output_path = self.job_output_path
-
-            try:
-                l_ls = [obj.path for obj in self.swift_manager.tree(storage_path)]
-            except Exception as e:
-                logger.error(
-                    f"Error while listing swift storage files in {storage_path} "
-                    f"for job {job_id}, detail: {str(e)}"
-                )
-                raise
-
-            for obj_path in l_ls:
-                if obj_path.endswith(".chrislink"):
-                    try:
-                        linked_path = (
-                            self.swift_manager.download_obj(obj_path).decode().strip()
-                        )
-                    except Exception as e:
-                        logger.error(
-                            f"Error while downloading file {obj_path} from "
-                            f"swift storage for job {job_id}, detail: {str(e)}"
-                        )
-                        raise
-
-                    if in_tree(job_output_path, linked_path):
-                        # link files are not allowed to point to the job output dir or
-                        # any of its ancestors
-                        logger.error(
-                            f"Found invalid input path {linked_path} for job "
-                            f"{job_id} pointing to an ancestor of the job "
-                            f"output dir: {job_output_path}"
-                        )
-                        raise ValueError(f"Invalid input path: {linked_path}")
-
-                    self._find_all_storage_object_paths(
-                        linked_path, obj_paths, visited_paths
-                    )  # recursive call
-                obj_paths.add(obj_path)

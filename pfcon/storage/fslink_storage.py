@@ -8,74 +8,27 @@ storage, read-write. Unlike the 'filesystem' storage, it supports ChRIS links.
 import logging
 from collections.abc import Mapping
 from typing import Any, override
-import datetime
 import os
-import shutil
 import json
 import io
 
 
-from .base_storage import BaseStorage
-from .storagemanager import in_tree
+from .managed_storage import ManagedStorage
+from .plain_fs import FilesystemManager
 
 
 logger = logging.getLogger(__name__)
 
 
-class FSLinkStorage(BaseStorage):
+class FSLinkStorage(ManagedStorage):
     def __init__(self, config: Mapping[str, Any]) -> None:
 
         super().__init__(config)
 
         self.fs_mount_base_dir: str = config["STOREBASE_MOUNT"]
-
-    @override
-    def store_data(
-        self, job_id: str, job_incoming_dir: str, data: Any, **kwargs: Any
-    ) -> dict[str, Any]:
-        """Copy the file tree of each input folder into the job's incoming directory.
-
-        The data is the list of input folders: storage prefixes of the filesystem.
-        """
-        self.job_id = job_id
-        self.job_output_path = kwargs["job_output_path"]
-
-        all_file_paths = set()
-
-        for storage_path in data:
-            storage_path = storage_path.strip("/")
-            file_paths: set[str] = set()
-            visited_paths: set[str] = set()
-
-            self._find_all_file_paths(storage_path, file_paths, visited_paths)
-
-            for f_path in file_paths:
-                if f_path not in all_file_paths:  # copy a given file only once
-                    fs_file_path = os.path.join(self.fs_mount_base_dir, f_path)
-
-                    rel_file_path = self.incoming_path(f_path, storage_path)
-                    local_file_path = os.path.join(job_incoming_dir, rel_file_path)
-
-                    try:
-                        shutil.copy(fs_file_path, local_file_path)
-                    except FileNotFoundError:
-                        os.makedirs(os.path.dirname(local_file_path))
-                        shutil.copy(fs_file_path, local_file_path)
-
-                    all_file_paths.add(f_path)
-
-        nfiles = len(all_file_paths)
-        logger.info(f"{nfiles} files fetched from the filesystem for job {job_id}")
-
-        nlinks = self.process_chrislink_files(job_incoming_dir)
-        nfiles -= nlinks
-
-        return {
-            "jid": job_id,
-            "nfiles": nfiles,
-            "timestamp": f"{datetime.datetime.now()}",
-            "path": job_incoming_dir,
-        }
+        # A copy job reads the storeBase through no symbolic link. A plugin that may
+        # still run can put one in its output, pointing at another user's files.
+        self.manager = FilesystemManager(self.fs_mount_base_dir)
 
     @override
     def get_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> io.BytesIO:
@@ -163,58 +116,3 @@ class FSLinkStorage(BaseStorage):
                 f"Failed to remove unauthorized {entity} {path} for job {job_id}"
             )
             raise
-
-    @override
-    def delete_data(self, job_dir: str) -> None:
-        """Delete job data from the local storage."""
-        shutil.rmtree(job_dir)
-
-    def _find_all_file_paths(self, storage_path, file_paths, visited_paths):
-        """Find all file paths under a storage path (prefix), following ChRIS links.
-
-        The file_paths set argument collects them.
-        """
-        if not any(
-            in_tree(storage_path, p) for p in visited_paths
-        ):  # avoid infinite loops
-            visited_paths.add(storage_path)
-            job_id = self.job_id
-            job_output_path = self.job_output_path
-            fs_abs_path = os.path.join(self.fs_mount_base_dir, storage_path)
-
-            l_ls = []
-            if os.path.isfile(fs_abs_path):
-                l_ls.append(fs_abs_path)
-            else:
-                for root, dirs, files in os.walk(fs_abs_path):
-                    for filename in files:
-                        l_ls.append(os.path.join(root, filename))
-
-            for abs_file_path in l_ls:
-                if abs_file_path.endswith(".chrislink"):
-                    try:
-                        with open(abs_file_path, "rb") as f:
-                            linked_path = f.read().decode().strip()
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to read file {abs_file_path} for "
-                            f"job {job_id}, detail: {str(e)}"
-                        )
-                        raise
-
-                    if in_tree(job_output_path, linked_path):
-                        # link files are not allowed to point to the job output dir or
-                        # any of its ancestors
-                        logger.error(
-                            f"Found invalid input path {linked_path} for job "
-                            f"{job_id} pointing to an ancestor of the job "
-                            f"output dir: {job_output_path}"
-                        )
-                        raise ValueError(f"Invalid input path: {linked_path}")
-
-                    self._find_all_file_paths(
-                        linked_path, file_paths, visited_paths
-                    )  # recursive call
-                file_paths.add(
-                    abs_file_path.replace(self.fs_mount_base_dir, "", 1).lstrip("/")
-                )
