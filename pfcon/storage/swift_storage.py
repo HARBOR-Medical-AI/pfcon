@@ -14,6 +14,7 @@ import io
 from swiftclient.exceptions import ClientException
 
 from .base_storage import BaseStorage
+from .storagemanager import in_tree
 from .swiftmanager import SwiftManager
 
 
@@ -57,8 +58,8 @@ class SwiftStorage(BaseStorage):
                         )
                         raise
 
-                    local_file_path = obj_path.replace(swift_path, "", 1).lstrip("/")
-                    local_file_path = os.path.join(job_incoming_dir, local_file_path)
+                    rel_file_path = self.incoming_path(obj_path, swift_path)
+                    local_file_path = os.path.join(job_incoming_dir, rel_file_path)
 
                     try:
                         with open(local_file_path, "wb") as f:
@@ -165,7 +166,7 @@ class SwiftStorage(BaseStorage):
         The obj_paths set argument collects them.
         """
         if not any(
-            storage_path.startswith(p) for p in visited_paths
+            in_tree(storage_path, p) for p in visited_paths
         ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id
@@ -180,6 +181,10 @@ class SwiftStorage(BaseStorage):
                 )
                 raise
 
+            # The listing by prefix also holds siblings that start alike: x2 for x.
+            # A folder marker, an empty object whose name ends in /, is not a file.
+            l_ls = [p for p in l_ls if in_tree(p, storage_path) and not p.endswith("/")]
+
             for obj_path in l_ls:
                 if obj_path.endswith(".chrislink"):
                     try:
@@ -193,7 +198,7 @@ class SwiftStorage(BaseStorage):
                         )
                         raise
 
-                    if f"{job_output_path}/".startswith(linked_path.rstrip("/") + "/"):
+                    if in_tree(job_output_path, linked_path):
                         # link files are not allowed to point to the job output dir or
                         # any of its ancestors
                         logger.error(

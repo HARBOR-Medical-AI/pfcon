@@ -33,6 +33,8 @@ from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.s3manager import S3Manager
 
+from linked_copy_jobs import LinkedFolderCopyJobs
+
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
 
@@ -434,6 +436,19 @@ class TestUploadIdempotencyS3(NewResourcesS3Tests):
                 self._remove_container(job_id + suffix)
             if os.path.isdir(key_dir):
                 shutil.rmtree(key_dir)
+
+
+class TestLinkedFolderCopyS3(LinkedFolderCopyJobs, NewResourcesS3Tests):
+    """Copy jobs whose input links folders named alike, in s3 mode."""
+
+    def put_file(self, path, content):
+        """Upload an object of the given text."""
+        self.s3_manager.upload_obj(path, content, content_type="text/plain")
+
+    def remove_tree(self, path):
+        """Delete every object under a path."""
+        for obj_path in self.s3_manager.ls(f"{path}/"):
+            self.s3_manager.delete_obj(obj_path)
 
 
 class TestCopyJobListS3(NewResourcesS3Tests):

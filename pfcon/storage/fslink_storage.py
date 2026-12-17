@@ -16,6 +16,7 @@ import io
 
 
 from .base_storage import BaseStorage
+from .storagemanager import in_tree
 
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ class FSLinkStorage(BaseStorage):
                 if f_path not in all_file_paths:  # copy a given file only once
                     fs_file_path = os.path.join(self.fs_mount_base_dir, f_path)
 
-                    rel_file_path = f_path.replace(storage_path, "", 1).lstrip("/")
+                    rel_file_path = self.incoming_path(f_path, storage_path)
                     local_file_path = os.path.join(job_incoming_dir, rel_file_path)
 
                     try:
@@ -174,7 +175,7 @@ class FSLinkStorage(BaseStorage):
         The file_paths set argument collects them.
         """
         if not any(
-            storage_path.startswith(p) for p in visited_paths
+            in_tree(storage_path, p) for p in visited_paths
         ):  # avoid infinite loops
             visited_paths.add(storage_path)
             job_id = self.job_id
@@ -201,7 +202,7 @@ class FSLinkStorage(BaseStorage):
                         )
                         raise
 
-                    if f"{job_output_path}/".startswith(linked_path.rstrip("/") + "/"):
+                    if in_tree(job_output_path, linked_path):
                         # link files are not allowed to point to the job output dir or
                         # any of its ancestors
                         logger.error(

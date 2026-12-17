@@ -1,0 +1,119 @@
+"""Copy jobs whose inputs or links name folders alike, run by each in-network suite.
+
+The integration suites of fslink, Swift and S3 mix LinkedFolderCopyJobs into a test
+case of their own. The jobs run in the op-job images, through the stack's compute.
+"""
+
+import os
+import shutil
+import time
+
+from flask import url_for
+
+ROOT = "home/linkedcopy"
+UPLOADS = f"{ROOT}/uploads"
+INPUT = f"{ROOT}/feed/input"
+OUTPUT = f"{ROOT}/feed/output"
+ENDED = ("finishedSuccessfully", "finishedWithError")
+
+
+def expanded(path):
+    """Return the name of the folder that a link to a path expands to."""
+    return path.replace("/", "_")
+
+
+class LinkedFolderCopyJobs:
+    """Tests of copy jobs whose inputs or links name folders alike.
+
+    The test case that mixes it in derives from a suite's base test case. That supplies:
+
+    - app, client and headers, to call pfcon;
+    - storebase_mount, where the job's input is staged;
+    - _remove_container and assertJobSucceeded.
+
+    The test case adds put_file and remove_tree for its storage.
+    """
+
+    def put_file(self, path, content):
+        """Store a file of the given text at a storage path."""
+        raise NotImplementedError
+
+    def remove_tree(self, path):
+        """Delete a storage path and every file under it."""
+        raise NotImplementedError
+
+    def link(self, path, target):
+        """Store a ChRIS link file at a path, which links a target path."""
+        self.put_file(f"{path}.chrislink", target)
+
+    def new_job(self, name):
+        """Return a copy job's id, with its clean-up, and clear the test's files."""
+        job_id = f"{self.app.config['STORAGE_ENV']}-{name}"
+        # files of a run that was killed would change what the job stages
+        self.remove_tree(ROOT)
+        # each step apart, so that one that fails leaves the others to run
+        self.addCleanup(self.remove_tree, ROOT)
+        key_dir = os.path.join(self.storebase_mount, f"key-{job_id}")
+        self.addCleanup(shutil.rmtree, key_dir, ignore_errors=True)
+        self.addCleanup(self._remove_container, f"{job_id}-copy")
+        return job_id
+
+    def copy(self, job_id, *input_paths):
+        """Run a copy job of input paths to its end, and return its staged files."""
+        with self.app.test_request_context():
+            copy_list_url = url_for("api.copyjoblist")
+            copy_url = url_for("api.copyjob", job_id=job_id)
+
+        data = {"jid": job_id, "input_dirs": list(input_paths), "output_dir": OUTPUT}
+        response = self.client.post(copy_list_url, data=data, headers=self.headers)
+        self.assertEqual(response.status_code, 201)
+
+        for _ in range(30):
+            time.sleep(3)
+            response = self.client.get(copy_url, headers=self.headers)
+            if response.json["compute"]["status"] in ENDED:
+                break
+        self.assertJobSucceeded(response)
+
+        incoming = os.path.join(self.storebase_mount, f"key-{job_id}", "incoming")
+        return sorted(
+            os.path.relpath(os.path.join(root, name), incoming)
+            for root, _, files in os.walk(incoming)
+            for name in files
+        )
+
+    def test_copy_stages_a_linked_folder_whose_path_extends_one_linked_before(self):
+        job_id = self.new_job("links-alike")
+        # Before the fix a listing of x on Swift or S3 held x2's objects too, so this
+        # case failed on fslink only.
+        self.put_file(f"{UPLOADS}/x/a.txt", "a")
+        self.put_file(f"{UPLOADS}/x2/b.txt", "b")
+        # A folder's files come before its subfolders in fslink's walk, and x before y
+        # in a listing by name. Either way, x is followed before x2.
+        self.link(f"{INPUT}/x", f"{UPLOADS}/x")
+        self.link(f"{INPUT}/y/x2", f"{UPLOADS}/x2")
+
+        staged = self.copy(job_id, INPUT)
+
+        self.assertEqual(
+            staged,
+            [f"{expanded(UPLOADS)}_x/a.txt", f"y/{expanded(UPLOADS)}_x2/b.txt"],
+        )
+
+    def test_copy_stages_a_linked_folder_whose_path_extends_the_input_at_its_link(self):
+        job_id = self.new_job("link-extends-input")
+        self.put_file(f"{INPUT}_old/z.txt", "z")
+        self.link(f"{INPUT}/old", f"{INPUT}_old")
+
+        staged = self.copy(job_id, INPUT)
+
+        self.assertEqual(staged, [f"{expanded(INPUT)}_old/z.txt"])
+
+    def test_copy_stages_inputs_whose_paths_start_alike_at_their_own_paths(self):
+        job_id = self.new_job("inputs-alike")
+        self.put_file(f"{UPLOADS}/x/a.txt", "a")
+        self.put_file(f"{UPLOADS}/x2/b.txt", "b")
+
+        staged = self.copy(job_id, f"{UPLOADS}/x", f"{UPLOADS}/x2")
+
+        self.assertEqual(staged, ["a.txt", "b.txt"])
