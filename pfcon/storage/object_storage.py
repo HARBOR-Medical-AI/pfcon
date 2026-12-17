@@ -8,8 +8,7 @@ import io
 import json
 import logging
 import os
-import stat
-from typing import Any, Iterator, override
+from typing import Any, override
 
 from .managed_storage import ManagedStorage
 from .storagemanager import ObjectStorageManager
@@ -68,17 +67,3 @@ class ObjectStorage(ManagedStorage):
                 f"{output_path}, detail: {str(e)}"
             )
             raise
-
-    @staticmethod
-    def _output_files(job_outgoing_dir: str) -> Iterator[str]:
-        """Yield the paths of the output's regular files below it, but ChRIS links."""
-        # Only CUBE writes ChRIS links. A symbolic link of the plugin's points anywhere,
-        # and the open of a FIFO would wait for a writer.
-        for root, _, files in os.walk(job_outgoing_dir):
-            for filename in files:
-                local_file_path = os.path.join(root, filename)
-
-                if stat.S_ISREG(os.lstat(local_file_path).st_mode) and not (
-                    filename.endswith(".chrislink")
-                ):
-                    yield os.path.relpath(local_file_path, job_outgoing_dir)

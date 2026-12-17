@@ -41,14 +41,16 @@ def storage(request):
 
 @pytest.fixture
 def outgoing(tmp_path):
-    """Return a job's outgoing folder with two files, a link and a ChRIS link."""
+    """Return a job's outgoing folder with two files, two links and a ChRIS link."""
     folder = tmp_path / "key-chris-jid-2" / "outgoing"
     (folder / "sub").mkdir(parents=True)
     (folder / "a.txt").write_text("a")
     (folder / "sub" / "b.txt").write_text("b")
     (folder / "x.chrislink").write_text("home/foo/uploads")
-    os.symlink(tmp_path / "secret.txt", folder / "leak")
-    (tmp_path / "secret.txt").write_text("not the job's")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "secret.txt").write_text("not the job's")
+    os.symlink(tmp_path / "other" / "secret.txt", folder / "leak")
+    os.symlink(tmp_path / "other", folder / "linked_folder")
     return folder
 
 
@@ -119,6 +121,33 @@ def test_an_upload_neither_sends_nor_opens_a_fifo_of_the_output(storage, outgoin
         pytest.fail("the upload opened the FIFO of the output")
 
     assert sorted(storage.manager.objects) == [f"{OUTPUT}/a.txt", f"{OUTPUT}/sub/b.txt"]
+
+
+def test_a_fifo_of_the_output_is_left_out_with_a_warning(storage, outgoing, caplog):
+    os.mkfifo(outgoing / "fifo")
+
+    upload(storage, outgoing)
+
+    assert f"Leaving {outgoing}/fifo out: it is neither a file nor a folder" in (
+        caplog.text
+    )
+
+
+def test_an_output_folder_that_cannot_be_read_is_left_out_with_a_warning(
+    storage, outgoing, caplog
+):
+    # as root, which test-unit runs as, mode 000 forbids nothing: the error is given
+    walk = os.walk
+
+    def refusing(top, *args, onerror=None, **kwargs):
+        onerror(PermissionError(13, "Permission denied", f"{top}/private"))
+        return walk(top, *args, onerror=onerror, **kwargs)
+
+    with mock.patch("pfcon.storage.base_storage.os.walk", refusing):
+        metadata = upload(storage, outgoing)
+
+    assert sorted(metadata["rel_file_paths"]) == ["a.txt", "sub/b.txt"]
+    assert f"Leaving {outgoing}/private out: Permission denied" in caplog.text
 
 
 def test_files_already_in_storage_are_not_sent_again(storage, outgoing):

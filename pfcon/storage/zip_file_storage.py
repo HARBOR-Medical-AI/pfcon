@@ -50,26 +50,18 @@ class ZipFileStorage(BaseStorage):
         nfiles = 0
 
         with zipfile.ZipFile(memory_zip_file, "w", zipfile.ZIP_DEFLATED) as job_zip:
-            for root, dirs, files in os.walk(job_outgoing_dir):
-                for filename in files:
-                    local_file_path = os.path.join(root, filename)
-
-                    if not os.path.islink(
-                        local_file_path
-                    ) and not local_file_path.endswith(".chrislink"):
-                        arc_file_path = os.path.relpath(
-                            local_file_path, job_outgoing_dir
-                        )
-                        try:
-                            with open(local_file_path, "rb") as f:
-                                job_zip.writestr(arc_file_path, f.read())
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to read file {local_file_path} for "
-                                f"job {job_id}, detail: {str(e)}"
-                            )
-                            raise
-                        nfiles += 1
+            for arc_file_path in self._output_files(job_outgoing_dir):
+                local_file_path = os.path.join(job_outgoing_dir, arc_file_path)
+                try:
+                    with open(local_file_path, "rb") as f:
+                        job_zip.writestr(arc_file_path, f.read())
+                except Exception as e:
+                    logger.error(
+                        f"Failed to read file {local_file_path} for "
+                        f"job {job_id}, detail: {str(e)}"
+                    )
+                    raise
+                nfiles += 1
 
         memory_zip_file.seek(0)
 
