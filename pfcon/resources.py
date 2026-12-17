@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 
 from .storage.base_storage import BaseStorage
 from .storage.zip_file_storage import ZipFileStorage
+from .storage.object_storage import ObjectStorage
 from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
@@ -571,7 +572,7 @@ class PluginJobFile(Resource):
                 if not os.path.exists(outgoing_dir):
                     os.mkdir(outgoing_dir)
 
-                object_storage: SwiftStorage | S3Storage
+                object_storage: ObjectStorage
                 if self.storage_env == "swift":
                     object_storage = SwiftStorage(app.config)
                 else:
