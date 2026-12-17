@@ -235,7 +235,8 @@ checkout a `.venv` for your editor, on Linux and on macOS. `.python-version` ask
 3.13, the images' Python.
 
 The op-job images install the storage client of their mode at the versions of the lock:
-the `swift` and `s3` dependency groups name them.
+the `swift` and `s3` dependency groups name them. The `swift` group also names `urllib3`,
+whose errors `pfcon/storage` imports.
 
 ### Check your changes before pushing
 

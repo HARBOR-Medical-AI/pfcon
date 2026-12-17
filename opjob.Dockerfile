@@ -6,7 +6,8 @@
 #   docker build -f opjob.Dockerfile --build-arg STORAGE_ENV=s3 -t <name> .
 #
 # The image holds the workers, pfcon/storage and, for swift or s3, the storage client at the
-# versions of uv.lock. The workers must import nothing else of pfcon's: see CLAUDE.md.
+# versions of uv.lock, with urllib3 for swift. The workers must import nothing else of
+# pfcon's: see CLAUDE.md.
 #
 
 # `uv export` lists the dependency group of the storage mode with the hashes of every
