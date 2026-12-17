@@ -297,6 +297,202 @@ def test_a_link_in_a_folder_whose_path_extends_a_copied_one_is_expanded(
     assert files_under(tmp_path) == [f"{expanded(UPLOADS)}_{first}/f1.txt"]
 
 
+def stage_zip(tmp_path, files):
+    """Stage a zip of files, by their paths, as zipfile storage does."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as job_zip:
+        for path, content in files.items():
+            job_zip.writestr(path, content)
+    data.seek(0)
+    return ZipFileStorage({}).store_data(JOB_ID, str(tmp_path), data)
+
+
+@pytest.mark.parametrize("target", ["/home/foo/x/", " home/foo/x\n"], ids=repr)
+def test_a_link_path_loses_the_slashes_and_space_around_it(tmp_path, target):
+    # with its leading slash, the clean-up deleted the whole input
+    result = stage_zip(
+        tmp_path,
+        {"own.txt": "own", "x.chrislink": target, "home/foo/x/f.txt": "f"},
+    )
+
+    assert result["nfiles"] == 2
+    assert files_under(tmp_path) == ["home_foo_x/f.txt", "own.txt"]
+
+
+@pytest.mark.parametrize(
+    "target", ["", "/", "home/foo/../bar/x", "home/./foo", "home//foo"], ids=repr
+)
+def test_a_link_path_that_is_not_plain_fails_the_expansion(tmp_path, target):
+    # the empty path deleted the whole input, and '..' left the linked folder
+    with pytest.raises(ValueError, match="Invalid input path"):
+        stage_zip(tmp_path, {"own.txt": "own", "x.chrislink": target})
+
+
+def test_a_link_to_a_file_at_the_top_fails_the_expansion(tmp_path):
+    # the file has no folder to copy, and its copy deleted the whole input
+    with pytest.raises(ValueError, match="top.txt, a file at the top of storage"):
+        stage_zip(tmp_path, {"top.txt": "top", "x.chrislink": "top.txt"})
+
+
+@pytest.mark.parametrize(
+    ("folder", "error"),
+    [
+        ("", "a copy of which holds it"),
+        ("a_dir/", "a copy of which holds it"),
+        ("z_dir/", f"links {UPLOADS}/a, which holds it"),
+    ],
+    ids=repr,
+)
+def test_a_cycle_of_links_fails_the_expansion(tmp_path, folder, error):
+    # a and b link each other: each copy held a link back, without end. In z_dir/ the
+    # staged a is reached first, and its link to b is expanded where it is.
+    with pytest.raises(ValueError, match=f"A cycle of links: .*{error}"):
+        stage_zip(
+            tmp_path,
+            {
+                f"{folder}a.chrislink": f"{UPLOADS}/a",
+                f"{UPLOADS}/a/a.txt": "a",
+                f"{UPLOADS}/a/b.chrislink": f"{UPLOADS}/b",
+                f"{UPLOADS}/b/b.txt": "b",
+                f"{UPLOADS}/b/a.chrislink": f"{UPLOADS}/a",
+            },
+        )
+    assert sum(len(files) for _, _, files in os.walk(tmp_path)) < 10
+
+
+def test_a_link_to_a_folder_that_holds_it_fails_the_expansion(tmp_path):
+    # its copy would go inside its own source, which the copy walks
+    with pytest.raises(ValueError, match=f"links {UPLOADS}/a, which holds it"):
+        stage_zip(
+            tmp_path,
+            {
+                "z/a.chrislink": f"{UPLOADS}/a",
+                f"{UPLOADS}/a/a.txt": "a",
+                f"{UPLOADS}/a/sub/self.chrislink": f"{UPLOADS}/a",
+            },
+        )
+
+
+def test_folders_that_all_link_one_another_fail_the_expansion_at_once(tmp_path):
+    # stopped at each cycle, the expansion copied each folder in every order: n! copies
+    names = [f"f{i}" for i in range(6)]
+    files = {"f0.chrislink": f"{UPLOADS}/f0"}
+    for name in names:
+        files[f"{UPLOADS}/{name}/{name}.txt"] = name
+        for other in names:
+            if other != name:
+                files[f"{UPLOADS}/{name}/{other}.chrislink"] = f"{UPLOADS}/{other}"
+
+    with pytest.raises(ValueError, match="A cycle of links"):
+        stage_zip(tmp_path, files)
+    assert sum(len(dirs) for _, dirs, _ in os.walk(tmp_path)) < 20
+
+
+def test_links_whose_sources_only_start_alike_are_no_cycle(tmp_path):
+    # a2 links a: a cycle check that compared paths as strings would refuse it
+    result = stage_zip(
+        tmp_path,
+        {
+            "z/a2.chrislink": f"{UPLOADS}/a2",
+            f"{UPLOADS}/a2/f2.txt": "2",
+            f"{UPLOADS}/a2/x.chrislink": f"{UPLOADS}/a",
+            f"{UPLOADS}/a/f.txt": "1",
+        },
+    )
+
+    assert result["nfiles"] == 2
+    assert files_under(tmp_path) == [
+        f"z/{expanded(UPLOADS)}_a2/f2.txt",
+        f"z/{expanded(UPLOADS)}_a2/{expanded(UPLOADS)}_a/f.txt",
+    ]
+
+
+def test_a_link_to_a_folder_below_it_is_no_cycle(tmp_path):
+    # A links its own subfolder, which holds no link: master staged it, and so does this
+    result = stage_zip(
+        tmp_path,
+        {
+            "x.chrislink": f"{UPLOADS}/A",
+            f"{UPLOADS}/A/f.txt": "A",
+            f"{UPLOADS}/A/s.chrislink": f"{UPLOADS}/A/sub",
+            f"{UPLOADS}/A/sub/g.txt": "sub",
+        },
+    )
+
+    assert result["nfiles"] == 2
+    assert files_under(tmp_path) == [
+        f"{expanded(UPLOADS)}_A/f.txt",
+        f"{expanded(UPLOADS)}_A/{expanded(UPLOADS)}_A_sub/g.txt",
+        f"{expanded(UPLOADS)}_A/sub/g.txt",
+    ]
+
+
+def test_copies_are_expanded_before_the_folders_staged_beside_them(tmp_path):
+    # t and w both link u, which links v. In the copies of t and w first, u's link is
+    # counted twice, as at master. In the staged u first, it would be counted once.
+    result = stage_zip(
+        tmp_path,
+        {
+            "r1.chrislink": f"{UPLOADS}/t",
+            "r2.chrislink": f"{UPLOADS}/w",
+            f"{UPLOADS}/t/t.txt": "t",
+            f"{UPLOADS}/w/w.txt": "w",
+            f"{UPLOADS}/t/u.chrislink": f"{UPLOADS}/u",
+            f"{UPLOADS}/w/u.chrislink": f"{UPLOADS}/u",
+            f"{UPLOADS}/u/u.txt": "u",
+            f"{UPLOADS}/u/v.chrislink": f"{UPLOADS}/v",
+            f"{UPLOADS}/v/v.txt": "v",
+        },
+    )
+
+    assert result["nfiles"] == 3
+    assert len(files_under(tmp_path)) == 6
+
+
+def test_a_link_file_that_is_not_utf8_fails_the_expansion(tmp_path):
+    with pytest.raises(UnicodeDecodeError):
+        stage_zip(tmp_path, {"x.chrislink": b"home/\xff"})
+
+
+def test_the_expansion_follows_no_symbolic_link_in_the_incoming_folder(tmp_path):
+    # pfcon writes the incoming folder, so none is there: still, none is followed
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "x.chrislink").write_text(f"{UPLOADS}/x")
+    incoming = tmp_path / "incoming"
+    (incoming / "home/foo/uploads/x").mkdir(parents=True)
+    (incoming / "home/foo/uploads/x/f.txt").write_text("f")
+    os.symlink(tmp_path / "elsewhere", incoming / "linked_folder")
+    os.symlink(tmp_path / "elsewhere" / "x.chrislink", incoming / "y.chrislink")
+
+    links = ZipFileStorage({}).process_chrislink_files(str(incoming))
+
+    assert links == 0
+    assert (tmp_path / "elsewhere" / "x.chrislink").exists()
+    assert not (incoming / f"{expanded(UPLOADS)}_x").exists()
+
+
+def test_a_link_at_the_top_to_a_source_of_one_name_keeps_it(tmp_path):
+    # the source is staged where its expansion goes: it is not deleted as staged
+    result = stage_zip(
+        tmp_path, {"SERVICES.chrislink": "SERVICES", "SERVICES/f.txt": "f"}
+    )
+
+    assert result["nfiles"] == 1
+    assert files_under(tmp_path) == ["SERVICES/f.txt"]
+
+
+@pytest.mark.parametrize("folder", ["", "z/"], ids=repr)
+def test_a_cycle_of_links_fails_the_copy(backend, folder):
+    backend.put(f"{UPLOADS}/a/a.txt", "a")
+    backend.put(f"{UPLOADS}/b/b.txt", "b")
+    backend.link(f"{UPLOADS}/a/b", f"{UPLOADS}/b")
+    backend.link(f"{UPLOADS}/b/a", f"{UPLOADS}/a")
+    backend.link(f"{INPUT}/{folder}a", f"{UPLOADS}/a")
+
+    with pytest.raises(ValueError, match="A cycle of links"):
+        backend.store(INPUT)
+
+
 @pytest.mark.parametrize("other", ["foo2", "bar"], ids=["extends", "control"])
 def test_a_linked_folder_whose_path_extends_the_input_is_staged_at_its_link(
     backend, other

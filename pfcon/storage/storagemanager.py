@@ -64,6 +64,16 @@ def tree_relative(path: str, folder: str) -> Optional[str]:
     return path[len(folder) + 1 :] if path.startswith(folder + "/") else None
 
 
+def plain_path(path: str) -> str:
+    """Return a path without the space and slashes around it, or raise ValueError."""
+    # pfcon's own: CUBE checks each path it stores this way, but a link file may hold
+    # any path.
+    stripped = path.strip().strip("/")
+    if not is_plain_path(stripped):
+        raise ValueError(f"Invalid input path: {path}")
+    return stripped
+
+
 def each_at_once(function: Callable, items: Iterable[tuple], workers: int) -> None:
     """Call ``function(*item)`` for each of ``items``, on ``workers`` threads.
 

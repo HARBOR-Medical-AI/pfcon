@@ -419,6 +419,12 @@ class PluginJobList(BaseJobList):
                     f"job {job_id} data, detail: {str(e)}"
                 )
                 abort(400, message="data_file: Bad zip file")
+            except ValueError as e:  # a bad ChRIS link, or a cycle of links
+                logger.error(
+                    f"Error while expanding the ChRIS links of job {job_id}, "
+                    f"detail: {str(e)}"
+                )
+                abort(400, message=f"data_file: {e}")
 
         logger.info(f"Successfully stored job {job_id} input data")
         return input_dir, output_dir, d_info

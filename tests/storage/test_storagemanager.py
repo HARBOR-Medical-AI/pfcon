@@ -20,6 +20,7 @@ from pfcon.storage.storagemanager import (
     each_at_once,
     in_tree,
     is_plain_path,
+    plain_path,
     tree_relative,
 )
 from transfer_contract import TransferContractTests
@@ -225,6 +226,20 @@ class EachAtOnceTests(TestCase):
             each_at_once(call, ((i,) for i in range(6)), 2)
         # the two under way ended before it was raised, the two waiting never ran
         self.assertEqual(sorted(called), [0, 1])
+
+
+@pytest.mark.parametrize(
+    ("path", "plain"),
+    [("/home/u/x/", "home/u/x"), (" home/u/x\n", "home/u/x"), ("home", "home")],
+)
+def test_a_plain_path_loses_the_space_and_slashes_around_it(path, plain):
+    assert plain_path(path) == plain
+
+
+@pytest.mark.parametrize("path", ["", " / ", "home//u", "home/./u", "home/u/.."])
+def test_a_path_that_is_not_plain_raises(path):
+    with pytest.raises(ValueError, match="Invalid input path"):
+        plain_path(path)
 
 
 class ObjectStorageTreeTests(TestCase):
