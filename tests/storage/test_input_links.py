@@ -2,8 +2,9 @@
 
 The input is a plugin's output, which may hold .chrislink files: CUBE writes them in
 pl-dircopy's output. Each test of store_data runs on fslink, Swift and S3, unless its
-fixture names fewer. Swift and S3 run on an in-memory manager that lists by name prefix,
-as both services do. The zipfile storage has no walk: it tests the link expansion alone.
+fixture names fewer. Swift and S3 run on an object store in memory, through the code
+that lists a path's folder for both managers. The zipfile storage has no walk: it tests
+the link expansion alone.
 """
 
 import io
@@ -20,6 +21,8 @@ from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.storage.s3_storage import S3Storage
 from pfcon.storage.swift_storage import SwiftStorage
 from pfcon.storage.zip_file_storage import ZipFileStorage
+
+from .memory_storage import MemoryStorage
 
 JOB_ID = "chris-jid-1"
 UPLOADS = "home/foo/uploads"
@@ -112,28 +115,16 @@ class FSLinkBackend(StagingBackend):
             yield root, dirs, sorted(files)
 
 
-class PrefixListingManager:
-    """An in-memory object storage manager that lists by name prefix.
-
-    Swift and S3 list that way. It records each prefix that it lists.
-    """
+class WalkedMemoryStorage(MemoryStorage):
+    """An object store in memory that records each path whose tree is listed."""
 
     def __init__(self):
-        self.objects: dict[str, bytes] = {}
-        self.listed: list[str] = []
+        super().__init__()
+        self.walked: list[str] = []
 
-    def upload_obj(self, obj_path, contents, **kwargs):
-        """Store an object."""
-        self.objects[obj_path] = contents
-
-    def ls(self, path, **kwargs):
-        """List the objects whose names start with a prefix."""
-        self.listed.append(path)
-        return sorted(name for name in self.objects if name.startswith(path))
-
-    def download_obj(self, obj_path, **kwargs):
-        """Return the contents of an object."""
-        return self.objects[obj_path]
+    def tree(self, path):
+        self.walked.append(path)
+        return super().tree(path)
 
 
 class ObjectBackend(StagingBackend):
@@ -145,7 +136,7 @@ class ObjectBackend(StagingBackend):
 
     def __init__(self, tmp_path):
         super().__init__(tmp_path)
-        self.manager = PrefixListingManager()
+        self.manager = WalkedMemoryStorage()
         self.storage = self.storage_class(self.settings)
         setattr(self.storage, self.manager_attribute, self.manager)
 
@@ -155,8 +146,8 @@ class ObjectBackend(StagingBackend):
 
     @property
     def walked(self):
-        """The prefixes that the walk listed, in order."""
-        return self.manager.listed
+        """The paths that the walk listed, in order."""
+        return self.manager.walked
 
 
 class SwiftBackend(ObjectBackend):
