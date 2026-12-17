@@ -308,7 +308,7 @@ jid=<job_id>
 &output_dir=<swift_output_prefix>
 ```
 
-- `input_dirs`: Swift object prefixes (e.g. `home/alice/feed_42/pl-dircopy_85/data`)
+- `input_dirs`: Swift folders (e.g. `home/alice/feed_42/pl-dircopy_85/data`)
 - `output_dir`: Swift prefix where output will eventually be uploaded (e.g. `home/alice/feed_42/pl-simplefsapp_86/data`)
 
 **Response** `201 Created`:
@@ -326,7 +326,7 @@ jid=<job_id>
 }
 ```
 
-The copy container downloads all objects matching `input_dirs` from Swift, resolves `.chrislink` files recursively, and writes the result to `<storeBase>/key-<job_id>/incoming/`.
+The copy container downloads the objects under `input_dirs` from Swift, resolves `.chrislink` files recursively, and writes the result to `<storeBase>/key-<job_id>/incoming/`.
 
 ### 2. Poll copy status
 
