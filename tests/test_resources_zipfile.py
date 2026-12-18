@@ -29,6 +29,8 @@ from pfcon.app import create_app
 from pfcon.base_resources import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
 
+from plugin_limits import TINY_PLUGIN
+
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
 
@@ -168,7 +170,9 @@ class TestFullLifecycleZipFile(ZipFileResourcesTests):
 
             # 4. The delete container removes the job's folder
             response = self.client.post(
-                delete_list_url, data={"jid": job_id}, headers=self.headers
+                delete_list_url,
+                data={"jid": job_id, **TINY_PLUGIN},
+                headers=self.headers,
             )
             self.assertEqual(response.status_code, 201)
             response = self._poll(delete_url)

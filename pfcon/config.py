@@ -1,6 +1,6 @@
 from logging.config import dictConfig
 
-from environs import Env
+from environs import Env, validate
 
 from .storage.swiftmanager import SwiftManager
 from .storage.s3manager import S3Manager
@@ -44,11 +44,11 @@ class Config:
         self.IGNORE_LIMITS = env.bool("IGNORE_LIMITS", False)
         # The CPU (millicores) and memory (MiB) of each copy, upload and delete job,
         # whatever the plugin's. They stream their files, so they need little (#173).
-        self.OP_JOB_CPU_LIMIT = env.int("OP_JOB_CPU_LIMIT", 1000)
-        self.OP_JOB_MEMORY_LIMIT = env.int("OP_JOB_MEMORY_LIMIT", 512)
-        for name in ("OP_JOB_CPU_LIMIT", "OP_JOB_MEMORY_LIMIT"):
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name} must be a positive integer")
+        positive = validate.Range(min=1)
+        self.OP_JOB_CPU_LIMIT = env.int("OP_JOB_CPU_LIMIT", 1000, validate=positive)
+        self.OP_JOB_MEMORY_LIMIT = env.int(
+            "OP_JOB_MEMORY_LIMIT", 512, validate=positive
+        )
         self.CONTAINER_USER = env("CONTAINER_USER", None)
         self.ENABLE_HOME_WORKAROUND = env.bool("ENABLE_HOME_WORKAROUND", False)
         shm_size = env.int("SHM_SIZE", None)

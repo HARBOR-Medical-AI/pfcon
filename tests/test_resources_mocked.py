@@ -31,6 +31,8 @@ from pfcon.__version__ import __version__
 from pfcon.app import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
+from plugin_limits import TINY_PLUGIN
+
 
 #: the resources of every op job: pfcon's defaults, whatever the plugin's (#173)
 OP_JOB_RESOURCES = {
@@ -39,8 +41,6 @@ OP_JOB_RESOURCES = {
     "memory_limit": 512,
     "gpu_limit": 0,
 }
-#: a tiny plugin's resources, as CUBE sends them with an op job
-TINY_PLUGIN = {"cpu_limit": "10", "memory_limit": "12"}
 
 
 def _make_job_info(status, message="", image="test-image", cmd="", timestamp=""):
@@ -179,13 +179,9 @@ class TestCopyJobList(NewResourcesTestBase):
         self.assertEqual(mgr.schedule_job.call_args[0][3], OP_JOB_RESOURCES)
 
     def test_post_schedules_copy_with_the_op_job_settings(self):
-        self.app.config["OP_JOB_CPU_LIMIT"] = 250
-        self.app.config["OP_JOB_MEMORY_LIMIT"] = 128
-        try:
+        settings = {"OP_JOB_CPU_LIMIT": 250, "OP_JOB_MEMORY_LIMIT": 128}
+        with mock.patch.dict(self.app.config, settings):
             response, mgr = self._post_copy("copy-settings-1", "DockerManager")
-        finally:
-            self.app.config["OP_JOB_CPU_LIMIT"] = 1000
-            self.app.config["OP_JOB_MEMORY_LIMIT"] = 512
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(

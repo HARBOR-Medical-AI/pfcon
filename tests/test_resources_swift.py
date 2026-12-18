@@ -36,6 +36,7 @@ from pfcon.storage.swiftmanager import SwiftManager
 
 from linked_copy_jobs import ObjectCopyJobs
 from path_contract import PathContractTests
+from plugin_limits import TINY_PLUGIN
 from transfer_contract import TransferContractTests
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
@@ -144,6 +145,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 "jid": job_id,
                 "input_dirs": [self.swift_input_path],
                 "output_dir": self.swift_output_path,
+                **TINY_PLUGIN,
             }
             response = self.client.post(
                 copy_list_url, data=copy_data, headers=self.headers
@@ -220,6 +222,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             upload_data = {
                 "jid": job_id,
                 "job_output_path": self.swift_output_path,
+                **TINY_PLUGIN,
             }
             response = self.client.post(
                 upload_list_url, data=upload_data, headers=self.headers
@@ -244,7 +247,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 delete_list_url = url_for("api.deletejoblist")
                 delete_url = url_for("api.deletejob", job_id=job_id)
 
-            delete_data = {"jid": job_id}
+            delete_data = {"jid": job_id, **TINY_PLUGIN}
             response = self.client.post(
                 delete_list_url, data=delete_data, headers=self.headers
             )
