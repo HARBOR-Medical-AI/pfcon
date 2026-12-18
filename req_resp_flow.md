@@ -594,7 +594,7 @@ Client                          pfcon                        Compute Cluster    
 | Plugin output dir | `<output_dir>` (directly on shared FS) | `key-<job_id>/outgoing` (local storeBase) |
 | Upload step | No-op (`uploadSkipped`) | Schedules upload container to push to Swift |
 | Upload idempotency | N/A | Yes - repeated POST returns existing status |
-| `.chrislink` resolution | Follows symlink-like files on filesystem | Downloads and follows `.chrislink` objects from Swift |
+| `.chrislink` resolution | Follows `.chrislink` files on the filesystem, never a symbolic link | Downloads and follows `.chrislink` objects from Swift |
 | Containers created | 3 (copy, plugin, delete) | 4 (copy, plugin, upload, delete) |
 | Network connectivity | Containers need storeBase mount only | Copy/upload containers also need Swift network access |
 

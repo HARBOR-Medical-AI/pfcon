@@ -20,6 +20,7 @@ from pfcon.storage.storagemanager import (
     each_at_once,
     in_tree,
     is_plain_path,
+    plain_path,
     tree_relative,
 )
 from transfer_contract import TransferContractTests
@@ -227,6 +228,20 @@ class EachAtOnceTests(TestCase):
         self.assertEqual(sorted(called), [0, 1])
 
 
+@pytest.mark.parametrize(
+    ("path", "plain"),
+    [("/home/u/x/", "home/u/x"), (" home/u/x\n", "home/u/x"), ("home", "home")],
+)
+def test_a_plain_path_loses_the_space_and_slashes_around_it(path, plain):
+    assert plain_path(path) == plain
+
+
+@pytest.mark.parametrize("path", ["", " / ", "home//u", "home/./u", "home/u/.."])
+def test_a_path_that_is_not_plain_raises(path):
+    with pytest.raises(ValueError, match="Invalid input path"):
+        plain_path(path)
+
+
 class ObjectStorageTreeTests(TestCase):
     def test_a_tree_leaves_out_the_markers_of_folders(self):
         storage = MemoryStorage("test/a/", "test/a/x", "test/a/sub/", "test/a/sub/y")
@@ -324,3 +339,77 @@ def test_as_many_transfers_as_threads_are_under_way_together(tmp_path):
     storage.upload_objs((f"test/d/{i}", path) for i, path in enumerate(paths))
 
     assert len(storage.objects) == len(paths)
+
+
+def cut_after_a_chunk(storage, times):
+    """Make the store's downloads write a chunk, then fail, that many times."""
+    download, tries = storage._download, []
+
+    def cut(client, obj_path, file_path):
+        tries.append(obj_path)
+        if len(tries) <= times:
+            with open(file_path, "wb") as f:
+                f.write(storage.objects[obj_path][: storage.CHUNK_SIZE])
+            raise ConnectionError(f"{obj_path} cut short")
+        download(client, obj_path, file_path)
+
+    storage._download = cut
+    return tries
+
+
+def test_a_download_cut_short_is_tried_again_and_written_whole(tmp_path):
+    storage = MemoryStorage("test/a.txt")
+    storage.CHUNK_SIZE = 4
+    tries = cut_after_a_chunk(storage, times=1)
+
+    storage.download_objs([("test/a.txt", str(tmp_path / "a.txt"))])
+
+    assert tries == ["test/a.txt", "test/a.txt"]
+    assert (tmp_path / "a.txt").read_bytes() == b"test/a.txt"
+
+
+def test_a_download_cut_short_at_each_try_leaves_no_part_of_its_file(tmp_path, caplog):
+    storage = MemoryStorage("test/a.txt")
+    storage.CHUNK_SIZE = 4
+    tries = cut_after_a_chunk(storage, times=5)
+
+    with pytest.raises(ConnectionError, match="cut short"):
+        storage.download_objs([("test/a.txt", str(tmp_path / "a.txt"))])
+
+    assert len(tries) == storage.retry.attempts == 5
+    assert not (tmp_path / "a.txt").exists()
+    assert len(caplog.records) == 5  # Retry logs each error
+
+
+def test_an_upload_that_fails_is_tried_again(tmp_path):
+    storage = MemoryStorage()
+    upload, tries = storage._upload, []
+
+    def fails_once(client, obj_path, file_path):
+        tries.append(obj_path)
+        if len(tries) == 1:
+            raise ConnectionError("refused")
+        upload(client, obj_path, file_path)
+
+    storage._upload = fails_once
+    [path] = local_files(tmp_path, 1)
+    storage.upload_objs([("test/up.txt", path)])
+
+    assert tries == ["test/up.txt", "test/up.txt"]
+    assert storage.objects["test/up.txt"] == b"file 0"
+
+
+def test_as_many_downloads_as_threads_are_under_way_together(tmp_path):
+    count = 2 * ObjectStorageManager.TRANSFER_THREADS
+    storage = MemoryStorage(*(f"test/s/{i}" for i in range(count)))
+    together = threading.Barrier(ObjectStorageManager.TRANSFER_THREADS, timeout=5)
+    download = storage._download
+
+    def download_together(client, obj_path, file_path):
+        together.wait()  # it breaks unless that many downloads wait at once
+        download(client, obj_path, file_path)
+
+    storage._download = download_together
+    storage.download_objs((f"test/s/{i}", str(tmp_path / str(i))) for i in range(count))
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(map(str, range(count)))

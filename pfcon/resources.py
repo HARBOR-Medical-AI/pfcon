@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 
 from .storage.base_storage import BaseStorage
 from .storage.zip_file_storage import ZipFileStorage
+from .storage.object_storage import ObjectStorage
 from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
@@ -419,6 +420,12 @@ class PluginJobList(BaseJobList):
                     f"job {job_id} data, detail: {str(e)}"
                 )
                 abort(400, message="data_file: Bad zip file")
+            except ValueError as e:  # a bad ChRIS link, or a cycle of links
+                logger.error(
+                    f"Error while expanding the ChRIS links of job {job_id}, "
+                    f"detail: {str(e)}"
+                )
+                abort(400, message=f"data_file: {e}")
 
         logger.info(f"Successfully stored job {job_id} input data")
         return input_dir, output_dir, d_info
@@ -565,7 +572,7 @@ class PluginJobFile(Resource):
                 if not os.path.exists(outgoing_dir):
                     os.mkdir(outgoing_dir)
 
-                object_storage: SwiftStorage | S3Storage
+                object_storage: ObjectStorage
                 if self.storage_env == "swift":
                     object_storage = SwiftStorage(app.config)
                 else:

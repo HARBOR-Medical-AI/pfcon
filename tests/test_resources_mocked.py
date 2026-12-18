@@ -1509,6 +1509,42 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
             self.app.config["PFCON_INNETWORK"] = True
             self.app.config["STORAGE_ENV"] = "fslink"
 
+    def test_a_zip_whose_link_holds_a_path_that_is_not_plain_is_refused(self):
+        """A ChRIS link to a path with a '..' name gets a 400, and no job runs."""
+        import io
+        import zipfile
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as job_zip:
+            job_zip.writestr("x.chrislink", "home/foo/../bar/uploads")
+        zip_buf.seek(0)
+        self.app.config["PFCON_INNETWORK"] = False
+        self.app.config["STORAGE_ENV"] = "zipfile"
+        try:
+            data = dict(
+                self._plugin_data, jid="dotdot-link", data_file=(zip_buf, "data.zip")
+            )
+            with self.app.test_request_context():
+                url = url_for("api.pluginjoblist")
+            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+                mgr = MockMgr.return_value
+                mgr.get_job.side_effect = ManagerException("not found", status_code=404)
+                response = self.client.post(
+                    url,
+                    data=data,
+                    headers=self.headers,
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json["message"],
+                "data_file: Invalid input path: home/foo/../bar/uploads",
+            )
+            mgr.schedule_job.assert_not_called()
+        finally:
+            self.app.config["PFCON_INNETWORK"] = True
+            self.app.config["STORAGE_ENV"] = "fslink"
+
 
 class TestUploadJobPluginGuard(NewResourcesTestBase):
     """Safeguard: with in-network Swift or S3, an upload needs a finished plugin job."""

@@ -8,20 +8,18 @@ Usage:
 Inside the container:
     /share/outgoing  -> storebase key directory (read-write)
 
-The script reads upload parameters from /share/outgoing/upload_params.json,
-uploads output files from /share/outgoing/outgoing/ to object storage,
-and exits with 0 on success or non-zero on failure.
+The script reads upload parameters from /share/outgoing/upload_params.json, and
+uploads output files from /share/outgoing/outgoing/ to object storage. It exits with 0
+on success, and with 1 on any failure.
 """
 
 import json
 import os
 import sys
 import logging
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:  # the storage clients are imported where they are used
-    from pfcon.storage.s3_storage import S3Storage
-    from pfcon.storage.swift_storage import SwiftStorage
+from pfcon.storage.worker_storage import object_storage_from_env
+
 
 logging.basicConfig(
     level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
@@ -29,12 +27,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
-        sys.exit(1)
-
-    key_dir = sys.argv[1]  # /share/outgoing
+def do_upload(key_dir):
+    """Upload the output files of the storebase key directory to object storage."""
     params_file = os.path.join(key_dir, "upload_params.json")
 
     with open(params_file) as f:
@@ -48,36 +42,23 @@ def main():
 
     logger.info(f"Starting {storage_env} upload for job {job_id} to {job_output_path}")
 
-    storage: S3Storage | SwiftStorage
-    if storage_env == "s3":
-        config = {
-            "S3_BUCKET_NAME": os.environ["S3_BUCKET_NAME"],
-            "S3_CONNECTION_PARAMS": {
-                "endpoint_url": os.environ["S3_ENDPOINT_URL"],
-                "access_key": os.environ["S3_ACCESS_KEY"],
-                "secret_key": os.environ["S3_SECRET_KEY"],
-                "region_name": os.environ.get("S3_REGION_NAME", "us-east-1"),
-            },
-        }
-        from pfcon.storage.s3_storage import S3Storage
-
-        storage = S3Storage(config)
-    else:
-        config = {
-            "SWIFT_CONTAINER_NAME": os.environ["SWIFT_CONTAINER_NAME"],
-            "SWIFT_CONNECTION_PARAMS": {
-                "user": os.environ["SWIFT_USERNAME"],
-                "key": os.environ["SWIFT_KEY"],
-                "authurl": os.environ["SWIFT_AUTH_URL"],
-            },
-        }
-        from pfcon.storage.swift_storage import SwiftStorage
-
-        storage = SwiftStorage(config)
-
+    storage = object_storage_from_env(storage_env)
     storage.upload_data(job_id, outgoing_dir, job_output_path=job_output_path)
 
     logger.info(f"{storage_env} upload completed for job {job_id}")
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
+        sys.exit(1)
+
+    key_dir = sys.argv[1]  # /share/outgoing
+    try:
+        do_upload(key_dir)
+    except Exception:
+        logger.exception(f"Upload worker failed for {key_dir}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

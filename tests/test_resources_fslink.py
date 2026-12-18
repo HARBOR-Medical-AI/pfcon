@@ -25,14 +25,13 @@ import pytest
 from flask import url_for
 from werkzeug.exceptions import NotFound
 
-import pfcon.copy_worker as cw
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
 
-from linked_copy_jobs import LinkedFolderCopyJobs
+from linked_copy_jobs import INPUT, ROOT, LinkedFolderCopyJobs
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
@@ -300,6 +299,35 @@ class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
     def remove_tree(self, path):
         """Delete a folder of the storeBase."""
         shutil.rmtree(os.path.join(self.storebase_mount, path), ignore_errors=True)
+
+    def symlink(self, path, target):
+        """Make a symbolic link at a path of the storeBase, to a relative target."""
+        link_path = os.path.join(self.storebase_mount, path)
+        os.makedirs(os.path.dirname(link_path), exist_ok=True)
+        os.symlink(target, link_path)
+
+    def test_copy_leaves_out_a_symbolic_link_to_another_users_file(self):
+        job_id = self.new_job("symlink-file")
+        self.put_file(f"{ROOT}/v/secret.txt", "v's")
+        self.put_file(f"{INPUT}/own.txt", "own")
+        # a plugin wrote it in its output, this job's input: it points to user v's file
+        self.symlink(f"{INPUT}/secret.txt", "../../v/secret.txt")
+
+        staged = self.copy(job_id, INPUT)
+
+        self.assertEqual(staged, ["own.txt"])
+
+    def test_copy_stages_nothing_of_an_output_replaced_by_a_symbolic_link(self):
+        job_id = self.new_job("symlink-output")
+        self.put_file(f"{ROOT}/v/secret.txt", "v's")
+        self.put_file(f"{INPUT}/own.txt", "own")
+        # a plugin replaced its output folder with a link to user v's folder
+        self.symlink(f"{ROOT}/feed/pl-evil/data", "../../v")
+        self.link(f"{INPUT}/evil", f"{ROOT}/feed/pl-evil/data")
+
+        staged = self.copy(job_id, INPUT)
+
+        self.assertEqual(staged, ["own.txt"])
 
 
 class TestCopyJobListFsLink(NewResourcesFsLinkTests):
@@ -639,44 +667,3 @@ class TestPluginJobFileFsLinkHTTPExceptionPassthrough(NewResourcesFsLinkTests):
             )
 
         self.assertEqual(response.status_code, 404)
-
-
-class TestCopyWorkerExitOnFailure(TestCase):
-    """Lock in copy_worker.main()'s outer wrapper: a failed copy exits with status 1.
-
-    The compute manager then records finishedWithError, and CUBE refuses to schedule
-    the plugin job. The upload and delete subcommands are not wrapped, on purpose.
-    Whoever later 'fixes' them with the same wrapper must update this test. The contract
-    then changes knowingly.
-    """
-
-    def test_copy_subcommand_exits_1_on_exception(self):
-        with (
-            mock.patch.object(cw, "do_copy", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "copy", "/tmp/nonexistent"]),
-            self.assertRaises(SystemExit) as cm,
-        ):
-            cw.main()
-
-        self.assertEqual(cm.exception.code, 1)
-
-    def test_upload_subcommand_propagates_exception(self):
-        """The upload subcommand has no try/except: its exception propagates.
-
-        It bubbles up as a plain Python error, and the interpreter exits non-zero. If
-        anyone wraps it later, this test fails and makes the contract change explicit.
-        """
-        with (
-            mock.patch.object(cw, "do_upload", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "upload", "/tmp/nonexistent"]),
-            self.assertRaises(RuntimeError),
-        ):
-            cw.main()
-
-    def test_delete_subcommand_propagates_exception(self):
-        with (
-            mock.patch.object(cw, "do_delete", side_effect=RuntimeError("boom")),
-            mock.patch("sys.argv", ["copy_worker", "delete", "/tmp/nonexistent"]),
-            self.assertRaises(RuntimeError),
-        ):
-            cw.main()

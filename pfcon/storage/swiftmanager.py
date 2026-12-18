@@ -8,6 +8,7 @@ from typing import Any, AnyStr, Callable, Iterator, List, Optional, override
 
 from swiftclient import Connection
 from swiftclient.exceptions import ClientException
+from urllib3.exceptions import HTTPError
 
 from .retry import Retry
 from .storagemanager import ObjectStorageManager, StorageObject
@@ -26,8 +27,10 @@ class SwiftManager(ObjectStorageManager):
         self.conn_params = conn_params
         # swift storage connection object
         self._conn: Connection | None = None
-        # each request but create_container's, though not a missing object's again
-        self.retry = Retry(ClientException, gives_up_on=self.is_missing)
+        # Each request but create_container's, though not a missing object's again.
+        # Also each body cut short: urllib3's error, which swiftclient lets through once
+        # it stops resuming a body. requests wraps a request's errors, tried already.
+        self.retry = Retry((ClientException, HTTPError), gives_up_on=self.is_missing)
 
     def __get_connection(self) -> Connection:
         """Return the manager's connection to swift storage, made at the first call."""
@@ -192,29 +195,22 @@ class SwiftManager(ObjectStorageManager):
 
     @override
     def _download(self, client: Connection, obj_path: str, file_path: str) -> None:
-        # swiftclient resumes a body cut short. A request made again writes the file
-        # from its start. The file opens once Swift has the object, and the body
-        # closes even when a write fails.
-        def download() -> None:
-            _, body = client.get_object(
-                self.container_name, obj_path, resp_chunk_size=self.CHUNK_SIZE
-            )
-            with contextlib.closing(body), open(file_path, "wb") as f:
-                for chunk in body:
-                    f.write(chunk)
-
-        self.retry(download)
+        # swiftclient resumes a body cut short a few times. The file opens once Swift
+        # has the object, and the body closes even when a write fails.
+        _, body = client.get_object(
+            self.container_name, obj_path, resp_chunk_size=self.CHUNK_SIZE
+        )
+        with contextlib.closing(body), open(file_path, "wb") as f:
+            for chunk in body:
+                f.write(chunk)
 
     @override
     def _upload(self, client: Connection, obj_path: str, file_path: str) -> None:
-        # swiftclient sends the file a block at a time, from its start at each try
-        def upload() -> None:
-            with open(file_path, "rb") as f:
-                client.put_object(
-                    self.container_name,
-                    obj_path,
-                    contents=f,
-                    content_length=os.fstat(f.fileno()).st_size,
-                )
-
-        self.retry(upload)
+        # swiftclient sends the file a block at a time
+        with open(file_path, "rb") as f:
+            client.put_object(
+                self.container_name,
+                obj_path,
+                contents=f,
+                content_length=os.fstat(f.fileno()).st_size,
+            )

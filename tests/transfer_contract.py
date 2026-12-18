@@ -58,8 +58,10 @@ class TransferContractTests:
         with open(file_path, "rb") as f:
             self.assertEqual(f.read(), b"test/anew.txt")
 
-    def test_a_missing_object_raises_an_error_that_says_so_and_writes_no_file(self):
+    def test_a_missing_object_raises_an_error_that_says_so_and_leaves_no_file(self):
         file_path = os.path.join(self.local_folder(), "none.txt")
+        with open(file_path, "wb") as f:  # as a job's earlier try may have left it
+            f.write(b"from another try")
 
         for name, download in (
             ("download_obj", lambda: self.manager.download_obj("test/none.txt")),

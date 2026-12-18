@@ -10,7 +10,7 @@ Inside the container:
 
 The script reads its parameters from /share/outgoing/delete_params.json. It removes
 the incoming/ and outgoing/ subdirectories and any leftover param files. It exits with
-0 on success, non-zero on failure.
+0 on success, and with 1 on any failure.
 """
 
 import json
@@ -76,8 +76,12 @@ def main():
         print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
         sys.exit(1)
 
-    key_dir = sys.argv[1]
-    do_delete(key_dir)
+    key_dir = sys.argv[1]  # /share/outgoing
+    try:
+        do_delete(key_dir)
+    except Exception:
+        logger.exception(f"Delete worker failed for {key_dir}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Copy jobs whose inputs or links name folders alike, run by each in-network suite.
+"""Copy jobs that follow ChRIS links, run by each in-network suite.
 
 The integration suites of fslink, Swift and S3 mix LinkedFolderCopyJobs into a test
 case of their own. Swift and S3 mix in ObjectCopyJobs, which extends it. The jobs run
@@ -24,7 +24,7 @@ def expanded(path):
 
 
 class LinkedFolderCopyJobs:
-    """Tests of copy jobs whose inputs or links name folders alike.
+    """Tests of copy jobs that follow ChRIS links, or refuse them.
 
     The test case that mixes it in derives from a suite's base test case. That supplies:
 
@@ -61,6 +61,11 @@ class LinkedFolderCopyJobs:
 
     def copy(self, job_id, *input_paths):
         """Run a copy job of input paths to its end, and return its staged files."""
+        self.assertJobSucceeded(self.run_copy(job_id, *input_paths))
+        return self.staged(job_id)
+
+    def run_copy(self, job_id, *input_paths):
+        """Run a copy job of input paths to its end, and return its last status."""
         with self.app.test_request_context():
             copy_list_url = url_for("api.copyjoblist")
             copy_url = url_for("api.copyjob", job_id=job_id)
@@ -74,8 +79,17 @@ class LinkedFolderCopyJobs:
             response = self.client.get(copy_url, headers=self.headers)
             if response.json["compute"]["status"] in ENDED:
                 break
-        self.assertJobSucceeded(response)
+        return response
 
+    def assertCopyFailedWith(self, response, error):
+        """Assert that a copy job failed, with an error in its logs."""
+        compute = response.json["compute"]
+        self.assertEqual(compute["status"], "finishedWithError", compute.get("logs"))
+        # the worker logs the traceback, so a crash for another reason fails here
+        self.assertIn(error, compute["logs"])
+
+    def staged(self, job_id):
+        """Return the paths of the files that a copy job staged, sorted."""
         incoming = os.path.join(self.storebase_mount, f"key-{job_id}", "incoming")
         return sorted(
             os.path.relpath(os.path.join(root, name), incoming)
@@ -118,6 +132,31 @@ class LinkedFolderCopyJobs:
         staged = self.copy(job_id, f"{UPLOADS}/x", f"{UPLOADS}/x2")
 
         self.assertEqual(staged, ["a.txt", "b.txt"])
+
+    def test_copy_fails_on_a_cycle_of_links(self):
+        job_id = self.new_job("link-cycle")
+        # a and b link each other: each copy held a link back, without end
+        self.put_file(f"{UPLOADS}/a/a.txt", "a")
+        self.put_file(f"{UPLOADS}/b/b.txt", "b")
+        self.link(f"{UPLOADS}/a/b", f"{UPLOADS}/b")
+        self.link(f"{UPLOADS}/b/a", f"{UPLOADS}/a")
+        self.link(f"{INPUT}/a", f"{UPLOADS}/a")
+
+        response = self.run_copy(job_id, INPUT)
+
+        self.assertCopyFailedWith(response, "A cycle of links")
+
+    def test_copy_fails_on_a_link_whose_path_has_a_dot_dot_name(self):
+        job_id = self.new_job("link-dotdot")
+        # on fslink, the folder of another user, and a literal name on Swift and S3
+        self.put_file(f"{ROOT}/v/secret.txt", "v's")
+        self.put_file(f"{INPUT}/own.txt", "own")
+        self.link(f"{INPUT}/v", f"{ROOT}/feed/../v")
+
+        response = self.run_copy(job_id, INPUT)
+
+        self.assertCopyFailedWith(response, "Invalid input path")
+        self.assertEqual(self.staged(job_id), [])
 
 
 class ObjectCopyJobs(LinkedFolderCopyJobs):
