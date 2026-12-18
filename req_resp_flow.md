@@ -98,7 +98,9 @@ Authorization: Bearer <JWT>
 
 Possible `status` values: `notStarted`, `started`, `finishedSuccessfully`, `finishedWithError`, `undefined`.
 
-On Kubernetes 1.31 and later, a job whose pod is being ended stays `started` until the pod has ended, which takes up to 30 seconds by default. Its `message` starts with `finishing:` meanwhile. So a finished job writes no more files.
+A finished job writes no more files: none of its containers runs any more. (Before Kubernetes 1.31, the container of a failed job may still run for some seconds.) When Kubernetes ends a job, its container can take a little over 30 seconds to stop. Until then the job is `started`, and an upload or delete job of the same `jid` is refused with a `409`. When the job's node is cut off from the cluster, that lasts until the node is back or is removed.
+
+When Kubernetes evicts the pod of a copy, upload or delete job, for example to drain a node, it starts the job again by itself. The job stays `started` meanwhile. An evicted plugin job ends as `finishedWithError`.
 
 Poll until `status` is `finishedSuccessfully` or `finishedWithError`.
 
