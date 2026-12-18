@@ -11,6 +11,7 @@ from unittest import TestCase, mock
 import pytest
 
 import pfcon.copy_worker as cw
+import pfcon.delete_worker as dw
 import pfcon.upload_worker as uw
 from pfcon.storage.s3_storage import S3Storage
 from pfcon.storage.swift_storage import SwiftStorage
@@ -68,6 +69,27 @@ class TestCopyWorkerExitOnFailure(TestCase):
             ):
                 self.assertEqual(self.run_main(*args), 1)
                 do_copy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("worker", "operation", "name"),
+    [(uw, "do_upload", "Upload"), (dw, "do_delete", "Delete")],
+    ids=["upload", "delete"],
+)
+def test_an_upload_or_delete_that_fails_exits_1_and_logs_why(
+    worker, operation, name, caplog
+):
+    # as a failed copy does: the job's logs then show which worker failed, and why
+    with (
+        mock.patch.object(worker, operation, side_effect=RuntimeError("boom")),
+        mock.patch("sys.argv", ["worker", "/tmp/nonexistent"]),
+        pytest.raises(SystemExit) as exited,
+    ):
+        worker.main()
+
+    assert exited.value.code == 1
+    assert f"{name} worker failed for /tmp/nonexistent" in caplog.text
+    assert "RuntimeError: boom" in caplog.text
 
 
 def write_params(key_dir, name, **params):

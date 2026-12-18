@@ -8,9 +8,9 @@ Usage:
 Inside the container:
     /share/outgoing  -> storebase key directory (read-write)
 
-The script reads upload parameters from /share/outgoing/upload_params.json,
-uploads output files from /share/outgoing/outgoing/ to object storage,
-and exits with 0 on success or non-zero on failure.
+The script reads upload parameters from /share/outgoing/upload_params.json, and
+uploads output files from /share/outgoing/outgoing/ to object storage. It exits with 0
+on success, and with 1 on any failure.
 """
 
 import json
@@ -27,12 +27,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
-        sys.exit(1)
-
-    key_dir = sys.argv[1]  # /share/outgoing
+def do_upload(key_dir):
+    """Upload the output files of the storebase key directory to object storage."""
     params_file = os.path.join(key_dir, "upload_params.json")
 
     with open(params_file) as f:
@@ -50,6 +46,19 @@ def main():
     storage.upload_data(job_id, outgoing_dir, job_output_path=job_output_path)
 
     logger.info(f"{storage_env} upload completed for job {job_id}")
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
+        sys.exit(1)
+
+    key_dir = sys.argv[1]  # /share/outgoing
+    try:
+        do_upload(key_dir)
+    except Exception:
+        logger.exception(f"Upload worker failed for {key_dir}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
