@@ -98,6 +98,8 @@ Authorization: Bearer <JWT>
 
 Possible `status` values: `notStarted`, `started`, `finishedSuccessfully`, `finishedWithError`, `undefined`.
 
+On Kubernetes 1.31 and later, a job whose pod is being ended stays `started` until the pod has ended, which takes up to 30 seconds by default. Its `message` starts with `finishing:` meanwhile. So a finished job writes no more files.
+
 Poll until `status` is `finishedSuccessfully` or `finishedWithError`.
 
 ### 3. Schedule plugin job
