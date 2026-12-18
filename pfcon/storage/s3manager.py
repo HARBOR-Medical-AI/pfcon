@@ -23,6 +23,7 @@ from botocore.exceptions import (
     ResponseStreamingError,
 )
 
+from .new_file import NewFile
 from .retry import Retry
 from .storagemanager import ObjectStorageManager, StorageObject
 
@@ -148,10 +149,12 @@ class S3Manager(ObjectStorageManager):
     def obj_exists(self, file_path: str) -> bool:
         """Return True if an object exists at the exact key."""
         client = self.__get_client()
+        return self.retry(lambda: self._stored(client, file_path))
+
+    @override
+    def _stored(self, client: BaseClient, obj_path: str) -> bool:
         try:
-            self.retry(
-                lambda: client.head_object(Bucket=self.bucket_name, Key=file_path)
-            )
+            client.head_object(Bucket=self.bucket_name, Key=obj_path)
         except ClientError as e:
             if self.is_missing(e):
                 return False
@@ -223,7 +226,7 @@ class S3Manager(ObjectStorageManager):
         # The file opens once S3 has the object, and the body closes even when a write
         # fails.
         body = client.get_object(Bucket=self.bucket_name, Key=obj_path)["Body"]
-        with contextlib.closing(body), open(file_path, "wb") as f, _stalls_cut_short():
+        with contextlib.closing(body), NewFile(file_path) as f, _stalls_cut_short():
             for chunk in body.iter_chunks(self.CHUNK_SIZE):
                 f.write(chunk)
 

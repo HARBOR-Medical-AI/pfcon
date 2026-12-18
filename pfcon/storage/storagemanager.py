@@ -10,6 +10,7 @@ the standard library and retry.py.
 import abc
 import contextlib
 import os
+import threading
 from concurrent.futures import (
     FIRST_COMPLETED,
     FIRST_EXCEPTION,
@@ -18,7 +19,9 @@ from concurrent.futures import (
     wait,
 )
 from contextlib import AbstractContextManager
+from itertools import chain
 from typing import (
+    AbstractSet,
     Any,
     AnyStr,
     Callable,
@@ -54,6 +57,15 @@ def in_tree(path: str, folder: str) -> bool:
     # a/data/x is in the tree of a/data, but a/data_2/x is not
     folder = folder.rstrip("/")
     return path.rstrip("/") == folder or path.startswith(folder + "/")
+
+
+def in_a_tree(path: str, folders: AbstractSet[str]) -> bool:
+    """Return whether a path is one of the given folders or a path under one."""
+    # pfcon's own: in_tree for many folders, none ending with a slash. It looks up each
+    # folder above the path, so its time does not grow with their number.
+    while path and path not in folders:
+        path = path.rpartition("/")[0]
+    return bool(path)
 
 
 def tree_relative(path: str, folder: str) -> Optional[str]:
@@ -104,6 +116,40 @@ def _raise_failure(done: Set[Future]) -> None:
     """Raise the exception of a finished call that raised, if any did."""
     for future in done:
         future.result()
+
+
+class _FileTurns:
+    """Lets one transfer at a time write a local file, in the order of the pairs.
+
+    It remembers only the files being written, however many pairs there are.
+    """
+
+    def __init__(self) -> None:
+        self._busy: Set[str] = set()
+        self._freed = threading.Condition()
+
+    def take(self, pairs: Iterable[Tuple[str, str]]) -> Iterator[Tuple[str, str]]:
+        """Yield each (object, local file) pair once no other transfer has its file."""
+        for obj_path, file_path in pairs:
+            with self._freed:
+                while file_path in self._busy:
+                    self._freed.wait()
+                self._busy.add(file_path)
+            yield obj_path, file_path
+
+    def end(self, file_path: str) -> None:
+        """Let the next pair of a file go, as its transfer has ended."""
+        with self._freed:
+            self._busy.remove(file_path)
+            self._freed.notify()
+
+
+def _unless_empty[T](items: Iterable[T]) -> Optional[Iterator[T]]:
+    """Return an iterator of the items, or None when there is none."""
+    iterator = iter(items)
+    for first in iterator:
+        return chain([first], iterator)
+    return None
 
 
 class StorageManager(abc.ABC):
@@ -190,6 +236,9 @@ class StorageManager(abc.ABC):
 
     # pfcon's own: a copy job moves files from storage into the storeBase
 
+    #: the folders that listings left out: they may not be read, or have changed
+    left_out: AbstractSet[str] = frozenset()
+
     #: how many transfers ``download_objs`` and ``upload_objs`` make at once
     TRANSFER_THREADS = 8
     #: the most bytes of a file that a download holds at once
@@ -198,16 +247,24 @@ class StorageManager(abc.ABC):
     def download_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
         """Write the object of each (object, local file) pair to its file.
 
-        A file's folders are made. A file is in one pair only: two transfers to one file
-        at once would mix their bytes. A missing object raises an error that
+        ``pairs`` may be a generator of any length, which is read as the transfers go.
+        With no pair, nothing is asked of the storage.
+
+        A file's folders are made. Pairs with the same file are transferred one after
+        the other, so the last one's object stays. A missing object raises an error that
         ``is_missing`` accepts, and the pairs not started are not transferred. A
         download that fails leaves no file at its path, not even one that was there.
         """
+        some = _unless_empty(pairs)
+        if some is None:
+            return
+
+        turns = _FileTurns()
         with self._downloader() as download:
 
             def run(obj_path: str, file_path: str) -> None:
-                os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
                 try:
+                    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
                     download(obj_path, file_path)
                 except BaseException:
                     # A part of the file would pass for the whole. A copy job tried
@@ -215,10 +272,12 @@ class StorageManager(abc.ABC):
                     with contextlib.suppress(OSError):
                         os.remove(file_path)
                     raise
+                finally:
+                    turns.end(file_path)
 
             # A download waits on its storage most of the time, so several at once end
             # sooner.
-            each_at_once(run, pairs, self.TRANSFER_THREADS)
+            each_at_once(run, turns.take(some), self.TRANSFER_THREADS)
 
     @abc.abstractmethod
     def _downloader(self) -> AbstractContextManager[Callable[[str, str], None]]:
@@ -288,10 +347,26 @@ class ObjectStorageManager(StorageManager):
     def _downloader(self) -> AbstractContextManager[Callable[[str, str], None]]:
         return self._transfers(self._download)
 
-    def upload_objs(self, pairs: Iterable[Tuple[str, str]]) -> None:
-        """Store each pair's local file as its object, several at once."""
-        with self._transfers(self._upload) as upload:
-            each_at_once(upload, pairs, self.TRANSFER_THREADS)
+    def upload_objs(
+        self, pairs: Iterable[Tuple[str, str]], skip_stored: bool = False
+    ) -> None:
+        """Store each pair's local file as its object, several at once.
+
+        ``pairs`` is read as ``download_objs`` reads it. With ``skip_stored``, an object
+        that is there already is left as it is, which costs a request for each file.
+        """
+        some = _unless_empty(pairs)
+        if some is None:
+            return
+
+        transfer = self._upload_missing if skip_stored else self._upload
+        with self._transfers(transfer) as upload:
+            each_at_once(upload, some, self.TRANSFER_THREADS)
+
+    def _upload_missing(self, client: Any, obj_path: str, file_path: str) -> None:
+        """Send a file to an object unless one is there, in one try."""
+        if not self._stored(client, obj_path):
+            self._upload(client, obj_path, file_path)
 
     @contextlib.contextmanager
     def _transfers(
@@ -310,6 +385,11 @@ class ObjectStorageManager(StorageManager):
     @abc.abstractmethod
     def _clients(self) -> AbstractContextManager[Callable[[], Any]]:
         """Return a context whose value gives each thread of a transfer its client."""
+        ...
+
+    @abc.abstractmethod
+    def _stored(self, client: Any, obj_path: str) -> bool:
+        """Return whether an object is there, in one try."""
         ...
 
     @abc.abstractmethod

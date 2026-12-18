@@ -5,8 +5,12 @@ import threading
 from itertools import islice
 from typing import AnyStr, Iterator, Optional
 
+from pfcon.storage.new_file import NewFile
 from pfcon.storage.retry import Retry
-from pfcon.storage.storagemanager import ObjectStorageManager, StorageObject
+from pfcon.storage.storagemanager import (
+    ObjectStorageManager,
+    StorageObject,
+)
 
 
 class MemoryStorage(ObjectStorageManager):
@@ -35,6 +39,9 @@ class MemoryStorage(ObjectStorageManager):
     def obj_exists(self, file_path: str) -> bool:
         return file_path in self.objects
 
+    def _stored(self, client, obj_path):
+        return self.obj_exists(obj_path)
+
     def upload_obj(
         self, file_path: str, contents: AnyStr, content_type: Optional[str] = None
     ):
@@ -56,7 +63,7 @@ class MemoryStorage(ObjectStorageManager):
     def _download(self, client, obj_path, file_path):
         data = self.download_obj(obj_path)
         self.clients.add(client)
-        with open(file_path, "wb") as f:
+        with NewFile(file_path) as f:
             for start in range(0, len(data), self.CHUNK_SIZE):
                 f.write(data[start : start + self.CHUNK_SIZE])
 

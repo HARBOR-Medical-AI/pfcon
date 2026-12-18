@@ -7,6 +7,8 @@ The tests of the transfers, functions at the end, are pfcon's own.
 """
 
 import contextlib
+import errno
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,9 +17,13 @@ from unittest import TestCase, mock
 import pytest
 
 from path_contract import PathContractTests
+from pfcon.storage import plain_fs
+from pfcon.storage.input_walker import InputWalker
+from pfcon.storage.new_file import NewFile
 from pfcon.storage.storagemanager import (
     ObjectStorageManager,
     each_at_once,
+    in_a_tree,
     in_tree,
     is_plain_path,
     plain_path,
@@ -287,7 +293,8 @@ def test_each_thread_transfers_with_the_client_its_own(tmp_path):
 
 
 def test_a_failed_transfer_is_raised_once_the_others_end_and_the_clients_go(tmp_path):
-    storage = MemoryStorage(*(f"test/s/{i}" for i in range(40)))
+    # far more than go before the failure is seen, even on a busy machine
+    storage = MemoryStorage(*(f"test/s/{i}" for i in range(1000)))
     del storage.objects["test/s/7"]
     events = []
     clients, download = storage._clients, storage._download
@@ -312,17 +319,95 @@ def test_a_failed_transfer_is_raised_once_the_others_end_and_the_clients_go(tmp_
     storage._clients, storage._download = recorded_clients, slow_download
     with pytest.raises(FileNotFoundError, match="test/s/7"):
         storage.download_objs(
-            (f"test/s/{i}", str(tmp_path / str(i))) for i in range(40)
+            (f"test/s/{i}", str(tmp_path / str(i))) for i in range(1000)
         )
 
     assert events[0] == "open" and events[-1] == "closed"
-    assert events.count("start") == events.count("end") < 40
+    assert events.count("start") == events.count("end") < 1000
 
 
 def test_the_transfers_move_8_files_at_once_and_download_1_mib_at_a_time():
     # the bounds of the issue: memory for 8 chunks, not for 8 files
     assert ObjectStorageManager.TRANSFER_THREADS == 8
     assert ObjectStorageManager.CHUNK_SIZE == 2**20
+
+
+def test_the_other_bounds_of_an_op_jobs_memory():
+    # the tests of each one change it
+    assert plain_fs.PAGE_SIZE == 10000
+    assert InputWalker.LINK_SIZE == 2**16
+    assert NewFile.SYNC_SIZE == 4 * 2**20
+
+
+@pytest.fixture
+def waits():
+    """Return the sizes that files had at each wait for the disk, as they come."""
+    sizes, fdatasync = [], os.fdatasync
+
+    def recorded(fd):
+        sizes.append(os.fstat(fd).st_size)
+        fdatasync(fd)
+
+    with mock.patch("os.fdatasync", recorded):
+        yield sizes
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (0, []),
+        (1, [1]),
+        (3 * 2**20, [3 * 2**20]),
+        (4 * 2**20, [4 * 2**20]),
+        (10 * 2**20, [4 * 2**20, 8 * 2**20, 10 * 2**20]),
+    ],
+)
+def test_a_new_file_waits_for_the_disk_as_it_grows_and_at_its_end(
+    tmp_path, waits, size, expected
+):
+    # data that waits for the disk counts in the memory of the job's container, which
+    # the kernel kills when it is full
+    with NewFile(str(tmp_path / "f")) as f:
+        for start in range(0, size, 2**20):
+            f.write(b"x" * min(2**20, size - start))
+
+    assert waits == expected
+    assert (tmp_path / "f").stat().st_size == size
+
+
+def test_a_wait_covers_what_the_files_buffer_still_holds(tmp_path, waits):
+    with (
+        mock.patch.object(NewFile, "SYNC_SIZE", 10),
+        NewFile(str(tmp_path / "f")) as f,
+    ):
+        f.write(b"ten  bytes")
+
+    assert waits == [10]
+
+
+def test_a_new_file_that_fails_is_closed_at_once(tmp_path, waits):
+    with pytest.raises(ConnectionError), NewFile(str(tmp_path / "f")) as f:
+        f.write(b"x" * 2**20)
+        raise ConnectionError("cut short")
+
+    assert waits == []
+    with pytest.raises(ValueError, match="closed file"):
+        f.write(b"more")
+
+
+def test_a_wait_that_fails_fails_the_download_and_leaves_no_file(tmp_path):
+    # a disk that is full may say so only there: the copy would succeed with data lost
+    storage = MemoryStorage()
+    storage.upload_obj("test/a", b"x")
+
+    full = OSError(errno.ENOSPC, "No space left on device")
+    with (
+        mock.patch("os.fdatasync", side_effect=full),
+        pytest.raises(OSError, match="No space left"),
+    ):
+        storage.download_objs([("test/a", str(tmp_path / "a"))])
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_as_many_transfers_as_threads_are_under_way_together(tmp_path):
@@ -399,6 +484,24 @@ def test_an_upload_that_fails_is_tried_again(tmp_path):
     assert storage.objects["test/up.txt"] == b"file 0"
 
 
+def test_an_upload_that_cannot_tell_what_is_stored_asks_again_then_fails(tmp_path):
+    # taken for stored, the file would go missing from the output unseen
+    storage = MemoryStorage()
+    [path] = local_files(tmp_path, 1)
+
+    refused = ConnectionError("503")
+    with mock.patch.object(storage, "_stored", side_effect=[refused, False]):
+        storage.upload_objs([("test/up.txt", path)], skip_stored=True)
+    assert storage.objects == {"test/up.txt": b"file 0"}
+
+    with (
+        mock.patch.object(storage, "_stored", side_effect=refused),
+        pytest.raises(ConnectionError),
+    ):
+        storage.upload_objs([("test/up2.txt", path)], skip_stored=True)
+    assert "test/up2.txt" not in storage.objects
+
+
 def test_as_many_downloads_as_threads_are_under_way_together(tmp_path):
     count = 2 * ObjectStorageManager.TRANSFER_THREADS
     storage = MemoryStorage(*(f"test/s/{i}" for i in range(count)))
@@ -413,3 +516,81 @@ def test_as_many_downloads_as_threads_are_under_way_together(tmp_path):
     storage.download_objs((f"test/s/{i}", str(tmp_path / str(i))) for i in range(count))
 
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(map(str, range(count)))
+
+
+def test_transfers_to_one_file_never_run_together_and_the_others_do(tmp_path):
+    storage = MemoryStorage(*(f"test/s/{i}" for i in range(40)))
+    download, busy, most = storage._download, [], []
+
+    def slow_download(client, obj_path, file_path):
+        busy.append(file_path)
+        most.append((busy.count(file_path), len(busy)))
+        time.sleep(0.001)
+        download(client, obj_path, file_path)
+        busy.remove(file_path)
+
+    storage._download = slow_download
+    # two objects for each of 20 files, next to one another
+    storage.download_objs(
+        (f"test/s/{i}", str(tmp_path / str(i // 2))) for i in range(40)
+    )
+
+    assert max(of_one_file for of_one_file, _ in most) == 1
+    assert max(together for _, together in most) > 1
+    assert [(tmp_path / str(i)).read_text() for i in range(20)] == [
+        f"test/s/{2 * i + 1}" for i in range(20)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "name"),
+    [("test/none", "f"), ("test/s/0", "a file/f")],
+    ids=["no object", "no folder"],
+)
+def test_a_failed_transfer_lets_the_next_one_to_its_file_go(tmp_path, first, name):
+    storage = MemoryStorage("test/s/0", "test/s/1")
+    (tmp_path / "a file").touch()  # where no folder can be made
+    file_path, raised = str(tmp_path / name), []
+
+    def download():
+        try:
+            storage.download_objs([(first, file_path), ("test/s/1", file_path)])
+        except OSError as e:
+            raised.append(e)
+
+    # the second waits for the first to end: for ever, if a failure does not end it
+    thread = threading.Thread(target=download, daemon=True)
+    thread.start()
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert len(raised) == 1
+
+
+@pytest.mark.parametrize("transfers", ["download_objs", "upload_objs"])
+def test_no_pair_asks_nothing_of_the_storage(transfers):
+    storage = MemoryStorage()
+
+    with mock.patch.object(storage, "_clients") as clients:
+        getattr(storage, transfers)(iter(()))
+
+    clients.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("path", "held"),
+    [
+        ("a/data", True),
+        ("a/data/x/y", True),
+        ("a/data//x", True),
+        ("a/data_2/x", False),
+        ("a", False),
+        ("", False),
+        ("b/f.txt", True),
+    ],
+)
+def test_a_path_is_in_one_of_several_trees_as_in_tree_says(path, held):
+    folders = {"a/data", "b"}
+
+    assert in_a_tree(path, folders) is held
+    assert any(in_tree(path, folder) for folder in folders) is held

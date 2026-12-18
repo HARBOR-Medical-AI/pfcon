@@ -7,6 +7,9 @@ under ``test/``.
 
 import os
 import tempfile
+from unittest import mock
+
+from pfcon.storage.new_file import NewFile
 
 
 class TransferContractTests:
@@ -50,7 +53,7 @@ class TransferContractTests:
     def test_a_download_writes_its_file_anew(self):
         self.manager.upload_obj("test/anew.txt", b"test/anew.txt")
         file_path = os.path.join(self.local_folder(), "anew.txt")
-        with open(file_path, "wb") as f:  # as a job's earlier try may have left it
+        with open(file_path, "wb") as f:  # as an earlier transfer may have left it
             f.write(b"longer than the object, from another try")
 
         self.manager.download_objs([("test/anew.txt", file_path)])
@@ -58,9 +61,63 @@ class TransferContractTests:
         with open(file_path, "rb") as f:
             self.assertEqual(f.read(), b"test/anew.txt")
 
+    def test_a_download_takes_the_place_of_a_file_rather_than_write_in_it(self):
+        # The file of an earlier transfer may be read-only, which no open could write.
+        # As root, which may write it, the test tells by a second name of the old file.
+        self.manager.upload_obj("test/anew.txt", b"test/anew.txt")
+        folder = self.local_folder()
+        file_path, other = os.path.join(folder, "anew.txt"), os.path.join(folder, "old")
+        with open(file_path, "wb") as f:
+            f.write(b"old")
+        os.chmod(file_path, 0o444)
+        os.link(file_path, other)
+
+        self.manager.download_objs([("test/anew.txt", file_path)])
+
+        with open(file_path, "rb") as f, open(other, "rb") as old:
+            self.assertEqual((f.read(), old.read()), (b"test/anew.txt", b"old"))
+
+    def test_a_download_waits_for_the_disk_rather_than_fill_the_jobs_memory(self):
+        self.manager.upload_obj("test/large", b"x" * 2**20)
+        file_path = os.path.join(self.local_folder(), "large")
+        self.manager.CHUNK_SIZE = 2**18
+
+        with (
+            mock.patch.object(NewFile, "SYNC_SIZE", 2**19),
+            mock.patch("os.fdatasync") as fdatasync,
+        ):
+            self.manager.download_objs([("test/large", file_path)])
+
+        self.assertEqual(fdatasync.call_count, 2)
+
+    def test_of_several_pairs_with_one_file_the_last_one_stays(self):
+        names = [f"test/one/{i}" for i in range(20)]
+        for name in names:
+            self.manager.upload_obj(name, name.encode())
+        file_path = os.path.join(self.local_folder(), "one.txt")
+
+        self.manager.download_objs((name, file_path) for name in names)
+
+        with open(file_path, "rb") as f:
+            self.assertEqual(f.read(), names[-1].encode())
+
+    def test_an_upload_may_leave_what_is_stored_as_it_is(self):
+        self.manager.upload_obj("test/stored/a", b"old")
+        pairs = []
+        for name in "ab":
+            file_path = os.path.join(self.local_folder(), name)
+            with open(file_path, "wb") as f:
+                f.write(b"new")
+            pairs.append((f"test/stored/{name}", file_path))
+
+        self.manager.upload_objs(pairs, skip_stored=True)
+
+        self.assertEqual(self.manager.download_obj("test/stored/a"), b"old")
+        self.assertEqual(self.manager.download_obj("test/stored/b"), b"new")
+
     def test_a_missing_object_raises_an_error_that_says_so_and_leaves_no_file(self):
         file_path = os.path.join(self.local_folder(), "none.txt")
-        with open(file_path, "wb") as f:  # as a job's earlier try may have left it
+        with open(file_path, "wb") as f:  # as an earlier transfer may have left it
             f.write(b"from another try")
 
         for name, download in (

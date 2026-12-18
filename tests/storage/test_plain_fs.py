@@ -4,8 +4,10 @@ FilesystemManagerPathOpsTests runs CUBE's path contract. The functions are pfcon
 symbolic links, wherever they are and whenever they appear, are never followed.
 """
 
+import errno
 import os
 import stat
+import sys
 import threading
 import tracemalloc
 from unittest import TestCase, mock
@@ -14,9 +16,11 @@ import pytest
 
 from path_contract import PathContractTests
 from pfcon.storage import plain_fs
-from pfcon.storage.plain_fs import FilesystemManager, SymbolicLinkError
+from pfcon.storage.link_expansion import LinkExpansion
+from pfcon.storage.new_file import NewFile
+from pfcon.storage.plain_fs import FilesystemManager, SymbolicLinkError, remove_tree
 
-from .helpers import temporary_folder
+from .helpers import refusing_to_open, temporary_folder
 
 
 class FilesystemManagerPathOpsTests(PathContractTests, TestCase):
@@ -166,7 +170,7 @@ def test_a_folder_that_cannot_be_read_is_left_out_with_a_warning(storebase, capl
         os.chmod(storebase / "home/u/in/locked", 0o755)
 
     assert [obj.path for obj in objects] == ["home/u/in/a.txt", "home/u/in/sub/b.txt"]
-    assert "Leaving a folder named locked, under home/u/in, out: Permission denied" in (
+    assert "Leaving the folder home/u/in/locked out: [Errno 13] Permission denied" in (
         caplog.text
     )
 
@@ -180,6 +184,31 @@ def test_a_folder_swapped_for_a_link_during_a_walk_is_not_walked(storebase):
     os.symlink("../../v/uploads", storebase / "home/u/in/sub")
 
     assert [first.path, *(obj.path for obj in objects)] == ["home/u/in/a.txt"]
+
+
+@pytest.mark.parametrize("swapped_for", ["a link", "a file", "nothing"])
+def test_a_folder_swapped_just_before_it_is_opened_is_left_out(
+    storebase, caplog, swapped_for
+):
+    # the walk has seen that sub/ is a folder: only its open can tell that it changed
+    put(storebase, "home/u/in/sub2/c.txt", "c")
+    sub = storebase / "home/u/in/sub"
+    open_at = FilesystemManager._open_at
+
+    def swap_then_open(fd, name, flags, path):
+        if path == "home/u/in/sub":
+            os.rename(sub, storebase / "home/u/moved")
+            if swapped_for == "a link":
+                os.symlink("../../v/uploads", sub)
+            elif swapped_for == "a file":
+                sub.write_text("a file now")
+        return open_at(fd, name, flags, path)
+
+    with mock.patch.object(FilesystemManager, "_open_at", staticmethod(swap_then_open)):
+        paths = [obj.path for obj in walked(storebase, "home/u/in")]
+
+    assert paths == ["home/u/in/a.txt", "home/u/in/sub2/c.txt"]
+    assert "Leaving the folder home/u/in/sub out" in caplog.text
 
 
 def test_a_file_reached_through_a_link_after_the_walk_fails_its_download(
@@ -240,20 +269,139 @@ def test_downloads_copy_files_whole_a_chunk_at_a_time_into_new_folders(
 
 
 def test_a_folder_that_the_walk_cannot_open_is_warned_of(storebase, caplog):
-    # as root, which test-unit runs as, mode 000 forbids nothing: the error is given
-    walk = os.fwalk
-
-    def refusing(top, *args, onerror=None, **kwargs):
-        onerror(PermissionError(13, "Permission denied", "locked"))
-        return walk(top, *args, onerror=onerror, **kwargs)
-
-    with mock.patch("pfcon.storage.plain_fs.os.fwalk", refusing):
+    with refusing_to_open("sub"):
         objects = walked(storebase, "home/u/in")
 
-    assert len(objects) == 2
-    assert "Leaving a folder named locked, under home/u/in, out: Permission denied" in (
+    assert objects == [("home/u/in/a.txt", 1)]
+    assert "Leaving the folder home/u/in/sub out: [Errno 13] Permission denied" in (
         caplog.text
     )
+
+
+def test_a_folder_that_the_disk_cannot_read_fails_the_walk(storebase):
+    # left out, its files would go missing from the input unseen
+    with (
+        refusing_to_open("sub", OSError(errno.EIO, "Input/output error")),
+        pytest.raises(OSError, match="Input/output error"),
+    ):
+        walked(storebase, "home/u/in")
+
+
+def test_a_folder_of_several_pages_is_listed_whole_a_page_at_a_time(storebase):
+    names = [f"{i:02}" for i in range(10)]
+    for name in names:
+        put(storebase, f"home/u/big/{name}", name)
+        put(storebase, f"home/u/big/sub{name}/x", name)
+    pages = []
+    page = plain_fs._OpenFolder.page
+
+    def recorded(folder, size):
+        names = page(folder, size)
+        pages.append(len(names))
+        return names
+
+    with (
+        mock.patch.object(plain_fs, "PAGE_SIZE", 3),
+        mock.patch.object(plain_fs._OpenFolder, "page", recorded),
+    ):
+        paths = [obj.path for obj in walked(storebase, "home/u/big")]
+
+    assert sorted(paths) == sorted(
+        [f"home/u/big/{name}" for name in names]
+        + [f"home/u/big/sub{name}/x" for name in names]
+    )
+    assert max(pages) == 3
+
+
+def test_a_tree_deeper_than_pythons_recursion_goes_is_gone_through(storebase):
+    # a plugin may write one, which the delete job must remove
+    top = storebase / "home/u/deep"
+    top.mkdir()
+    folder = os.open(top, os.O_RDONLY)
+    for _ in range(600):
+        os.mkdir("d", dir_fd=folder)
+        child = os.open("d", os.O_RDONLY, dir_fd=folder)
+        os.close(folder)
+        folder = child
+    os.close(os.open("f", os.O_CREAT | os.O_WRONLY, dir_fd=folder))
+    os.close(folder)
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(400)
+    try:
+        objects = walked(storebase, "home/u/deep")
+        links = LinkExpansion(str(top)).run()
+        remove_tree(str(top))
+    finally:
+        sys.setrecursionlimit(limit)
+
+    assert objects == [("home/u/deep/" + "d/" * 600 + "f", 0)]
+    assert links == 0
+    assert not top.exists()
+
+
+def test_a_file_that_the_walk_may_not_look_at_fails_it(storebase):
+    # in a folder that can be listed but not searched, all the files would go unseen
+    stat_of = os.stat
+
+    def refusing(name, **kwargs):
+        if name == "b.txt":
+            raise PermissionError(13, "Permission denied", name)
+        return stat_of(name, **kwargs)
+
+    with (
+        mock.patch.object(plain_fs.os, "stat", refusing),
+        pytest.raises(PermissionError, match="home/u/in/sub/b.txt"),
+    ):
+        walked(storebase, "home/u/in")
+
+
+def unlistable(folder):
+    """Return a patch with which the removal may not list a folder."""
+    # as root, which test-unit runs as, mode 000 forbids nothing: the error is given
+    scandir = os.scandir
+
+    def refusing(path):
+        if path == str(folder):
+            raise PermissionError(13, "Permission denied", path)
+        return scandir(path)
+
+    return mock.patch.object(plain_fs.os, "scandir", refusing)
+
+
+def test_an_empty_folder_that_cannot_be_listed_is_removed(tmp_path):
+    # a plugin of another user leaves one, as mkdtemp makes it
+    private = tmp_path / "outgoing/private"
+    private.mkdir(parents=True)
+
+    with unlistable(private):
+        remove_tree(str(tmp_path / "outgoing"))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_folder_with_files_that_cannot_be_listed_fails_its_removal(tmp_path):
+    private = tmp_path / "outgoing/private"
+    private.mkdir(parents=True)
+    (private / "f.txt").write_text("f")
+
+    with unlistable(private), pytest.raises(OSError, match="not empty"):
+        remove_tree(str(tmp_path / "outgoing"))
+
+
+def test_a_removal_refuses_a_symbolic_link_and_keeps_what_it_points_to(storebase):
+    os.symlink("in", storebase / "home/u/link")
+
+    with pytest.raises(NotADirectoryError):
+        remove_tree(str(storebase / "home/u/link"))
+
+    assert (storebase / "home/u/in/a.txt").exists()
+
+
+def test_the_files_of_the_base_are_listed_relative_to_it(storebase):
+    manager = FilesystemManager(str(storebase / "home/u/in"))
+
+    assert list(manager.files()) == [("a.txt", 1), ("sub/b.txt", 1)]
 
 
 def test_a_download_reads_a_chunk_at_a_time(storebase, tmp_path):
@@ -300,6 +448,7 @@ def test_no_descriptor_is_left_open(storebase, tmp_path):
 
     list(manager.tree("home/u/in"))
     list(manager.tree("home/u/link/uploads"))
+    list(manager.files())  # as pfcon itself does, to list a job's output
     manager.ls("home/u/in", 1)
     manager.path_exists("home/u/in")
     manager.obj_exists("home/u/in/a.txt")
@@ -317,15 +466,35 @@ def test_no_descriptor_is_left_open(storebase, tmp_path):
 
 
 def test_a_download_writes_its_file_anew(storebase, tmp_path):
-    # a copy job scheduled again finds the files of its earlier try
-    file_path = tmp_path / "a.txt"
+    # as when the files of two inputs land at one place
+    file_path, other = tmp_path / "a.txt", tmp_path / "old"
     file_path.write_text("longer than the file, from another try")
+    # It may be read-only, which no open could write. Root may write it, so the test
+    # tells by a second name of the old file.
+    os.link(file_path, other)
 
     FilesystemManager(str(storebase)).download_objs(
         [("home/u/in/a.txt", str(file_path))]
     )
 
     assert file_path.read_text() == "a"
+    assert other.read_text() == "longer than the file, from another try"
+
+
+def test_a_download_waits_for_the_disk_rather_than_fill_the_jobs_memory(
+    storebase, tmp_path
+):
+    manager = FilesystemManager(str(storebase))
+    manager.CHUNK_SIZE = 2**18
+    (storebase / "home/u/in/large").write_bytes(b"x" * 2**20)
+
+    with (
+        mock.patch.object(NewFile, "SYNC_SIZE", 2**19),
+        mock.patch("os.fdatasync") as fdatasync,
+    ):
+        manager.download_objs([("home/u/in/large", str(tmp_path / "large"))])
+
+    assert fdatasync.call_count == 2
 
 
 def test_the_copies_go_8_at_once(storebase):
@@ -355,13 +524,7 @@ def test_a_folder_that_can_be_searched_but_not_listed_is_gone_through(storebase)
 
 def test_an_input_that_cannot_be_read_fails_the_walk(storebase):
     # the job named it, so a silently empty input would be worse than a failed copy
-    def refusing(top, *args, **kwargs):
-        raise PermissionError(13, "Permission denied", top)
-
-    with (
-        mock.patch("pfcon.storage.plain_fs.os.fwalk", refusing),
-        pytest.raises(PermissionError),
-    ):
+    with refusing_to_open("in"), pytest.raises(PermissionError):
         walked(storebase, "home/u/in")
 
 

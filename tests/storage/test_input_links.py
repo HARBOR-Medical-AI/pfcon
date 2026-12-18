@@ -8,8 +8,10 @@ that lists a path's folder for both managers. The zipfile storage has no walk: i
 the link expansion alone.
 """
 
+import errno
 import io
 import os
+import tracemalloc
 import zipfile
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
@@ -20,12 +22,15 @@ import pytest
 from pfcon.storage.base_storage import BaseStorage
 from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.storage.input_walker import InputWalker
+from pfcon.storage.link_expansion import LinkExpansion
 from pfcon.storage.managed_storage import ManagedStorage
 from pfcon.storage.plain_fs import FilesystemManager
 from pfcon.storage.s3_storage import S3Storage
+from pfcon.storage.storagemanager import StorageObject
 from pfcon.storage.swift_storage import SwiftStorage
 from pfcon.storage.zip_file_storage import ZipFileStorage
 
+from .helpers import refusing_to_open
 from .memory_storage import MemoryStorage
 
 JOB_ID = "chris-jid-1"
@@ -346,7 +351,8 @@ def test_a_cycle_of_links_fails_the_expansion(tmp_path, folder, error):
                 f"{UPLOADS}/a/a.txt": "a",
                 f"{UPLOADS}/a/b.chrislink": f"{UPLOADS}/b",
                 f"{UPLOADS}/b/b.txt": "b",
-                f"{UPLOADS}/b/a.chrislink": f"{UPLOADS}/a",
+                # in a subfolder, which must know the copies that it is in
+                f"{UPLOADS}/b/sub/a.chrislink": f"{UPLOADS}/a",
             },
         )
     assert sum(len(files) for _, _, files in os.walk(tmp_path)) < 10
@@ -439,6 +445,36 @@ def test_copies_are_expanded_before_the_folders_staged_beside_them(tmp_path):
 
     assert result["nfiles"] == 3
     assert len(files_under(tmp_path)) == 6
+
+
+def test_a_linked_folder_is_copied_where_no_hard_link_can_be_made(tmp_path):
+    files = {"x.chrislink": "home/x", "home/x/f.txt": "f"}
+
+    with (
+        mock.patch("os.link", side_effect=PermissionError(1, "Not permitted")),
+        mock.patch("os.fdatasync") as fdatasync,
+    ):
+        stage_zip(tmp_path, files)
+
+    assert files_under(tmp_path) == ["home_x/f.txt"]
+    assert (tmp_path / "home_x/f.txt").read_text() == "f"
+    # the copy waits for the disk, as a transfer does
+    fdatasync.assert_called_once()
+
+
+@pytest.mark.parametrize("error", [errno.EEXIST, errno.EIO])
+def test_a_hard_link_made_though_an_error_came_back_loses_no_data(tmp_path, error):
+    # NFS answers so when the reply to the first request is lost
+    link = os.link
+
+    def made_but_refused(src, dst):
+        link(src, dst)
+        raise OSError(error, os.strerror(error))
+
+    with mock.patch("os.link", made_but_refused):
+        stage_zip(tmp_path, {"x.chrislink": "home/x", "home/x/f.txt": "f"})
+
+    assert (tmp_path / "home_x/f.txt").read_text() == "f"
 
 
 def test_a_link_file_that_is_not_utf8_fails_the_expansion(tmp_path):
@@ -697,7 +733,8 @@ def test_two_inputs_whose_files_land_at_one_place_stage_the_last_one(backend):
 
     result = backend.store(f"{UPLOADS}/a", f"{UPLOADS}/b")
 
-    assert result["nfiles"] == 1
+    assert result["nfiles"] == 2  # both are fetched, one after the other
+    assert backend.staged() == ["f.txt"]
     assert (backend.incoming / "f.txt").read_text() == "of b"
 
 
@@ -714,11 +751,188 @@ def test_a_file_that_two_inputs_reach_is_staged_once_for_the_first(backend):
 
 def test_an_input_with_nothing_to_fetch_makes_no_transfer(backend):
     # Swift would still be asked for a token
-    with mock.patch.object(backend.storage.manager, "download_objs") as download_objs:
+    with mock.patch.object(backend.storage.manager, "_downloader") as downloader:
         result = backend.store(f"{UPLOADS}/none")
 
-    download_objs.assert_not_called()
+    downloader.assert_not_called()
     assert result["nfiles"] == 0
+
+
+def test_an_input_inside_one_walked_before_is_staged_once(backend):
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+    backend.put(f"{UPLOADS}/b.txt", "b")
+
+    result = backend.store(UPLOADS, f"{UPLOADS}/x")
+
+    assert result["nfiles"] == 2
+    assert backend.staged() == ["b.txt", "x/a.txt"]
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["an input", "a link"])
+def test_a_folder_that_a_walk_left_out_fails_the_copy_that_names_it(fslink, linked):
+    # the first input's walk may leave x out, but what comes next names x
+    fslink.put(f"{UPLOADS}/x/a.txt", "a")
+    fslink.link(f"{INPUT}/x", f"{UPLOADS}/x")
+
+    with refusing_to_open("x"), pytest.raises(PermissionError):
+        fslink.store(UPLOADS, INPUT if linked else f"{UPLOADS}/x")
+
+
+@pytest.mark.parametrize("path", ["x/scan.dcm", "x/deep"])
+@pytest.mark.parametrize("linked", [False, True], ids=["an input", "a link"])
+def test_what_is_named_in_a_folder_that_a_walk_left_out_is_staged(fslink, path, linked):
+    # x may be searched but not listed: its files can be read by whoever names them
+    fslink.put(f"{UPLOADS}/a.txt", "a")
+    fslink.put(f"{UPLOADS}/x/scan.dcm", "scan")
+    fslink.put(f"{UPLOADS}/x/deep/scan.dcm", "scan")
+    fslink.link(f"{INPUT}/x", f"{UPLOADS}/{path}")
+
+    # in the storeBase alone: the copy of x in the incoming folder is the job's own
+    with refusing_to_open("x", manager=fslink.storage.manager):
+        fslink.store(UPLOADS, INPUT if linked else f"{UPLOADS}/{path}")
+
+    names = sorted(os.path.basename(staged) for staged in fslink.staged())
+    assert names == ["a.txt", "scan.dcm"]
+
+
+@pytest.mark.parametrize("many", ["files", "subfolders", "links"])
+def test_the_memory_of_a_copy_with_a_link_does_not_grow_with_what_it_holds(
+    fslink, many
+):
+    # the expansion copies the linked folder, then deletes it where it was staged
+    fslink.storage.manager.CHUNK_SIZE = 2**10  # or the threads' chunks hide the rest
+    name = "long" * 55
+    peaks = []
+    with mock.patch("pfcon.storage.plain_fs.PAGE_SIZE", 100):
+        for count in (300, 1500):
+            job_input, folder = f"{INPUT}_{count}", f"{UPLOADS}/{count}"
+            fslink.put(f"{folder}/f", "")
+            fslink.link(f"{job_input}/x", folder)
+            for i in range(count):
+                if many == "files":
+                    fslink.put(f"{folder}/{name}{i:06}", "")
+                elif many == "subfolders":
+                    fslink.put(f"{folder}/{name}{i:06}/f", "")
+                else:
+                    fslink.link(f"{job_input}/{name}{i:06}", folder)
+            tracemalloc.start()
+            try:
+                fslink.store(job_input)
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+
+    assert peaks[1] < peaks[0] + 2**17  # holding the 1,200 names takes 280 KiB or more
+
+
+def test_links_and_subfolders_are_expanded_in_name_order_whatever_the_page(tmp_path):
+    # What a link gives depends on what was expanded before it. So an order that
+    # follows the disk's would change the job's input from one run to the next.
+    expected = None
+    for page_size in (10000, 1, 2, 3):
+        incoming = tmp_path / str(page_size)
+        for folder in ("a", "b", "home/u/x/s", "home/u/y", "home/u/z"):
+            (incoming / folder).mkdir(parents=True)
+            (incoming / folder / "f.txt").write_text(folder)
+        for link_file, target in (
+            ("a/1", "home/u/x/s"),
+            ("a/2", "home/u/x"),
+            ("b/1", "home/u/y"),
+            ("home/u/x/s/1", "home/u/z"),
+            ("home/u/x/s/2", "home/u/y"),
+            ("home/u/y/1", "home/u/z"),
+        ):
+            (incoming / f"{link_file}.chrislink").write_text(target)
+        with (
+            mock.patch("pfcon.storage.plain_fs.PAGE_SIZE", page_size),
+            mock.patch.object(
+                LinkExpansion,
+                "_expand",
+                autospec=True,
+                side_effect=LinkExpansion._expand,
+            ) as expand,
+        ):
+            links = LinkExpansion(str(incoming)).run()
+
+        order = [call.args[2] for call in expand.call_args_list]
+        result = (links, order, files_under(incoming))
+        expected = expected or result
+        assert result == expected
+    assert order[:2] == ["a/1.chrislink", "a/2.chrislink"]
+
+
+def test_a_folder_that_many_links_lead_to_is_walked_once(backend):
+    backend.put(f"{UPLOADS}/x/f.txt", "f")
+    for name in "abc":
+        backend.link(f"{INPUT}/{name}/x", f"{UPLOADS}/x")
+
+    result = backend.store(INPUT)
+
+    assert backend.walked == [INPUT, f"{UPLOADS}/x"]
+    assert result["nfiles"] == 1
+    assert backend.staged() == [f"{name}/{expanded(UPLOADS)}_x/f.txt" for name in "abc"]
+
+
+def test_a_link_file_too_large_to_hold_a_path_fails_the_copy_unread(backend):
+    # its contents would be held whole: 64 KiB is far more than any path
+    backend.link(f"{INPUT}/x", "x" * (InputWalker.LINK_SIZE + 1))
+
+    with (
+        mock.patch.object(InputWalker, "read") as read,
+        pytest.raises(ValueError, match="Too large for a link file"),
+    ):
+        backend.store(INPUT)
+    read.assert_not_called()
+
+
+def test_an_input_without_links_is_not_read_again_to_expand_them(backend):
+    # on NFS that second walk costs a request per folder
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+
+    with mock.patch.object(backend.storage, "process_chrislink_files") as expand:
+        backend.store(f"{UPLOADS}/x")
+
+    expand.assert_not_called()
+
+
+def test_a_link_of_the_first_input_is_expanded_though_the_last_has_none(backend):
+    link_folders(backend, "x")
+    backend.put(f"{UPLOADS}/y/own.txt", "own")
+
+    backend.store(INPUT, f"{UPLOADS}/y")
+
+    assert backend.staged() == [f"{expanded(UPLOADS)}_x/f0.txt", "own.txt"]
+
+
+def test_an_input_path_that_is_not_plain_fails_before_any_file_is_fetched(backend):
+    backend.put(f"{UPLOADS}/x/a.txt", "a")
+
+    with pytest.raises(ValueError, match="Invalid input path"):
+        backend.store(f"{UPLOADS}/x", "home/../v")
+    assert backend.staged() == []
+
+
+def test_the_memory_of_a_copy_does_not_grow_with_the_number_of_files(fslink):
+    # a job of a million files must fit in the memory that every job gets (#173)
+    folder = f"{UPLOADS}/{'long' * 30}"
+    peaks = []
+    for count in (500, 5000):
+        # a generator: a list would hold every path itself, and hide what the walk holds
+        listing = (StorageObject(f"{folder}/{i:06}", 1) for i in range(count))
+        with (
+            mock.patch.object(fslink.storage.manager, "tree", return_value=listing),
+            mock.patch.object(fslink.storage.manager, "_downloader") as downloader,
+        ):
+            downloader().__enter__.return_value = lambda obj_path, file_path: None
+            tracemalloc.start()
+            try:
+                result = fslink.store(UPLOADS)
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        assert result["nfiles"] == count
+
+    assert peaks[1] < peaks[0] + 2**18  # holding the 4,500 paths takes over 1 MiB
 
 
 def test_links_to_a_folder_and_to_a_file_in_it_expand_once(backend):
@@ -783,14 +997,14 @@ def test_a_listing_that_fails_fails_the_copy(backend, caplog):
     assert f"Error while listing storage files in {UPLOADS}/x" in caplog.text
 
 
-def test_two_keys_of_one_file_are_one_transfer(object_backend):
-    object_backend.put(f"{UPLOADS}/x/f.txt", "first")
-    object_backend.put(f"{UPLOADS}/x/./f.txt", "second")
+def test_of_two_keys_of_one_file_the_last_one_listed_stays(object_backend):
+    object_backend.put(f"{UPLOADS}/x/f.txt", "listed last")
+    object_backend.put(f"{UPLOADS}/x/./f.txt", "listed first")
 
-    result = object_backend.store(f"{UPLOADS}/x")
+    object_backend.store(f"{UPLOADS}/x")
 
-    assert result["nfiles"] == 1
     assert object_backend.staged() == ["f.txt"]
+    assert (object_backend.incoming / "f.txt").read_text() == "listed last"
 
 
 def test_a_key_that_names_no_file_below_its_input_is_left_out(object_backend, caplog):

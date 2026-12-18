@@ -3,6 +3,10 @@
 import dataclasses
 import os
 import tempfile
+from unittest import mock
+
+from pfcon.storage import plain_fs
+from pfcon.storage.plain_fs import FilesystemManager
 
 
 def without_waits(manager):
@@ -25,3 +29,24 @@ def local_files(folder, count):
         with open(path, "w") as f:
             f.write(f"file {i}")
     return paths
+
+
+def refusing_to_open(
+    folder, error=PermissionError(13, "Permission denied"), manager=FilesystemManager
+):
+    """Return a patch under which no walk may list a folder of the given name.
+
+    It holds for every filesystem manager, or for the one given.
+    """
+    # as root, which test-unit runs as, mode 000 forbids nothing: the error is given
+    open_at = FilesystemManager._open_at
+
+    def refusing(fd, name, flags, path):
+        if name == folder and flags == plain_fs._LISTED:
+            raise error
+        return open_at(fd, name, flags, path)
+
+    for_all = manager is FilesystemManager
+    return mock.patch.object(
+        manager, "_open_at", staticmethod(refusing) if for_all else refusing
+    )

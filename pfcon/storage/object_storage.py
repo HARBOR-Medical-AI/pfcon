@@ -47,20 +47,24 @@ class ObjectStorage(ManagedStorage):
     def upload_data(self, job_id: str, job_outgoing_dir: str, **kwargs: Any) -> None:
         """Upload the outgoing files under the folder job_output_path, several at once.
 
-        Files that are already there are skipped, so that the upload is idempotent.
+        Files that are already there are skipped, so that the upload is idempotent. The
+        files are sent as the outgoing folder is read, so that the memory this takes
+        does not grow with their number.
         """
         output_path = kwargs["job_output_path"]
+        pairs = (
+            (
+                os.path.join(output_path, relative),
+                os.path.join(job_outgoing_dir, relative),
+            )
+            for relative in self._output_files(job_outgoing_dir)
+        )
         try:
-            stored = set(self.manager.ls(output_path))
-            pairs = []
-            for relative in self._output_files(job_outgoing_dir):
-                obj_path = os.path.join(output_path, relative)
-                if obj_path not in stored:
-                    pairs.append((obj_path, os.path.join(job_outgoing_dir, relative)))
-
-            # with no file to upload, Swift would still be asked for a token
-            if pairs:
-                self.manager.upload_objs(pairs)
+            # Objects in the output folder mean that an earlier try sent some files.
+            # Each file is then looked up, as a list of those stored could be very long.
+            self.manager.upload_objs(
+                pairs, skip_stored=self.manager.path_exists(output_path)
+            )
         except Exception as e:
             logger.error(
                 f"Error while uploading the output of job {job_id} to "

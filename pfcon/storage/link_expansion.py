@@ -1,18 +1,18 @@
 """The expansion of the ChRIS link files that a job's incoming folder holds.
 
-zipfile storage runs it on an extracted zip, and fslink, Swift and S3 once their walk
-has staged a job's input. The op-job images run this module, so it imports only the
-standard library and the modules of pfcon/storage.
+zipfile storage runs it on an extracted zip. fslink, Swift and S3 run it after a walk
+that met a link. The op-job images run this module, so it imports only the standard
+library and the modules of pfcon/storage.
 """
 
-import errno
+import heapq
 import os
-import shutil
 import stat
-from typing import List, Optional, Set, Tuple
+from typing import Callable, Iterator, List, Optional, Set, Tuple
 
-from .plain_fs import FilesystemManager
-from .storagemanager import in_tree, plain_path
+from . import plain_fs
+from .plain_fs import FilesystemManager, remove_tree
+from .storagemanager import in_a_tree, in_tree, plain_path
 
 #: a folder to expand, with the sources being expanded above it
 Pending = Tuple[str, Tuple[str, ...]]
@@ -44,40 +44,67 @@ class LinkExpansion:
 
     def run(self) -> int:
         """Expand every link file, delete the staged sources, and count the links."""
-        # A folder's link files come first, then the copies they made, then its
-        # subfolders. The stack takes them in that order.
-        pending: List[Pending] = [("", ())]
-        while pending:
-            folder, chain = pending.pop()
-            pending.extend(reversed(self._expand_folder(folder, chain)))
+        # One iterator of folders for each level, down to the folder being expanded. So
+        # a folder's subfolders are read as they are reached, never all at once.
+        levels: List[Iterator[Pending]] = [iter([("", ())])]
+        while levels:
+            pending = next(levels[-1], None)
+            if pending is None:
+                levels.pop()
+            else:
+                levels.append(self._expand_folder(*pending))
 
         self._delete_staged_sources()
         return self.links
 
-    def _expand_folder(self, folder: str, chain: Tuple[str, ...]) -> List[Pending]:
-        """Expand the link files of a folder, and return the folders to expand next."""
-        try:
-            with os.scandir(os.path.join(self.incoming, folder)) as it:
-                entries = sorted(it, key=lambda entry: entry.name)
-        except (FileNotFoundError, NotADirectoryError):
-            return []
+    def _expand_folder(self, folder: str, chain: Tuple[str, ...]) -> Iterator[Pending]:
+        """Expand the link files of a folder, then yield the folders to expand next.
 
+        The copies that its link files made come first, then its subfolders.
+        """
         copies: List[Pending] = []
-        subfolders: List[Pending] = []
-        for entry in entries:
-            path = f"{folder}/{entry.name}" if folder else entry.name
+        # the copy of a source holds its link files, which are expanded there
+        if not in_a_tree(folder, self.copied):
+            for link_file in self._entries(folder, self._is_link_file):
+                copy = self._expand(folder, link_file, chain)
+                if copy is not None:
+                    copies.append(copy)
+        yield from copies
 
-            if entry.is_dir(follow_symlinks=False):
-                subfolders.append((path, chain))
-            elif entry.name.endswith(".chrislink") and entry.is_file(
-                follow_symlinks=False
-            ):
-                # the copy of a source holds its link files, which are expanded there
-                if not any(in_tree(path, source) for source in self.copied):
-                    copy = self._expand(folder, path, chain)
-                    if copy is not None:
-                        copies.append(copy)
-        return copies + subfolders
+        made = {path for path, _ in copies}
+        for subfolder in self._entries(folder, self._is_subfolder):
+            if subfolder not in made:
+                yield subfolder, chain
+
+    def _entries(
+        self, folder: str, wanted: Callable[[os.DirEntry[str]], bool]
+    ) -> Iterator[str]:
+        """Yield the paths of a folder's wanted entries, in name order."""
+        # What the expansion gives depends on the order. So each page holds the names
+        # that come next in the whole folder, which is read again for each page.
+        page = [""]
+        while page:
+            last = page[-1]
+            try:
+                with os.scandir(os.path.join(self.incoming, folder)) as entries:
+                    names = (e.name for e in entries if e.name > last and wanted(e))
+                    page = heapq.nsmallest(plain_fs.PAGE_SIZE, names)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            for name in page:
+                yield f"{folder}/{name}" if folder else name
+            if len(page) < plain_fs.PAGE_SIZE:
+                return
+
+    @staticmethod
+    def _is_link_file(entry: os.DirEntry[str]) -> bool:
+        return entry.name.endswith(".chrislink") and entry.is_file(
+            follow_symlinks=False
+        )
+
+    @staticmethod
+    def _is_subfolder(entry: os.DirEntry[str]) -> bool:
+        return entry.is_dir(follow_symlinks=False)
 
     def _expand(
         self, folder: str, link_file: str, chain: Tuple[str, ...]
@@ -120,7 +147,7 @@ class LinkExpansion:
         for obj in self.files.tree(source):
             copy = os.path.join(self.incoming, destination, obj.path[len(source) + 1 :])
             os.makedirs(os.path.dirname(copy), exist_ok=True)
-            self._link_or_copy(os.path.join(self.incoming, obj.path), copy)
+            self._link_or_copy(obj.path, copy)
 
     def _is_folder(self, path: str) -> bool:
         """Return whether a folder is at a path of the incoming folder."""
@@ -137,22 +164,18 @@ class LinkExpansion:
             except FileNotFoundError:
                 pass
 
-    @staticmethod
-    def _link_or_copy(src: str, dst: str) -> None:
-        """Hard-link a file, or copy its data if a link is cross-device or fails."""
+    def _link_or_copy(self, path: str, copy: str) -> None:
+        """Hard-link a staged file, or copy its data if the link fails."""
         # both are in the incoming folder, so a link costs no copy of the data
         try:
-            os.link(src, dst)
+            os.link(os.path.join(self.incoming, path), copy)
         except OSError:
-            shutil.copy(src, dst)
+            self.files.copy(path, copy)
 
     @staticmethod
     def _delete(path: str) -> None:
         """Delete a folder tree, or a file."""
         try:
-            shutil.rmtree(path)
-        except OSError as e:
-            if e.errno in (errno.ENOTDIR, errno.EINVAL):
-                os.remove(path)
-            else:
-                raise
+            remove_tree(path)
+        except NotADirectoryError:
+            os.remove(path)
