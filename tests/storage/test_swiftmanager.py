@@ -537,6 +537,19 @@ class SwiftManagerPathOpsTests(PathContractTests, TransferContractTests, TestCas
             self.swift.requests, [("GET", "test/none.txt"), ("HEAD", "test/none.txt")]
         )
 
+    def test_an_upload_asks_what_is_stored_with_its_threads_connection(self):
+        # threads may not share the manager's connection
+        self.swift.objects["test/a.txt"] = b"stored"
+        file_path = os.path.join(self.local_folder(), "a.txt")
+        with open(file_path, "wb") as f:
+            f.write(b"new")
+
+        with mock.patch.object(self.manager._conn, "head_object") as shared:
+            self.manager.upload_objs([("test/a.txt", file_path)], skip_stored=True)
+
+        shared.assert_not_called()
+        self.assertEqual(self.swift.requests, [("HEAD", "test/a.txt")])
+
     def test_a_download_writes_each_chunk_as_it_comes_then_closes_the_body(self):
         # chunks larger than a file's buffer, so that each goes to the file at once
         self.manager.CHUNK_SIZE = 2**16

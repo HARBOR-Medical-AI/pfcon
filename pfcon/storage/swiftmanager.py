@@ -10,6 +10,7 @@ from swiftclient import Connection
 from swiftclient.exceptions import ClientException
 from urllib3.exceptions import HTTPError
 
+from .new_file import NewFile
 from .retry import Retry
 from .storagemanager import ObjectStorageManager, StorageObject
 
@@ -109,8 +110,12 @@ class SwiftManager(ObjectStorageManager):
     def obj_exists(self, obj_path: str) -> bool:
         """Return True/False if passed object exists in swift storage."""
         conn = self.__get_connection()
+        return self.retry(lambda: self._stored(conn, obj_path))
+
+    @override
+    def _stored(self, client: Connection, obj_path: str) -> bool:
         try:
-            self.retry(lambda: conn.head_object(self.container_name, obj_path))
+            client.head_object(self.container_name, obj_path)
         except ClientException as e:
             if self.is_missing(e):
                 return False
@@ -200,7 +205,7 @@ class SwiftManager(ObjectStorageManager):
         _, body = client.get_object(
             self.container_name, obj_path, resp_chunk_size=self.CHUNK_SIZE
         )
-        with contextlib.closing(body), open(file_path, "wb") as f:
+        with contextlib.closing(body), NewFile(file_path) as f:
             for chunk in body:
                 f.write(chunk)
 

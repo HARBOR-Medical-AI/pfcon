@@ -31,6 +31,21 @@ from pfcon.__version__ import __version__
 from pfcon.app import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
+#: the op jobs' settings in these tests, which differ from pfcon's defaults
+OP_JOB_SETTINGS = {"OP_JOB_CPU_LIMIT": 250, "OP_JOB_MEMORY_LIMIT": 100}
+
+#: the resources of every op job, whatever limits a client sends with it (#173)
+OP_JOB_RESOURCES = {
+    "number_of_workers": 1,
+    "cpu_limit": 250,
+    "memory_limit": 100,
+    "gpu_limit": 0,
+}
+
+#: Limits sent with an op job, as CUBE sends them with its copy and upload jobs. pfcon
+#: must take the request and ignore them. So any text will do.
+IGNORED_LIMITS = {"cpu_limit": "ignored", "memory_limit": "ignored"}
+
 
 def _make_job_info(status, message="", image="test-image", cmd="", timestamp=""):
     return JobInfo(
@@ -63,6 +78,7 @@ class NewResourcesTestBase(TestCase):
                     "PFCON_INNETWORK": True,
                     "STORAGE_ENV": "fslink",
                     "PFCON_OP_IMAGE": "ghcr.io/fnndsc/pfconopjob:test",
+                    **OP_JOB_SETTINGS,
                 }
             )
 
@@ -123,6 +139,7 @@ class TestCopyJobList(NewResourcesTestBase):
             "jid": job_id,
             "input_dirs": ["home/foo/feed/input"],
             "output_dir": "home/foo/feed/output",
+            **IGNORED_LIMITS,
         }
 
         copy_info = _make_job_info(JobStatus.notStarted)
@@ -162,6 +179,9 @@ class TestCopyJobList(NewResourcesTestBase):
 
         # fslink has no storage service, whose network the copy would join
         self.assertIsNone(mgr.schedule_job.call_args.kwargs["networks"])
+
+        # pfcon's resources, not the plugin's that the request sends
+        self.assertEqual(mgr.schedule_job.call_args[0][3], OP_JOB_RESOURCES)
 
     def _post_copy(self, job_id, compute_mgr_class):
         """POST a copy job with a mocked manager; return the response and manager."""
@@ -515,6 +535,17 @@ class TestPluginJobList(NewResourcesTestBase):
         # Main job scheduled directly (no '-copy' suffix)
         scheduled_name = mgr.schedule_job.call_args[0][2]
         self.assertEqual(scheduled_name, job_id)
+
+        # the plugin's own resources, which the request sends, not an op job's
+        self.assertEqual(
+            mgr.schedule_job.call_args[0][3],
+            {
+                "number_of_workers": 1,
+                "cpu_limit": 1000,
+                "memory_limit": 200,
+                "gpu_limit": 0,
+            },
+        )
 
     def test_post_plugin_never_joins_pfcon_networks(self):
         """A plugin, which pfcon does not trust, joins none of pfcon's networks.
@@ -924,10 +955,7 @@ class TestUploadJobList(NewResourcesTestBase):
             with self.app.test_request_context():
                 url = url_for("api.uploadjoblist")
 
-            data = {
-                "jid": job_id,
-                "job_output_path": "foo/output",
-            }
+            data = {"jid": job_id, "job_output_path": "foo/output", **IGNORED_LIMITS}
 
             upload_info = _make_job_info(JobStatus.notStarted)
 
@@ -961,6 +989,9 @@ class TestUploadJobList(NewResourcesTestBase):
             # upload worker needs no input mount
             mounts = mgr.schedule_job.call_args[0][7]
             self.assertIsNone(mounts["inputdir_source"])
+
+            # pfcon's resources, not the plugin's that the request sends
+            self.assertEqual(mgr.schedule_job.call_args[0][3], OP_JOB_RESOURCES)
 
             # upload_params.json should exist
             params_file = os.path.join(key_dir, "upload_params.json")
@@ -1118,7 +1149,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         with self.app.test_request_context():
             url = url_for("api.deletejoblist")
 
-        data = {"jid": job_id}
+        data = {"jid": job_id, **IGNORED_LIMITS}
         del_info = _make_job_info(JobStatus.notStarted)
 
         not_found = ManagerException("not found", status_code=404)
@@ -1152,6 +1183,9 @@ class TestDeleteJobList(NewResourcesTestBase):
         # delete worker needs no input mount
         mounts = mgr.schedule_job.call_args[0][7]
         self.assertIsNone(mounts["inputdir_source"])
+
+        # pfcon's resources, not the plugin's that the request sends
+        self.assertEqual(mgr.schedule_job.call_args[0][3], OP_JOB_RESOURCES)
 
     def test_post_noop_when_no_key_dir(self):
         """If the key directory doesn't exist, return success immediately."""
@@ -2104,6 +2138,10 @@ class TestConfigValidation(TestCase):
             "NODE_SELECTOR",
             "IMAGE_PULL_SECRETS",
             "STOREBASE",
+            "PFCON_INNETWORK",
+            "STORAGE_ENV",
+            "OP_JOB_CPU_LIMIT",
+            "OP_JOB_MEMORY_LIMIT",
         )
         saved = {
             k: os.environ.pop(k)
@@ -2121,6 +2159,34 @@ class TestConfigValidation(TestCase):
                 )
         finally:
             os.environ.update(saved)
+
+    def _host_volume(self):
+        """Return the settings of a host volume, which needs no Docker daemon."""
+        return {"COMPUTE_VOLUME_TYPE": "host", "STOREBASE": self.tmpdir}
+
+    def test_op_jobs_default_to_1_cpu_and_256_mib(self):
+        app = self._create_app(self._host_volume())
+
+        self.assertEqual(app.config["OP_JOB_CPU_LIMIT"], 1000)
+        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 256)
+
+    def test_op_job_settings_come_from_the_environment(self):
+        app = self._create_app(
+            {
+                # the least that Docker takes
+                "OP_JOB_CPU_LIMIT": "10",
+                "OP_JOB_MEMORY_LIMIT": "6",
+                **self._host_volume(),
+            }
+        )
+
+        self.assertEqual(app.config["OP_JOB_CPU_LIMIT"], 10)
+        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 6)
+
+    def test_an_op_job_setting_that_docker_refuses_raises(self):
+        for name, value in (("OP_JOB_CPU_LIMIT", "9"), ("OP_JOB_MEMORY_LIMIT", "5")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                self._create_app({name: value, **self._host_volume()})
 
     def test_kubernetes_without_volume_name_raises(self):
         """Fail at startup without VOLUME_NAME, which kubernetes_pvc needs."""

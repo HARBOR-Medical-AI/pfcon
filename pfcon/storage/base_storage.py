@@ -4,12 +4,12 @@ import io
 import logging
 import stat
 from collections.abc import Mapping
-from typing import Any, Iterator
-import os
+from typing import Any, Iterator, override
 import abc
 import shutil
 
 from .link_expansion import LinkExpansion
+from .plain_fs import FilesystemManager
 
 
 logger = logging.getLogger(__name__)
@@ -50,22 +50,20 @@ class BaseStorage(abc.ABC):
     def _output_files(job_outgoing_dir: str) -> Iterator[str]:
         """Yield the paths of the output's regular files, without ChRIS links."""
         # Only CUBE writes ChRIS links, and a plugin's symbolic link points anywhere.
-        # The open of a FIFO would wait for a writer: it goes, as does an unreadable
-        # folder, with a warning.
-        for root, _, files in os.walk(
-            job_outgoing_dir,
-            onerror=lambda e: logger.warning(
-                "Leaving %s out: %s", e.filename, e.strerror
-            ),
-        ):
-            for filename in files:
-                local_file_path = os.path.join(root, filename)
-                mode = os.lstat(local_file_path).st_mode
+        # A FIFO, whose open would wait for a writer, is left out with a warning. So is
+        # a subfolder that may not be read, but the outgoing folder itself raises.
+        try:
+            for obj in OutputFolder(job_outgoing_dir).files():
+                if not obj.path.endswith(".chrislink"):
+                    yield obj.path
+        except FileNotFoundError as e:
+            logger.warning("Leaving %s out: %s", job_outgoing_dir, e.strerror)
 
-                if stat.S_ISREG(mode) and not filename.endswith(".chrislink"):
-                    yield os.path.relpath(local_file_path, job_outgoing_dir)
-                elif not stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
-                    logger.warning(
-                        "Leaving %s out: it is neither a file nor a folder",
-                        local_file_path,
-                    )
+
+class OutputFolder(FilesystemManager):
+    """The files of a plugin's output, whose symbolic links go without a warning."""
+
+    @override
+    def _leave_out(self, path: str, mode: int) -> None:
+        if not stat.S_ISLNK(mode):  # a plugin may write any number of links
+            super()._leave_out(path, mode)

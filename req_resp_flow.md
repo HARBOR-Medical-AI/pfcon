@@ -50,12 +50,12 @@ jid=<job_id>
 &input_dirs=<swift_or_fs_path_1>
 &input_dirs=<swift_or_fs_path_2>   (optional, repeatable)
 &output_dir=<output_path>
-&cpu_limit=1000                     (optional, default 1000)
-&memory_limit=200                   (optional, default 200)
 ```
 
 - `input_dirs`: one or more paths relative to the storeBase root (e.g. `home/alice/feed_42/pl-dircopy_85/data`)
 - `output_dir`: path where the client expects output to land (e.g. `home/alice/feed_42/pl-simplefsapp_86/data`)
+
+Copy, upload and delete jobs run with pfcon's `OP_JOB_CPU_LIMIT` and `OP_JOB_MEMORY_LIMIT`, not with the plugin's limits. pfcon ignores a `cpu_limit` or `memory_limit` sent with one of them, so a client that sends them, as CUBE does, keeps working.
 
 **Response** `201 Created`:
 ```json

@@ -32,6 +32,7 @@ from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
 
 from linked_copy_jobs import INPUT, ROOT, LinkedFolderCopyJobs
+from plugin_limits import TINY_PLUGIN
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
@@ -117,6 +118,7 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
                 "jid": job_id,
                 "input_dirs": [input_rel],
                 "output_dir": output_rel,
+                **TINY_PLUGIN,
             }
             response = self.client.post(
                 copy_list_url, data=copy_data, headers=self.headers
@@ -188,7 +190,7 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
                 delete_list_url = url_for("api.deletejoblist")
                 delete_url = url_for("api.deletejob", job_id=job_id)
 
-            delete_data = {"jid": job_id}
+            delete_data = {"jid": job_id, **TINY_PLUGIN}
             response = self.client.post(
                 delete_list_url, data=delete_data, headers=self.headers
             )

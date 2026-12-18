@@ -1,6 +1,6 @@
 from logging.config import dictConfig
 
-from environs import Env
+from environs import Env, validate
 
 from .storage.swiftmanager import SwiftManager
 from .storage.s3manager import S3Manager
@@ -42,6 +42,16 @@ class Config:
         self.JOB_LOGS_TAIL = env.int("JOB_LOGS_TAIL", 1000)
         self.JOB_LABELS = env.dict("JOB_LABELS", {})
         self.IGNORE_LIMITS = env.bool("IGNORE_LIMITS", False)
+        # Docker refuses to start a job with less than 10 millicores or 6 MiB. Checked
+        # here, a wrong unit (1 for 1 core, say) stops pfcon at startup.
+        cpu_range, memory_range = validate.Range(min=10), validate.Range(min=6)
+        # The CPU (millicores) and memory (MiB) of copy, upload and delete jobs (#173).
+        # With 500 millicores, many small files can take 3 times as long. With 128 MiB,
+        # the kernel's records of 300,000 new files got a copy killed on a fast disk.
+        self.OP_JOB_CPU_LIMIT = env.int("OP_JOB_CPU_LIMIT", 1000, validate=cpu_range)
+        self.OP_JOB_MEMORY_LIMIT = env.int(
+            "OP_JOB_MEMORY_LIMIT", 256, validate=memory_range
+        )
         self.CONTAINER_USER = env("CONTAINER_USER", None)
         self.ENABLE_HOME_WORKAROUND = env.bool("ENABLE_HOME_WORKAROUND", False)
         shm_size = env.int("SHM_SIZE", None)

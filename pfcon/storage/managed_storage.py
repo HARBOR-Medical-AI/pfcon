@@ -7,7 +7,7 @@ modules of pfcon/storage.
 import datetime
 import logging
 import os
-from typing import Any, Dict, Set, override
+from typing import Any, Iterator, List, Tuple, override
 
 from .base_storage import BaseStorage
 from .input_walker import InputWalker
@@ -35,44 +35,51 @@ class ManagedStorage(BaseStorage):
         ``data`` lists the input paths. Each file is fetched once, at its place for the
         first input whose walk meets it (``incoming_path``). When two files land at one
         place, the last one met stays, as in CUBE's zip. Then the links are expanded.
+
+        The files are fetched as the walk meets them, so that the memory this takes
+        does not grow with their number.
         """
+        tops = [self._checked_input(input_path, job_id) for input_path in data]
         walker = InputWalker(self.manager, kwargs["job_output_path"], job_id)
-        fetched: Set[str] = set()
-        objects: Dict[str, str] = {}  # the object of each local file
+        nfiles = 0
 
-        for input_path in data:
-            top = self._checked_input(input_path, job_id)
+        def counted() -> Iterator[Tuple[str, str]]:
+            nonlocal nfiles
+            for pair in self._pairs(walker, tops, job_incoming_dir):
+                nfiles += 1
+                yield pair
 
-            for obj in walker.objects(top):
-                if obj.path not in fetched:
-                    fetched.add(obj.path)
-                    local = self.incoming_path(obj.path, top)
-                    if not local:  # a key such as x/.. under x: no name is left
-                        logger.warning("Leaving %s out: it names no file", obj.path)
-                        continue
-                    objects[os.path.join(job_incoming_dir, local)] = obj.path
+        try:
+            self.manager.download_objs(counted())
+        except Exception as e:
+            logger.error(
+                f"Error while fetching the input files of job {job_id}, "
+                f"detail: {str(e)}"
+            )
+            raise
 
-        # with no file to fetch, Swift would still be asked for a token
-        if objects:
-            try:
-                self.manager.download_objs((obj, f) for f, obj in objects.items())
-            except Exception as e:
-                logger.error(
-                    f"Error while fetching the input files of job {job_id}, "
-                    f"detail: {str(e)}"
-                )
-                raise
-
-        nfiles = len(objects)
         logger.info(f"{nfiles} files fetched for job {job_id}")
 
-        nlinks = self.process_chrislink_files(job_incoming_dir)
+        # Only a link needs the expansion, which reads the whole incoming folder.
+        nlinks = self.process_chrislink_files(job_incoming_dir) if walker.links else 0
         return {
             "jid": job_id,
             "nfiles": nfiles - nlinks,
             "timestamp": f"{datetime.datetime.now()}",
             "path": job_incoming_dir,
         }
+
+    def _pairs(
+        self, walker: InputWalker, inputs: List[str], job_incoming_dir: str
+    ) -> Iterator[Tuple[str, str]]:
+        """Yield each object that the walks of the inputs meet, with its local file."""
+        for top in inputs:
+            for obj in walker.objects(top):
+                local = self.incoming_path(obj.path, top)
+                if local:
+                    yield obj.path, os.path.join(job_incoming_dir, local)
+                else:  # a key such as x/.. under x: no name is left
+                    logger.warning("Leaving %s out: it names no file", obj.path)
 
     @staticmethod
     def incoming_path(obj_path: str, input_path: str) -> str:
