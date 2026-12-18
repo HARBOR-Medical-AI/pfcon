@@ -32,17 +32,18 @@ from pfcon.app import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
 #: the op jobs' settings in these tests, which differ from pfcon's defaults
-OP_JOB_SETTINGS = {"OP_JOB_CPU_LIMIT": 250, "OP_JOB_MEMORY_LIMIT": 128}
+OP_JOB_SETTINGS = {"OP_JOB_CPU_LIMIT": 250, "OP_JOB_MEMORY_LIMIT": 100}
 
 #: the resources of every op job, whatever limits a client sends with it (#173)
 OP_JOB_RESOURCES = {
     "number_of_workers": 1,
     "cpu_limit": 250,
-    "memory_limit": 128,
+    "memory_limit": 100,
     "gpu_limit": 0,
 }
 
-#: limits that a client sends with an op job: pfcon ignores them, so any text will do
+#: Limits sent with an op job, as CUBE sends them with its copy and upload jobs. pfcon
+#: must take the request and ignore them. So any text will do.
 IGNORED_LIMITS = {"cpu_limit": "ignored", "memory_limit": "ignored"}
 
 
@@ -2137,6 +2138,8 @@ class TestConfigValidation(TestCase):
             "NODE_SELECTOR",
             "IMAGE_PULL_SECRETS",
             "STOREBASE",
+            "PFCON_INNETWORK",
+            "STORAGE_ENV",
             "OP_JOB_CPU_LIMIT",
             "OP_JOB_MEMORY_LIMIT",
         )
@@ -2161,23 +2164,24 @@ class TestConfigValidation(TestCase):
         """Return the settings of a host volume, which needs no Docker daemon."""
         return {"COMPUTE_VOLUME_TYPE": "host", "STOREBASE": self.tmpdir}
 
-    def test_op_jobs_default_to_1_cpu_and_1_gib(self):
+    def test_op_jobs_default_to_1_cpu_and_256_mib(self):
         app = self._create_app(self._host_volume())
 
         self.assertEqual(app.config["OP_JOB_CPU_LIMIT"], 1000)
-        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 1024)
+        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 256)
 
     def test_op_job_settings_come_from_the_environment(self):
         app = self._create_app(
             {
-                "OP_JOB_CPU_LIMIT": "250",
-                "OP_JOB_MEMORY_LIMIT": "128",
+                # the least that Docker takes
+                "OP_JOB_CPU_LIMIT": "10",
+                "OP_JOB_MEMORY_LIMIT": "6",
                 **self._host_volume(),
             }
         )
 
-        self.assertEqual(app.config["OP_JOB_CPU_LIMIT"], 250)
-        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 128)
+        self.assertEqual(app.config["OP_JOB_CPU_LIMIT"], 10)
+        self.assertEqual(app.config["OP_JOB_MEMORY_LIMIT"], 6)
 
     def test_an_op_job_setting_that_docker_refuses_raises(self):
         for name, value in (("OP_JOB_CPU_LIMIT", "9"), ("OP_JOB_MEMORY_LIMIT", "5")):
