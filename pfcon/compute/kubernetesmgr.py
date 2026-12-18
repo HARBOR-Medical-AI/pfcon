@@ -13,6 +13,7 @@ from kubernetes import config as k_config
 from kubernetes.client import V1Pod, V1PodList
 from kubernetes.client.exceptions import ApiException
 from kubernetes.client.models.v1_job import V1Job
+from kubernetes.client.models.v1_job_status import V1JobStatus
 from kubernetes.client.models.v1_local_object_reference import V1LocalObjectReference
 
 from .abstractmgr import (
@@ -129,42 +130,8 @@ class KubernetesManager(AbstractManager[V1Job]):
     @override
     def get_job_info(self, job: V1Job) -> JobInfo:
         """Get the job's info dictionary for a previously scheduled job object."""
-        status = JobStatus.notStarted
-        message = "task not available yet"
-        # a job without a status reads as one whose fields are all None
-        job_status = job.status or k_client.V1JobStatus()
-        conditions = job_status.conditions
-        failed = job_status.failed
-        succeeded = job_status.succeeded
-        completion_time = job_status.completion_time
-
-        if not (conditions is None and failed is None and succeeded is None):
-            if conditions:
-                for condition in conditions:
-                    if condition.type == "Failed" and condition.status == "True":
-                        message = condition.message or ""
-                        status = JobStatus.finishedWithError
-                        break
-        if status == JobStatus.notStarted:
-            if completion_time and succeeded:
-                message = "finished"
-                status = JobStatus.finishedSuccessfully
-            elif job_status.active:
-                message = "running"
-                status = JobStatus.started
-            else:
-                if job_status.active is None and failed is None and succeeded is None:
-                    # all None: polled while the pod finishes up, or a strange bug, see
-                    # https://github.com/FNNDSC/pman/issues/225
-                    logger.warning(f"job status is all None: {job.to_dict()}")
-                    message = "job is finishing, job.status is None"
-                    status = JobStatus.started
-                else:
-                    message = "inactive"
-                    status = JobStatus.undefined
-                    logger.warning(
-                        f"cannot figure out info: job={job.to_dict()}, status={job_status.to_dict()}"
-                    )
+        status, message = _get_status_from(job)
+        completion_time = job.status.completion_time if job.status else None
 
         pod_spec = job.spec.template.spec if job.spec else None
         if pod_spec is None:
@@ -385,3 +352,33 @@ class KubernetesManager(AbstractManager[V1Job]):
             name=name, namespace=self.job_namespace
         )
         return status
+
+
+def _get_status_from(job: V1Job) -> tuple[JobStatus, str]:
+    """Return a job's status, with the message that explains it."""
+    # a job without a status reads as one whose fields are all None
+    status = job.status or V1JobStatus()
+    conditions = {c.type: c for c in status.conditions or [] if c.status == "True"}
+
+    if failed := conditions.get("Failed"):
+        return JobStatus.finishedWithError, failed.message or ""
+    if status.completion_time and status.succeeded:
+        return JobStatus.finishedSuccessfully, "finished"
+    if status.active:
+        return JobStatus.started, "running"
+
+    # Kubernetes 1.31 and later announce a job's end before its pods have ended. Until
+    # the terminal condition, a container may still write the job's output.
+    ending = conditions.get("FailureTarget") or conditions.get("SuccessCriteriaMet")
+    if ending or status.terminating:
+        reason = ending.message if ending else None
+        return JobStatus.started, f"finishing: {reason or 'its pods are ending'}"
+
+    if status.active is None and status.failed is None and status.succeeded is None:
+        # all None: polled while the pod finishes up, or a strange bug, see
+        # https://github.com/FNNDSC/pman/issues/225
+        logger.warning(f"job status is all None: {job.to_dict()}")
+        return JobStatus.started, "job is finishing, job.status is None"
+
+    logger.warning(f"cannot figure out info: job={job.to_dict()}")
+    return JobStatus.undefined, "inactive"

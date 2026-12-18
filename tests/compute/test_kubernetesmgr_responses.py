@@ -28,6 +28,14 @@ MOUNTS = {
     "outputdir_target": "/share/outgoing",
 }
 
+BACKOFF = "Job has reached the specified backoff limit"
+COMPLETED = "Reached expected number of succeeded pods"
+
+
+def condition(kind, message, status="True"):
+    """Return a Job's condition of the given type."""
+    return {"type": kind, "status": status, "message": message}
+
 
 def schedule(mgr):
     """Schedule the job jid-1 with a manager."""
@@ -160,6 +168,63 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         )
         self.assertEqual(info.status, JobStatus.finishedWithError)
         self.assertEqual(info.message, "Job has reached the specified backoff limit")
+
+    def test_ending_job(self):
+        """A job is started until its terminal condition: its container may still write.
+
+        The Job controller of Kubernetes 1.37 sent these statuses on kind, except the
+        last one, which its code allows.
+        """
+        failing = {"conditions": [condition("FailureTarget", BACKOFF)]}
+        succeeding = {"conditions": [condition("SuccessCriteriaMet", COMPLETED)]}
+        not_counted = {"uncountedTerminatedPods": {"failed": ["4c922f66"]}}
+        one_not_counted = {"uncountedTerminatedPods": {"succeeded": ["82a065b1"]}}
+        cases = {
+            "a pod is ending": (failing | {"terminating": 1, "failed": 1}, BACKOFF),
+            "one of two workers": (failing | {"terminating": 1, "failed": 2}, BACKOFF),
+            "it ended": (failing | {"terminating": 0, "failed": 1}, BACKOFF),
+            "not counted yet": (failing | not_counted, BACKOFF),
+            "all succeeded": (succeeding | {"terminating": 0}, COMPLETED),
+            "one not counted": (
+                succeeding | one_not_counted | {"succeeded": 1},
+                COMPLETED,
+            ),
+            "no condition": ({"terminating": 1, "failed": 1}, "its pods are ending"),
+        }
+        for name, (status, reason) in cases.items():
+            with self.subTest(name):
+                self.server.routes.clear()
+                info = self.info(status)
+                self.assertEqual(
+                    (info.status, info.message, info.timestamp),
+                    (JobStatus.started, f"finishing: {reason}", ""),
+                )
+
+    def test_a_terminal_condition_wins_in_any_order(self):
+        failed = [condition("FailureTarget", "interim"), condition("Failed", BACKOFF)]
+        complete = [
+            condition("SuccessCriteriaMet", COMPLETED),
+            condition("Complete", COMPLETED),
+        ]
+        completion = {"completionTime": "2026-12-15T10:02:00Z", "succeeded": 1}
+        cases = (
+            (failed, {"failed": 1}, JobStatus.finishedWithError, BACKOFF),
+            (complete, completion, JobStatus.finishedSuccessfully, "finished"),
+        )
+        for conditions, counts, expected, message in cases:
+            for ordered in (conditions, conditions[::-1]):
+                with self.subTest([c["type"] for c in ordered]):
+                    self.server.routes.clear()
+                    info = self.info({"conditions": ordered, **counts})
+                    self.assertEqual((info.status, info.message), (expected, message))
+
+    def test_a_condition_that_is_not_true_does_not_count(self):
+        for kind in ("Failed", "FailureTarget", "SuccessCriteriaMet"):
+            with self.subTest(kind):
+                self.server.routes.clear()
+                off = {"conditions": [condition(kind, "", status="False")], "failed": 1}
+                with self.assertLogs("pfcon.compute.kubernetesmgr", "WARNING"):
+                    self.assertEqual(self.info(off).status, JobStatus.undefined)
 
     def test_running_job(self):
         self.assertEqual(self.info({"active": 1}).status, JobStatus.started)

@@ -1822,17 +1822,8 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestKubernetesPvcSubPathE2E(TestCase):
-    """End-to-end regression tests for FNNDSC/pfcon#162.
-
-    They exercise the full path: REST POST -> resources.py -> base_resources.py ->
-    KubernetesManager.create_job. The V1Job submitted to the cluster must have
-    V1VolumeMount.sub_path = 'key-<jid>' on the output mount.
-
-    The unit tests in tests/compute/test_kubernetesmgr.py cover the manager alone, with
-    a hand-built mounts_dict. They miss a regression where the API layer does not fill
-    in outputdir_source.
-    """
+class KubernetesResourcesTestBase(TestCase):
+    """Base of the tests of the routes on a KubernetesManager with a mocked API."""
 
     def setUp(self):
         from datetime import datetime
@@ -1894,7 +1885,16 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         logging.disable(logging.NOTSET)
 
     def _finished_v1job(self, name):
-        """Build a real V1Job, finished successfully.
+        """Build a real V1Job, finished successfully."""
+        return self._v1job(name, succeeded=1, completion_time=self._datetime.now())
+
+    def _ending_v1job(self, name):
+        """Build a real V1Job whose pod was deleted, and whose container still runs."""
+        condition = self._k_client.V1JobCondition(type="FailureTarget", status="True")
+        return self._v1job(name, conditions=[condition], failed=1, terminating=1)
+
+    def _v1job(self, name, **status):
+        """Build a real V1Job with the given fields of its status.
 
         get_job_info() then reads its status with no further mocking.
         """
@@ -1912,10 +1912,7 @@ class TestKubernetesPvcSubPathE2E(TestCase):
                     ),
                 ),
             ),
-            status=self._k_client.V1JobStatus(
-                succeeded=1,
-                completion_time=self._datetime.now(),
-            ),
+            status=self._k_client.V1JobStatus(**status),
         )
 
     def _setup_batch_api(self, read_side_effect):
@@ -1953,6 +1950,24 @@ class TestKubernetesPvcSubPathE2E(TestCase):
             if m.mount_path == path:
                 return m
         return None
+
+    def _post(self, endpoint, data):
+        with self.app.test_request_context():
+            url = url_for(endpoint)
+        return self.client.post(url, data=data, headers=self.headers)
+
+
+class TestKubernetesPvcSubPathE2E(KubernetesResourcesTestBase):
+    """End-to-end regression tests for FNNDSC/pfcon#162.
+
+    They exercise the full path: REST POST -> resources.py -> base_resources.py ->
+    KubernetesManager.create_job. The V1Job submitted to the cluster must have
+    V1VolumeMount.sub_path = 'key-<jid>' on the output mount.
+
+    The unit tests in tests/compute/test_kubernetesmgr.py cover the manager alone, with
+    a hand-built mounts_dict. They miss a regression where the API layer does not fill
+    in outputdir_source.
+    """
 
     def test_copy_job_kubernetes_pvc_sub_path(self):
         """Fslink + kubernetes_pvc copy job: the output mount's sub_path is key-<jid>.
@@ -2109,6 +2124,50 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         out = self._mount_by_path(v1job, "/share/outgoing")
         self.assertIsNotNone(out)
         self.assertEqual(out.sub_path, "home/foo/feed/output")
+
+
+class TestKubernetesEndingJob(KubernetesResourcesTestBase):
+    """Tests of the routes while Kubernetes ends a job's pod (#185)."""
+
+    def test_a_job_posted_again_while_it_ends_is_not_replaced(self):
+        """A second container would write to the folder of the first one."""
+        batch_client = self._setup_batch_api([self._ending_v1job("k8s-end-1-copy")])
+        data = {
+            "jid": "k8s-end-1",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
+        }
+        response = self._post("api.copyjoblist", data)
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json["compute"]["status"], "started")
+        batch_client.delete_namespaced_job.assert_not_called()
+        batch_client.create_namespaced_job.assert_not_called()
+
+    def test_no_upload_or_delete_job_starts_while_the_plugin_job_ends(self):
+        """The plugin's container may still write to the job's folder."""
+        job_id = "k8s-end-2"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id))
+        not_found = self._ApiException(status=404, reason="Not Found")
+        plugin_job = self._ending_v1job(job_id)
+        cases = (
+            # the delete job's guard looks at the copy job first
+            ("api.deletejoblist", {}, [not_found, plugin_job]),
+            ("api.uploadjoblist", {"job_output_path": "foo/output"}, [plugin_job]),
+        )
+        for endpoint, data, jobs in cases:
+            with (
+                self.subTest(endpoint),
+                mock.patch.dict(self.app.config, {"STORAGE_ENV": "swift"}),
+            ):
+                batch_client = self._setup_batch_api(
+                    [*jobs, not_found, not_found, not_found]
+                )
+                response = self._post(endpoint, {"jid": job_id, **data})
+
+                self.assertEqual(response.status_code, 409, response.json)
+                self.assertIn("status: started", response.json["message"])
+                batch_client.create_namespaced_job.assert_not_called()
 
 
 class TestConfigValidation(TestCase):
