@@ -6,6 +6,7 @@ on an object store in memory. The integration suites run them as jobs.
 
 import json
 import os
+import tracemalloc
 from unittest import TestCase, mock
 
 import pytest
@@ -135,8 +136,9 @@ def test_an_object_storage_copy_fetches_the_input_and_makes_the_outgoing_folder(
 
     with mock.patch.object(cw, "object_storage_from_env", return_value=storage) as made:
         cw.do_copy(str(key_dir))
+        cw.do_copy(str(key_dir))  # tried again, it finds both folders there
 
-    made.assert_called_once_with(storage_env)
+    made.assert_called_with(storage_env)
     assert (key_dir / "incoming/a.txt").read_text() == "home/u/in/a.txt"
     assert (key_dir / "outgoing").is_dir()
 
@@ -165,6 +167,142 @@ def test_the_upload_worker_sends_the_output_to_the_storage_its_environment_sets(
 
     made.assert_called_once_with(storage_env)
     assert storage.manager.objects == {"home/u/out/a.txt": b"a"}
+
+
+@pytest.mark.parametrize("page_size", [1, 2, 10000])
+def test_a_delete_job_empties_the_key_dir_a_page_of_names_at_a_time(
+    tmp_path, page_size
+):
+    key_dir, kept = tmp_path / "key-jid-1", tmp_path / "kept"
+    kept.mkdir()
+    (kept / "f.txt").write_text("not the job's")
+    for step in ("job", "upload", "delete"):
+        write_params(key_dir, f"{step}_params.json", jid="jid-1")
+    (key_dir / cw.UNFINISHED).touch()  # its copy was cut short
+    for folder in ("incoming", "outgoing"):
+        for i in range(5):
+            (key_dir / folder / f"d{i}/sub").mkdir(parents=True)
+            (key_dir / folder / f"d{i}/sub/f.txt").write_text("f")
+            (key_dir / folder / f"{i}.txt").write_text("f")
+    # a plugin may write symbolic links, which go without what they point to
+    os.symlink(kept, key_dir / "outgoing/folder_link")
+    os.symlink(kept / "f.txt", key_dir / "outgoing/file_link")
+    os.symlink("nowhere", key_dir / "outgoing/dangling")
+
+    with mock.patch("pfcon.storage.plain_fs.PAGE_SIZE", page_size):
+        dw.do_delete(str(key_dir))
+
+    assert list(key_dir.iterdir()) == []
+    assert (kept / "f.txt").read_text() == "not the job's"
+
+
+def test_a_delete_job_fails_on_a_file_that_it_cannot_remove(tmp_path):
+    # the job's data would pass for deleted
+    key_dir = tmp_path / "key-jid-1"
+    write_params(key_dir, "delete_params.json", jid="jid-1")
+    (key_dir / "incoming").mkdir()  # alone: an fslink job has no outgoing folder
+    (key_dir / "incoming/a.txt").write_text("a")
+
+    refused = PermissionError(13, "Permission denied")
+    with mock.patch("os.unlink", side_effect=refused), pytest.raises(PermissionError):
+        dw.do_delete(str(key_dir))
+
+    dw.do_delete(str(key_dir))  # tried again, it ends what the first try left
+    assert list(key_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "operation", [cw.do_copy, dw.do_delete], ids=["copy", "delete"]
+)
+def test_the_memory_of_a_removal_does_not_grow_with_the_number_of_files(
+    tmp_path, operation
+):
+    # a delete job empties the key dir, and a copy the one before it, if cut short
+    key_dir, peaks = tmp_path / "key-jid-1", []
+    params = {"storage_env": "fslink", "input_dirs": [], "output_dir": "home/u/out"}
+    with mock.patch("pfcon.storage.plain_fs.PAGE_SIZE", 100):
+        for count in (500, 5000):
+            for name in ("job_params.json", "delete_params.json"):
+                write_params(key_dir, name, jid="jid-1", **params)
+            (key_dir / cw.UNFINISHED).touch()
+            (key_dir / "incoming").mkdir(exist_ok=True)
+            for i in range(count):
+                (key_dir / "incoming" / f"{'long' * 30}{i:06}").touch()
+            tracemalloc.start()
+            try:
+                operation(str(key_dir))
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+            assert not list(key_dir.glob("incoming/*"))
+
+    assert peaks[1] < peaks[0] + 2**18  # holding the 4,500 paths takes 1 MiB or more
+
+
+@pytest.fixture
+def linked_copy(tmp_path):
+    """Return the key dir of an fslink copy job whose input links two files."""
+    storebase, key_dir = tmp_path / "storeBase", tmp_path / "key-jid-1"
+    (storebase / "home/u/x").mkdir(parents=True)
+    (storebase / "home/u/x/1.dcm").write_text("1")
+    (storebase / "home/u/x/2.dcm").write_text("2")
+    (storebase / "home/u/in").mkdir()
+    (storebase / "home/u/in/x.chrislink").write_text("home/u/x")
+    write_params(
+        key_dir,
+        "job_params.json",
+        jid="jid-1",
+        storage_env="fslink",
+        input_dirs=["home/u/in"],
+        output_dir="home/u/out",
+    )
+    with mock.patch.object(cw, "STOREBASE", str(storebase)):
+        yield key_dir
+
+
+@pytest.mark.parametrize(
+    "end", [KeyboardInterrupt, RuntimeError], ids=["killed", "failed"]
+)
+def test_a_copy_cut_short_is_started_again_from_an_empty_folder(linked_copy, end):
+    link, linked = os.link, []
+
+    def cut_short(src, dst):
+        if linked:
+            raise end
+        linked.append(dst)
+        link(src, dst)
+
+    with mock.patch("os.link", cut_short), pytest.raises(end):
+        cw.do_copy(str(linked_copy))
+    assert len(linked) == 1  # of the two files: a half-made copy of the linked folder
+    incoming = linked_copy / "incoming"
+    (incoming / "gone.txt").write_text("no longer in the input")
+
+    cw.do_copy(str(linked_copy))
+
+    staged = sorted(p.relative_to(incoming) for p in incoming.rglob("*") if p.is_file())
+    assert [str(p) for p in staged] == ["home_u_x/1.dcm", "home_u_x/2.dcm"]
+
+
+def test_a_copy_killed_once_it_had_removed_the_folder_is_started_again(linked_copy):
+    (linked_copy / cw.UNFINISHED).touch()
+    assert not (linked_copy / "incoming").exists()
+
+    cw.do_copy(str(linked_copy))
+
+    assert (linked_copy / "incoming/home_u_x/2.dcm").exists()
+
+
+def test_a_finished_copy_is_not_emptied_by_another_one(linked_copy):
+    # a plugin may be reading it
+    cw.do_copy(str(linked_copy))
+    assert not (linked_copy / cw.UNFINISHED).exists()
+    read_by_a_plugin = linked_copy / "incoming/read_by_a_plugin"
+    read_by_a_plugin.write_text("")
+
+    cw.do_copy(str(linked_copy))
+
+    assert read_by_a_plugin.exists()
 
 
 def in_memory(storage_env, *paths):
