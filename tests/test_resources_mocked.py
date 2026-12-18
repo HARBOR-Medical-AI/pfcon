@@ -15,6 +15,7 @@ Tests cover:
 - DeleteJob GET/DELETE: returns/removes delete container
 - No-op behavior for storage modes that don't need copy/upload
 - End-to-end kubernetes_pvc volume mount sub_path (regression #162)
+- The routes while Kubernetes ends a job's pod, and the jobs that it starts again (#185)
 - CONTAINER_ENV <-> COMPUTE_VOLUME_TYPE config validation
 """
 
@@ -1818,12 +1819,12 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
 
 
 # ---------------------------------------------------------------------------
-# End-to-end kubernetes_pvc volume mount tests
+# Tests of the routes on a KubernetesManager
 # ---------------------------------------------------------------------------
 
 
 class KubernetesResourcesTestBase(TestCase):
-    """Base of the tests of the routes on a KubernetesManager with a mocked API."""
+    """Base class for tests of the routes on Kubernetes, with a mocked API client."""
 
     def setUp(self):
         from datetime import datetime
@@ -1886,15 +1887,16 @@ class KubernetesResourcesTestBase(TestCase):
 
     def _finished_v1job(self, name):
         """Build a real V1Job, finished successfully."""
-        return self._v1job(name, succeeded=1, completion_time=self._datetime.now())
+        return self._v1job(
+            name, "Complete", succeeded=1, completion_time=self._datetime.now()
+        )
 
     def _ending_v1job(self, name):
         """Build a real V1Job whose pod was deleted, and whose container still runs."""
-        condition = self._k_client.V1JobCondition(type="FailureTarget", status="True")
-        return self._v1job(name, conditions=[condition], failed=1, terminating=1)
+        return self._v1job(name, "FailureTarget", failed=1, terminating=1)
 
-    def _v1job(self, name, **status):
-        """Build a real V1Job with the given fields of its status.
+    def _v1job(self, name, condition, **status):
+        """Build a real V1Job with a condition and the given fields of its status.
 
         get_job_info() then reads its status with no further mocking.
         """
@@ -1912,7 +1914,12 @@ class KubernetesResourcesTestBase(TestCase):
                     ),
                 ),
             ),
-            status=self._k_client.V1JobStatus(**status),
+            status=self._k_client.V1JobStatus(
+                conditions=[
+                    self._k_client.V1JobCondition(type=condition, status="True")
+                ],
+                **status,
+            ),
         )
 
     def _setup_batch_api(self, read_side_effect):
@@ -1941,6 +1948,17 @@ class KubernetesResourcesTestBase(TestCase):
         self._mock_core_api.return_value = core_client
 
         return batch_client
+
+    def _cluster_with(self, *jobs):
+        """Make the API server hold these jobs alone, each under its own name."""
+        by_name = {job.metadata.name: job for job in jobs}
+
+        def read(name, namespace):
+            if name not in by_name:
+                raise self._ApiException(status=404, reason="Not Found")
+            return by_name[name]
+
+        return self._setup_batch_api(read)
 
     def _captured_v1job(self, batch_client):
         return batch_client.create_namespaced_job.call_args.kwargs["body"]
@@ -2131,7 +2149,7 @@ class TestKubernetesEndingJob(KubernetesResourcesTestBase):
 
     def test_a_job_posted_again_while_it_ends_is_not_replaced(self):
         """A second container would write to the folder of the first one."""
-        batch_client = self._setup_batch_api([self._ending_v1job("k8s-end-1-copy")])
+        batch_client = self._cluster_with(self._ending_v1job("k8s-end-1-copy"))
         data = {
             "jid": "k8s-end-1",
             "input_dirs": ["home/foo/feed/input"],
@@ -2148,26 +2166,90 @@ class TestKubernetesEndingJob(KubernetesResourcesTestBase):
         """The plugin's container may still write to the job's folder."""
         job_id = "k8s-end-2"
         os.makedirs(os.path.join(self.tmpdir, "key-" + job_id))
-        not_found = self._ApiException(status=404, reason="Not Found")
-        plugin_job = self._ending_v1job(job_id)
         cases = (
-            # the delete job's guard looks at the copy job first
-            ("api.deletejoblist", {}, [not_found, plugin_job]),
-            ("api.uploadjoblist", {"job_output_path": "foo/output"}, [plugin_job]),
+            ("api.deletejoblist", {}),
+            ("api.uploadjoblist", {"job_output_path": "foo/output"}),
         )
-        for endpoint, data, jobs in cases:
+        for endpoint, data in cases:
             with (
                 self.subTest(endpoint),
                 mock.patch.dict(self.app.config, {"STORAGE_ENV": "swift"}),
             ):
-                batch_client = self._setup_batch_api(
-                    [*jobs, not_found, not_found, not_found]
-                )
+                batch_client = self._cluster_with(self._ending_v1job(job_id))
                 response = self._post(endpoint, {"jid": job_id, **data})
 
                 self.assertEqual(response.status_code, 409, response.json)
+                self.assertIn("plugin job", response.json["message"].lower())
                 self.assertIn("status: started", response.json["message"])
                 batch_client.create_namespaced_job.assert_not_called()
+
+
+class TestKubernetesEvictedJob(KubernetesResourcesTestBase):
+    """Tests of which jobs Kubernetes starts again when it evicts their pod (#185)."""
+
+    def _spec_of(self, endpoint, data, *jobs):
+        """Post a job on a cluster with these jobs, and return the spec of its V1Job."""
+        batch_client = self._cluster_with(*jobs)
+        response = self._post(endpoint, data)
+        self.assertEqual(response.status_code, 201, response.json)
+        return self._captured_v1job(batch_client).spec
+
+    def test_copy_upload_and_delete_jobs_are_started_again(self):
+        """Their workers can start from the beginning at any time."""
+        job_id = "k8s-evict-1"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id))
+        plugin_job = self._finished_v1job(job_id)
+        folders = {"input_dirs": ["home/foo/in"], "output_dir": "home/foo/out"}
+        cases = (
+            ("api.copyjoblist", folders, []),
+            ("api.uploadjoblist", {"job_output_path": "home/foo/out"}, [plugin_job]),
+            ("api.deletejoblist", {}, [plugin_job]),
+        )
+        for endpoint, data, jobs in cases:
+            with (
+                self.subTest(endpoint),
+                mock.patch.dict(
+                    self.app.config,
+                    {
+                        "STORAGE_ENV": "swift",
+                        "SWIFT_CONNECTION_PARAMS": {
+                            "user": "",
+                            "key": "",
+                            "authurl": "",
+                        },
+                        "SWIFT_CONTAINER_NAME": "users",
+                    },
+                ),
+            ):
+                spec = self._spec_of(endpoint, {"jid": job_id, **data}, *jobs)
+                (rule,) = spec.pod_failure_policy.rules
+                (evicted,) = rule.on_pod_conditions
+                self.assertEqual(
+                    (rule.action, evicted.type, evicted.status),
+                    ("Ignore", "DisruptionTarget", "True"),
+                )
+                (container,) = spec.template.spec.containers
+                self.assertEqual(container.security_context.run_as_user, os.getuid())
+
+    def test_a_plugin_job_is_not(self):
+        """A plugin may not be one that can run twice on the same output folder."""
+        data = {
+            "jid": "k8s-evict-2",
+            "entrypoint": ["python3"],
+            "args": ["x"],
+            "auid": "cube",
+            "number_of_workers": "1",
+            "cpu_limit": "1000",
+            "memory_limit": "200",
+            "gpu_limit": "0",
+            "image": "fnndsc/pl-simplefsapp",
+            "type": "fs",
+            "input_dirs": ["home/foo/in"],
+            "output_dir": "home/foo/out",
+        }
+        copy_job = self._finished_v1job("k8s-evict-2-copy")
+        spec = self._spec_of("api.pluginjoblist", data, copy_job)
+        self.assertIsNone(spec.pod_failure_policy)
 
 
 class TestConfigValidation(TestCase):

@@ -7,10 +7,12 @@ are written by hand, in the API server's JSON shape.
 
 import io
 import json
+import socket
 import unittest
 from unittest import mock
 
 import urllib3
+from kubernetes import client as k_client
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
 
@@ -37,10 +39,10 @@ def condition(kind, message, status="True"):
     return {"type": kind, "status": status, "message": message}
 
 
-def schedule(mgr):
+def schedule(mgr, env=()):
     """Schedule the job jid-1 with a manager."""
     return mgr.schedule_job(
-        "img", ["python", "x"], "jid-1", RESOURCES, [], None, None, MOUNTS
+        "img", ["python", "x"], "jid-1", RESOURCES, list(env), None, None, MOUNTS
     )
 
 
@@ -93,14 +95,19 @@ def pod(phase, state):
 
 
 class FakeApiServer:
-    """Answer the client's HTTP requests from routes of a method and a path fragment."""
+    """Answer the client's HTTP requests from routes of a method and a path fragment.
+
+    A route whose body is None answers with the body of the request.
+    """
 
     def __init__(self):
         self.routes = []
         self.requests = []
 
     def route(self, method, fragment, status, body, content_type="application/json"):
-        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        data = body
+        if not isinstance(body, bytes | None):
+            data = json.dumps(body).encode()
         self.routes.append((method, fragment, status, data, content_type))
 
     def urlopen(self, method, url, body=None, headers=None, **kwargs):
@@ -108,7 +115,7 @@ class FakeApiServer:
         for route_method, fragment, status, data, content_type in self.routes:
             if route_method == method and fragment in url:
                 return urllib3.HTTPResponse(
-                    body=io.BytesIO(data),
+                    body=io.BytesIO(body.encode() if data is None else data),
                     status=status,
                     headers={"Content-Type": content_type},
                     preload_content=kwargs.get("preload_content", True),
@@ -135,6 +142,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
             return KubernetesManager(config)
 
     def info(self, status):
+        """Return what the manager answers for the job jid-1 with this status alone."""
+        self.server.routes.clear()
         self.server.route("GET", JOB_PATH, 200, job(status))
         return self.mgr.get_job_info(self.mgr.get_job("jid-1"))
 
@@ -172,33 +181,58 @@ class TestKubernetesManagerResponses(unittest.TestCase):
     def test_ending_job(self):
         """A job is started until its terminal condition: its container may still write.
 
-        The Job controller of Kubernetes 1.37 sent these statuses on kind, except the
-        last one, which its code allows.
+        These are statuses that the Job controller of Kubernetes 1.37 sent on kind,
+        without their timestamps and their count of ready pods.
         """
         failing = {"conditions": [condition("FailureTarget", BACKOFF)]}
         succeeding = {"conditions": [condition("SuccessCriteriaMet", COMPLETED)]}
-        not_counted = {"uncountedTerminatedPods": {"failed": ["4c922f66"]}}
-        one_not_counted = {"uncountedTerminatedPods": {"succeeded": ["82a065b1"]}}
+        failed_pod = {"uncountedTerminatedPods": {"failed": ["4c922f66"]}}
+        succeeded_pod = {"uncountedTerminatedPods": {"succeeded": ["82a065b1"]}}
         cases = {
             "a pod is ending": (failing | {"terminating": 1, "failed": 1}, BACKOFF),
             "one of two workers": (failing | {"terminating": 1, "failed": 2}, BACKOFF),
-            "it ended": (failing | {"terminating": 0, "failed": 1}, BACKOFF),
-            "not counted yet": (failing | not_counted, BACKOFF),
-            "all succeeded": (succeeding | {"terminating": 0}, COMPLETED),
-            "one not counted": (
-                succeeding | one_not_counted | {"succeeded": 1},
+            "its pod has ended": (failing | {"terminating": 0, "failed": 1}, BACKOFF),
+            "failed, not counted yet": (
+                failing | failed_pod | {"terminating": 1},
+                BACKOFF,
+            ),
+            "succeeded, not counted yet": (
+                succeeding | succeeded_pod | {"terminating": 0},
                 COMPLETED,
             ),
-            "no condition": ({"terminating": 1, "failed": 1}, "its pods are ending"),
+            "one of two counted": (
+                succeeding | succeeded_pod | {"terminating": 0, "succeeded": 1},
+                COMPLETED,
+            ),
         }
         for name, (status, reason) in cases.items():
             with self.subTest(name):
-                self.server.routes.clear()
                 info = self.info(status)
                 self.assertEqual(
                     (info.status, info.message, info.timestamp),
                     (JobStatus.started, f"finishing: {reason}", ""),
                 )
+
+    def test_job_that_waits_for_its_pods(self):
+        """A job without a running pod or a condition is started, never undefined."""
+        cases = {
+            "just created": {},
+            "no status": None,
+            "a quota refuses its second worker": {"succeeded": 1, "terminating": 0},
+            "its evicted pod is ending": {"terminating": 1},
+            "a pod is ending, no condition yet": {"terminating": 1, "failed": 1},
+        }
+        for name, status in cases.items():
+            with self.subTest(name):
+                info = self.info(status)
+                self.assertEqual(
+                    (info.status, info.message),
+                    (JobStatus.started, "waiting for its pods to start or end"),
+                )
+
+    def test_interim_condition_without_a_message(self):
+        info = self.info({"conditions": [{"type": "FailureTarget", "status": "True"}]})
+        self.assertEqual(info.message, "finishing: FailureTarget")
 
     def test_a_terminal_condition_wins_in_any_order(self):
         failed = [condition("FailureTarget", "interim"), condition("Failed", BACKOFF)]
@@ -214,26 +248,37 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         for conditions, counts, expected, message in cases:
             for ordered in (conditions, conditions[::-1]):
                 with self.subTest([c["type"] for c in ordered]):
-                    self.server.routes.clear()
                     info = self.info({"conditions": ordered, **counts})
                     self.assertEqual((info.status, info.message), (expected, message))
 
+    def test_failed_job_whose_pod_is_ending(self):
+        """Before 1.31, Kubernetes sends Failed first: such a job has still failed."""
+        failed = {"conditions": [condition("Failed", BACKOFF)]}
+        info = self.info(failed | {"terminating": 1, "failed": 1})
+        self.assertEqual(info.status, JobStatus.finishedWithError)
+
     def test_a_condition_that_is_not_true_does_not_count(self):
-        for kind in ("Failed", "FailureTarget", "SuccessCriteriaMet"):
+        for kind in ("Failed", "Complete", "FailureTarget", "SuccessCriteriaMet"):
             with self.subTest(kind):
-                self.server.routes.clear()
-                off = {"conditions": [condition(kind, "", status="False")], "failed": 1}
-                with self.assertLogs("pfcon.compute.kubernetesmgr", "WARNING"):
-                    self.assertEqual(self.info(off).status, JobStatus.undefined)
+                info = self.info({"conditions": [condition(kind, "", status="False")]})
+                self.assertEqual(
+                    (info.status, info.message),
+                    (JobStatus.started, "waiting for its pods to start or end"),
+                )
+
+    def test_the_environment_of_a_job_is_not_logged(self):
+        """It holds the user's CUBE token, and the key of Swift or S3."""
+        self.server.route("POST", "/namespaces/default/jobs", 201, None)
+        env = ["CHRIS_USER_TOKEN=secret"]
+        with self.assertNoLogs("pfcon", "DEBUG"):
+            created = schedule(self.mgr, env)
+            self.mgr.get_job_info(created)
+        sent = created.spec.template.spec.containers[0].env[0]
+        self.assertEqual((sent.name, sent.value), ("CHRIS_USER_TOKEN", "secret"))
 
     def test_running_job(self):
-        self.assertEqual(self.info({"active": 1}).status, JobStatus.started)
-
-    def test_job_with_an_empty_status(self):
-        self.assertEqual(self.info({}).status, JobStatus.started)
-
-    def test_job_without_a_status(self):
-        self.assertEqual(self.info(None).status, JobStatus.started)
+        info = self.info({"active": 1})
+        self.assertEqual((info.status, info.message), (JobStatus.started, "running"))
 
     def test_failed_job_without_a_message(self):
         failed = {"conditions": [{"type": "Failed", "status": "True"}], "failed": 1}
@@ -363,6 +408,30 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         method, _, body = self.server.requests[-1]
         self.assertEqual(method, "DELETE")
         self.assertEqual(json.loads(body)["propagationPolicy"], "Background")
+
+
+class TestPodLogOfANodeThatIsDown(unittest.TestCase):
+    """The API server reads a pod's log from its node, which may not answer."""
+
+    def test_the_log_is_asked_for_once_and_not_waited_for(self):
+        """By default, the client would ask four times, and wait four times as long."""
+        silent = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        silent.settimeout(0)
+        config = k_client.Configuration()
+        config.host = "http://127.0.0.1:%d" % silent.getsockname()[1]
+        with (
+            mock.patch.object(k_client.Configuration, "_default", config),
+            mock.patch("pfcon.compute.kubernetesmgr.LOG_TIMEOUT", 0.2),
+            self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"),
+        ):
+            mgr = TestKubernetesManagerResponses.manager({"VOLUME_NAME": "pvc"})
+            log = mgr.get_pod_log("jid-1-abcde", 10)
+
+        self.assertEqual(log, "Error: check pfcon logs.")
+        silent.accept()[0].close()
+        with self.assertRaises(BlockingIOError):  # no second connection
+            silent.accept()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,11 @@ class ManagerException(Exception):
 
 
 class JobStatus(Enum):
+    """The status of a job. Once it is finished, no container of it writes any more.
+
+    Kubernetes before 1.31 is the exception: a failed job's pod may still be ending.
+    """
+
     notStarted = "notStarted"
     started = "started"
     finishedSuccessfully = "finishedSuccessfully"
@@ -140,6 +145,7 @@ class AbstractManager(ABC, Generic[J]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
+        restart_evicted: bool = False,
     ) -> J:
         """Schedule a new job and return the job object.
 
@@ -147,6 +153,9 @@ class AbstractManager(ABC, Generic[J]):
                          its first request can reach the services on them. Docker and
                          Podman use them. Kubernetes pods share the cluster's network.
                          Swarm, which is unsupported, ignores them.
+        :param restart_evicted: whether a pod that Kubernetes evicts is replaced once it
+                                has ended. The job must be able to start again from its
+                                beginning. The other backends evict nothing.
         """
         ...
 

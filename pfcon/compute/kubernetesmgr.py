@@ -13,8 +13,8 @@ from kubernetes import config as k_config
 from kubernetes.client import V1Pod, V1PodList
 from kubernetes.client.exceptions import ApiException
 from kubernetes.client.models.v1_job import V1Job
-from kubernetes.client.models.v1_job_status import V1JobStatus
 from kubernetes.client.models.v1_local_object_reference import V1LocalObjectReference
+from urllib3.exceptions import HTTPError
 
 from .abstractmgr import (
     AbstractManager,
@@ -30,6 +30,24 @@ from .abstractmgr import (
 
 
 logger = logging.getLogger(__name__)
+
+#: how many seconds to wait for a pod's log, which the API server reads from its node
+LOG_TIMEOUT = 5
+
+#: a pod that Kubernetes evicts is no failure of its job: once it has ended, another one
+#: replaces it
+IGNORE_EVICTIONS = k_client.V1PodFailurePolicy(
+    rules=[
+        k_client.V1PodFailurePolicyRule(
+            action="Ignore",
+            on_pod_conditions=[
+                k_client.V1PodFailurePolicyOnPodConditionsPattern(
+                    type="DisruptionTarget", status="True"
+                )
+            ],
+        )
+    ]
+)
 
 
 def str_to_v1_local_object_reference(image_pull_secret: str) -> V1LocalObjectReference:
@@ -55,6 +73,12 @@ class KubernetesManager(AbstractManager[V1Job]):
         self.kube_client = k_client.CoreV1Api()
         self.kube_v1_batch_client = k_client.BatchV1Api()
 
+        # A node that is down sends no log, and a status request waits for the log. So
+        # this client asks once: by default, a client asks four times.
+        once = k_client.Configuration.get_default_copy()
+        once.retries = 0
+        self.kube_log_client = k_client.CoreV1Api(k_client.ApiClient(once))
+
     @override
     def schedule_job(
         self,
@@ -68,6 +92,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
+        restart_evicted: bool = False,
     ) -> V1Job:
         """Schedule a new job and return the job object.
 
@@ -83,6 +108,7 @@ class KubernetesManager(AbstractManager[V1Job]):
             gid,
             mounts_dict,
             extra_labels=extra_labels,
+            restart_evicted=restart_evicted,
         )
         job = self.submit_job(job_instance)
         return job
@@ -167,6 +193,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         gid: int | None,
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
+        restart_evicted: bool = False,
     ) -> V1Job:
         """Create and return a new job instance.
 
@@ -294,6 +321,7 @@ class KubernetesManager(AbstractManager[V1Job]):
             parallelism=number_of_workers,
             completions=number_of_workers,
             backoff_limit=0,
+            pod_failure_policy=IGNORE_EVICTIONS if restart_evicted else None,
             ttl_seconds_after_finished=86400,  # 24h
             active_deadline_seconds=604800,  # 1 week
             template=template,
@@ -325,17 +353,24 @@ class KubernetesManager(AbstractManager[V1Job]):
         return pods
 
     def get_pod_log(self, pod_name: str, tail: int) -> str:
+        error: Exception
         try:
-            log: str = self.kube_client.read_namespaced_pod_log(
-                name=pod_name, namespace=self.job_namespace, tail_lines=tail
+            log: str = self.kube_log_client.read_namespaced_pod_log(
+                name=pod_name,
+                namespace=self.job_namespace,
+                tail_lines=tail,
+                _request_timeout=LOG_TIMEOUT,
             )
+            return log
         except ApiException as e:
             message = self.__container_creating_message(e)
             if message is not None:
                 return message
-            log = "Error: check pfcon logs."
-            logger.error('Exception getting logs for pod="%s": %s', pod_name, str(e))
-        return log
+            error = e
+        except HTTPError as e:  # no answer in time
+            error = e
+        logger.error('Exception getting logs for pod="%s": %s', pod_name, error)
+        return "Error: check pfcon logs."
 
     @staticmethod
     def __container_creating_message(e: ApiException) -> str | None:
@@ -355,30 +390,23 @@ class KubernetesManager(AbstractManager[V1Job]):
 
 
 def _get_status_from(job: V1Job) -> tuple[JobStatus, str]:
-    """Return a job's status, with the message that explains it."""
-    # a job without a status reads as one whose fields are all None
-    status = job.status or V1JobStatus()
-    conditions = {c.type: c for c in status.conditions or [] if c.status == "True"}
+    """Return a job's status, with the message that explains it.
+
+    A job is started until Kubernetes gives it a terminal condition. Before that, one of
+    its containers may still run, or Kubernetes may still start one.
+    """
+    found = job.status.conditions if job.status else None
+    conditions = {c.type: c for c in found or [] if c.status == "True"}
 
     if failed := conditions.get("Failed"):
         return JobStatus.finishedWithError, failed.message or ""
-    if status.completion_time and status.succeeded:
+    if "Complete" in conditions:
         return JobStatus.finishedSuccessfully, "finished"
-    if status.active:
+    if job.status and job.status.active:
         return JobStatus.started, "running"
 
-    # Kubernetes 1.31 and later announce a job's end before its pods have ended. Until
-    # the terminal condition, a container may still write the job's output.
-    ending = conditions.get("FailureTarget") or conditions.get("SuccessCriteriaMet")
-    if ending or status.terminating:
-        reason = ending.message if ending else None
-        return JobStatus.started, f"finishing: {reason or 'its pods are ending'}"
-
-    if status.active is None and status.failed is None and status.succeeded is None:
-        # all None: polled while the pod finishes up, or a strange bug, see
-        # https://github.com/FNNDSC/pman/issues/225
-        logger.warning(f"job status is all None: {job.to_dict()}")
-        return JobStatus.started, "job is finishing, job.status is None"
-
-    logger.warning(f"cannot figure out info: job={job.to_dict()}")
-    return JobStatus.undefined, "inactive"
+    # Kubernetes 1.31 and later set one of these conditions, then end the job's pods
+    interim = conditions.get("FailureTarget") or conditions.get("SuccessCriteriaMet")
+    if interim:
+        return JobStatus.started, f"finishing: {interim.message or interim.type}"
+    return JobStatus.started, "waiting for its pods to start or end"

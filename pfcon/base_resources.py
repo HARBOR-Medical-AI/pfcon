@@ -151,14 +151,15 @@ class BaseJobList(Resource):
         env_vars,
         mounts_dict,
         jid_for_response=None,
-        pfcon_user=False,
+        op_job=False,
         job_type=None,
         networks=None,
     ):
         """Schedule a container on the cluster and return the standard response.
 
-        With pfcon_user, the container runs as pfcon's own uid and gid. The delete
-        worker then has the filesystem permissions of the process that created the data.
+        An op_job is one of pfcon's copy, upload and delete jobs. It runs as pfcon's own
+        uid and gid, and so has the permissions of the process that created the data. It
+        can also start again from its beginning, so that an eviction does not fail it.
 
         The container joins the given networks before it starts.
         """
@@ -168,7 +169,7 @@ class BaseJobList(Resource):
 
         uid: int | None
         gid: int | None
-        if pfcon_user:
+        if op_job:
             uid = os.getuid()
             gid = os.getgid()
         else:
@@ -192,6 +193,7 @@ class BaseJobList(Resource):
                 mounts_dict,
                 extra_labels=extra_labels,
                 networks=networks,
+                restart_evicted=op_job,
             )
         except ManagerException as e:
             logger.error(

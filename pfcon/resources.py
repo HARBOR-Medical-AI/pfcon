@@ -268,7 +268,7 @@ class CopyJobList(BaseJobList):
             copy_env,
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="copy",
             networks=self._storage_service_networks(),
         )
@@ -705,7 +705,7 @@ class UploadJobList(BaseJobList):
             upload_env,
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="upload",
             networks=self._storage_service_networks(),
         )
@@ -817,7 +817,7 @@ class DeleteJobList(BaseJobList):
             [],
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="delete",
         )
 

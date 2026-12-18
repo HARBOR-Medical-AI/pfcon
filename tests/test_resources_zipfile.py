@@ -34,9 +34,7 @@ from plugin_limits import TINY_PLUGIN
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
 pytestmark = pytest.mark.integration
 
-# Not "undefined": pfcon reports it while Kubernetes 1.31 and later finish a job,
-# between its SuccessCriteriaMet or FailureTarget condition and its Complete or Failed
-# one.
+# "undefined" is not final either: pfcon gives it when it cannot tell the status
 FINAL_STATUSES = ("finishedSuccessfully", "finishedWithError")
 
 
