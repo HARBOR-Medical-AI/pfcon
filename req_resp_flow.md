@@ -50,9 +50,9 @@ jid=<job_id>
 &input_dirs=<swift_or_fs_path_1>
 &input_dirs=<swift_or_fs_path_2>   (optional, repeatable)
 &output_dir=<output_path>
-&cpu_limit=1000                     (optional, default 1000)
-&memory_limit=200                   (optional, default 200)
 ```
+
+The copy job runs with pfcon's own resources, `OP_JOB_CPU_LIMIT` and `OP_JOB_MEMORY_LIMIT`, not the plugin's: so do the upload and delete jobs. A `cpu_limit` or `memory_limit` sent with them is ignored.
 
 - `input_dirs`: one or more paths relative to the storeBase root (e.g. `home/alice/feed_42/pl-dircopy_85/data`)
 - `output_dir`: path where the client expects output to land (e.g. `home/alice/feed_42/pl-simplefsapp_86/data`)

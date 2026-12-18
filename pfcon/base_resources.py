@@ -17,6 +17,7 @@ from .compute.abstractmgr import (
     ManagerException,
     JobStatus,
     MountsDict,
+    ResourcesDict,
 )
 from .compute.container_user import ContainerUser
 from .compute.dockermgr import DockerManager
@@ -223,6 +224,16 @@ class BaseJobList(Resource):
         if self.storage_env in ("swift", "s3") and self.container_env == "docker":
             return get_pfcon_networks(app.config["PFCON_SELECTOR"])
         return None
+
+    def _op_job_resources(self) -> ResourcesDict:
+        """Return the resources of a copy, upload or delete job, which are pfcon's."""
+        # not the plugin's, which a client sends: an op job needs little (#173)
+        return {
+            "number_of_workers": 1,
+            "cpu_limit": app.config["OP_JOB_CPU_LIMIT"],
+            "memory_limit": app.config["OP_JOB_MEMORY_LIMIT"],
+            "gpu_limit": 0,
+        }
 
     def _get_op_image(self):
         """Get the PFCON_OP_IMAGE, aborting with 500 if not configured."""

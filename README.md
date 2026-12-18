@@ -321,6 +321,8 @@ node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 | `JOB_LABELS` | CSV list of `key=value` pairs, labels to apply to job containers |
 | `JOB_LOGS_TAIL` | (int) the number of lines of a job's logs that pfcon returns (default: 1000) |
 | `IGNORE_LIMITS` | if set to `yes`, set no resource limits on job containers |
+| `OP_JOB_CPU_LIMIT` | the CPU of each copy, upload and delete job, in millicores (default: 1000), whatever the plugin's |
+| `OP_JOB_MEMORY_LIMIT` | the memory of each copy, upload and delete job, in mebibytes (default: 512), whatever the plugin's. Kubernetes kills a job that goes over it: raise it for inputs of millions of files |
 | `REMOVE_JOBS` | if set to `no`, pfcon does not delete jobs (for debugging) |
 
 `COMPUTE_VOLUME_TYPE` must suit `CONTAINER_ENV`, or pfcon refuses to start: `docker` takes

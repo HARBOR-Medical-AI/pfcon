@@ -164,33 +164,15 @@ parser_copy.add_argument(
 parser_copy.add_argument(
     "output_dir", dest="output_dir", required=True, location="form"
 )
-parser_copy.add_argument(
-    "cpu_limit", dest="cpu_limit", type=int, location="form", default=1000
-)
-parser_copy.add_argument(
-    "memory_limit", dest="memory_limit", type=int, location="form", default=300
-)
 
 parser_upload = reqparse.RequestParser(bundle_errors=True)
 parser_upload.add_argument("jid", dest="jid", required=True, location="form")
 parser_upload.add_argument(
     "job_output_path", dest="job_output_path", required=True, location="form"
 )
-parser_upload.add_argument(
-    "cpu_limit", dest="cpu_limit", type=int, location="form", default=1000
-)
-parser_upload.add_argument(
-    "memory_limit", dest="memory_limit", type=int, location="form", default=300
-)
 
 parser_delete = reqparse.RequestParser(bundle_errors=True)
 parser_delete.add_argument("jid", dest="jid", required=True, location="form")
-parser_delete.add_argument(
-    "cpu_limit", dest="cpu_limit", type=int, location="form", default=1000
-)
-parser_delete.add_argument(
-    "memory_limit", dest="memory_limit", type=int, location="form", default=300
-)
 
 
 # ---------------------------------------------------------------------------
@@ -258,12 +240,7 @@ class CopyJobList(BaseJobList):
             self.str_app_container_outputdir,
         ]
 
-        resources_dict = {
-            "number_of_workers": 1,
-            "cpu_limit": args.cpu_limit,
-            "memory_limit": args.memory_limit,
-            "gpu_limit": 0,
-        }
+        resources_dict = self._op_job_resources()
 
         # For fslink: inputdir -> storebase root (read-only shared filesystem)
         # For swift/s3: no input mount needed (copy worker reads from network)
@@ -711,12 +688,7 @@ class UploadJobList(BaseJobList):
         op_image = self._get_op_image()
         upload_cmd = ["python", "-m", "pfcon.upload_worker", "/share/outgoing"]
 
-        resources_dict = {
-            "number_of_workers": 1,
-            "cpu_limit": args.cpu_limit,
-            "memory_limit": args.memory_limit,
-            "gpu_limit": 0,
-        }
+        resources_dict = self._op_job_resources()
 
         mounts_dict = self._build_key_mounts(job_id)
         mounts_dict["inputdir_source"] = None  # upload worker needs no input mount
@@ -832,12 +804,7 @@ class DeleteJobList(BaseJobList):
             self.str_app_container_outputdir,
         ]
 
-        resources_dict = {
-            "number_of_workers": 1,
-            "cpu_limit": args.cpu_limit,
-            "memory_limit": args.memory_limit,
-            "gpu_limit": 0,
-        }
+        resources_dict = self._op_job_resources()
 
         mounts_dict = self._build_key_mounts(job_id)
         mounts_dict["inputdir_source"] = None  # delete worker needs no input mount
