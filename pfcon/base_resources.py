@@ -226,8 +226,8 @@ class BaseJobList(Resource):
         return None
 
     def _op_job_resources(self) -> ResourcesDict:
-        """Return the resources of a copy, upload or delete job, which are pfcon's."""
-        # not the plugin's, which a client sends: an op job needs little (#173)
+        """Return the resources of a copy, upload or delete job: pfcon's settings."""
+        # the plugin's limits can be too small for such a job, or far too large (#173)
         return {
             "number_of_workers": 1,
             "cpu_limit": app.config["OP_JOB_CPU_LIMIT"],

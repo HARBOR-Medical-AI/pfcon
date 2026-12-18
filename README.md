@@ -320,14 +320,20 @@ node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 | `SHM_SIZE` | size of `/dev/shm` in mebibytes (Docker, Podman and Kubernetes only) |
 | `JOB_LABELS` | CSV list of `key=value` pairs, labels to apply to job containers |
 | `JOB_LOGS_TAIL` | (int) the number of lines of a job's logs that pfcon returns (default: 1000) |
-| `IGNORE_LIMITS` | if set to `yes`, set no resource limits on job containers |
-| `OP_JOB_CPU_LIMIT` | the CPU of each copy, upload and delete job, in millicores (default: 1000), whatever the plugin's |
-| `OP_JOB_MEMORY_LIMIT` | the memory of each copy, upload and delete job, in mebibytes (default: 512), whatever the plugin's. Kubernetes kills a job that goes over it: raise it for inputs of millions of files |
+| `IGNORE_LIMITS` | if set to `yes`, set no resource limits on job containers (Docker and Podman only) |
+| `OP_JOB_CPU_LIMIT` | CPU limit of each copy, upload and delete job, in millicores (default: 1000). The plugin's limit does not apply to these jobs |
+| `OP_JOB_MEMORY_LIMIT` | memory limit of each copy, upload and delete job, in mebibytes (default: 1024). The plugin's limit does not apply to these jobs |
 | `REMOVE_JOBS` | if set to `no`, pfcon does not delete jobs (for debugging) |
 
 `COMPUTE_VOLUME_TYPE` must suit `CONTAINER_ENV`, or pfcon refuses to start: `docker` takes
 `docker_local_volume` or `host`, `kubernetes` takes `kubernetes_pvc`, and `swarm` takes
 `host`.
+
+On Kubernetes, each copy, upload and delete job also reserves `OP_JOB_CPU_LIMIT` and
+`OP_JOB_MEMORY_LIMIT`: by default it starts only where 1 core and 1 GiB are free. A job
+that goes over its memory is killed, so raise the limit for jobs of more than a million
+files. Docker and Podman do not kill a job for it. You can lower both for a small
+cluster, but at 500 millicores, S3's copies and uploads take about 3 times as long.
 
 In production, pfcon reads the credentials of its object storage:
 

@@ -42,12 +42,15 @@ class Config:
         self.JOB_LOGS_TAIL = env.int("JOB_LOGS_TAIL", 1000)
         self.JOB_LABELS = env.dict("JOB_LABELS", {})
         self.IGNORE_LIMITS = env.bool("IGNORE_LIMITS", False)
-        # The CPU (millicores) and memory (MiB) of each copy, upload and delete job,
-        # whatever the plugin's. They stream their files, so they need little (#173).
-        positive = validate.Range(min=1)
-        self.OP_JOB_CPU_LIMIT = env.int("OP_JOB_CPU_LIMIT", 1000, validate=positive)
+        # Docker refuses less than 10 millicores or 6 MiB. These ranges catch a wrong
+        # unit at startup, such as 1 for 1 core, which would fail every one of the jobs.
+        cpu_range, memory_range = validate.Range(min=10), validate.Range(min=6)
+        # The CPU (millicores) and memory (MiB) of copy, upload and delete jobs (#173).
+        # At 500 millicores, S3's copies and uploads take about 3 times as long. A copy
+        # of 1,000,000 files with paths of 200 characters uses 555 MiB on fslink.
+        self.OP_JOB_CPU_LIMIT = env.int("OP_JOB_CPU_LIMIT", 1000, validate=cpu_range)
         self.OP_JOB_MEMORY_LIMIT = env.int(
-            "OP_JOB_MEMORY_LIMIT", 512, validate=positive
+            "OP_JOB_MEMORY_LIMIT", 1024, validate=memory_range
         )
         self.CONTAINER_USER = env("CONTAINER_USER", None)
         self.ENABLE_HOME_WORKAROUND = env.bool("ENABLE_HOME_WORKAROUND", False)
