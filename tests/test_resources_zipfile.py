@@ -14,7 +14,6 @@ The lifecycle:
 """
 
 import io
-import json
 import logging
 import os
 import shutil
@@ -23,10 +22,10 @@ import zipfile
 from unittest import TestCase
 
 import pytest
-from flask_like import url_for
+from fastapi.testclient import TestClient
 
-from flask_like import create_app
-from flask_like import get_compute_mgr
+from pfcon.app import create_app
+from pfcon.base_resources import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
 
 from plugin_limits import TINY_PLUGIN
@@ -49,40 +48,36 @@ class ZipFileResourcesTests(TestCase):
         logging.disable(logging.WARNING)
 
         self.app = self.make_app()
-        self.client = self.app.test_client()
+        self.client = TestClient(self.app)
 
-        with self.app.test_request_context():
-            url = url_for("api.auth")
-            creds = {
-                "pfcon_user": self.app.config.get("PFCON_USER"),
-                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
-            }
-            response = self.client.post(
-                url, data=json.dumps(creds), content_type="application/json"
-            )
-            self.headers = {"Authorization": "Bearer " + response.json["token"]}
+        url = self.app.url_path_for("api.auth")
+        creds = {
+            "pfcon_user": self.app.state.config.get("PFCON_USER"),
+            "pfcon_password": self.app.state.config.get("PFCON_PASSWORD"),
+        }
+        response = self.client.post(url, json=creds)
+        self.headers = {"Authorization": "Bearer " + response.json()["token"]}
 
-        self.storebase_mount = self.app.config.get("STOREBASE_MOUNT")
-        self.container_env = self.app.config.get("CONTAINER_ENV")
+        self.storebase_mount = self.app.state.config.get("STOREBASE_MOUNT")
+        self.container_env = self.app.state.config.get("CONTAINER_ENV")
 
     def tearDown(self):
         logging.disable(logging.NOTSET)
 
     def _remove_container(self, name):
-        with self.app.test_request_context():
-            compute_mgr = get_compute_mgr(self.container_env)
-            try:
-                job = compute_mgr.get_job(name)
-                compute_mgr.remove_job(job)
-            except ManagerException:
-                pass
+        compute_mgr = get_compute_mgr(self.container_env, self.app.state.config)
+        try:
+            job = compute_mgr.get_job(name)
+            compute_mgr.remove_job(job)
+        except ManagerException:
+            pass
 
     def _poll(self, url):
         """Poll a job's URL until it ends, and return the last response."""
         for _ in range(30):
             time.sleep(3)
             response = self.client.get(url, headers=self.headers)
-            if response.json["compute"]["status"] in FINAL_STATUSES:
+            if response.json()["compute"]["status"] in FINAL_STATUSES:
                 break
         return response
 
@@ -99,14 +94,13 @@ class TestServerInfoZipFile(ZipFileResourcesTests):
         return create_app()
 
     def test_get_returns_server_info(self):
-        with self.app.test_request_context():
-            url = url_for("api.pluginjoblist")
+        url = self.app.url_path_for("api.pluginjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["storage_env"], "zipfile")
-        self.assertFalse(response.json["pfcon_innetwork"])
-        self.assertFalse(response.json["requires_copy_job"])
-        self.assertFalse(response.json["requires_upload_job"])
+        self.assertEqual(response.json()["storage_env"], "zipfile")
+        self.assertFalse(response.json()["pfcon_innetwork"])
+        self.assertFalse(response.json()["requires_copy_job"])
+        self.assertFalse(response.json()["requires_upload_job"])
 
 
 class TestFullLifecycleZipFile(ZipFileResourcesTests):
@@ -121,12 +115,11 @@ class TestFullLifecycleZipFile(ZipFileResourcesTests):
             zf.writestr("test.txt", "Test file")
         input_zip.seek(0)
 
-        with self.app.test_request_context():
-            plugin_list_url = url_for("api.pluginjoblist")
-            plugin_url = url_for("api.pluginjob", job_id=job_id)
-            file_url = url_for("api.pluginjobfile", job_id=job_id)
-            delete_list_url = url_for("api.deletejoblist")
-            delete_url = url_for("api.deletejob", job_id=job_id)
+        plugin_list_url = self.app.url_path_for("api.pluginjoblist")
+        plugin_url = self.app.url_path_for("api.pluginjob", job_id=job_id)
+        file_url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
+        delete_list_url = self.app.url_path_for("api.deletejoblist")
+        delete_url = self.app.url_path_for("api.deletejob", job_id=job_id)
 
         try:
             # 1. The plugin POST unpacks the zip, then schedules the plugin
@@ -141,27 +134,31 @@ class TestFullLifecycleZipFile(ZipFileResourcesTests):
                 "gpu_limit": "0",
                 "image": "fnndsc/pl-simplefsapp",
                 "type": "fs",
-                "data_file": (input_zip, "data.zip"),
             }
             response = self.client.post(
-                plugin_list_url, data=plugin_data, headers=self.headers
+                plugin_list_url,
+                data=plugin_data,
+                files={"data_file": ("data.zip", input_zip)},
+                headers=self.headers,
             )
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json["data"]["nfiles"], 1)
+            self.assertEqual(response.json()["data"]["nfiles"], 1)
             self.assertTrue(
                 os.path.isfile(os.path.join(key_dir, "incoming", "test.txt"))
             )
 
             # 2. The plugin runs to its end
             response = self._poll(plugin_url)
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
 
             # 3. The output comes back as a zip: simplefsapp writes out.txt
             # and touches a file for each file of its --dir
             response = self.client.get(file_url, headers=self.headers)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.mimetype, "application/zip")
-            with zipfile.ZipFile(io.BytesIO(response.data)) as output_zip:
+            self.assertEqual(response.headers["content-type"], "application/zip")
+            with zipfile.ZipFile(io.BytesIO(response.content)) as output_zip:
                 self.assertLessEqual(
                     {"out.txt", "test.txt"}, set(output_zip.namelist())
                 )
@@ -174,7 +171,9 @@ class TestFullLifecycleZipFile(ZipFileResourcesTests):
             )
             self.assertEqual(response.status_code, 201)
             response = self._poll(delete_url)
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
             self.assertFalse(os.path.isdir(key_dir))
 
             # 5. The containers go

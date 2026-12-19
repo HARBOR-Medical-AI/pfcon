@@ -20,8 +20,7 @@ import stat
 import zipfile
 from unittest import mock
 
-from flask_like import url_for
-from flask_like import NotFound
+from fastapi import HTTPException
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
 from test_resources_mocked import (
@@ -168,26 +167,25 @@ class JobStepsTestBase(NewResourcesTestBase):
             "CONTAINER_USER": "1234:5678",
             **settings,
         }
-        with mock.patch.dict(self.app.config, settings):
+        with mock.patch.dict(self.app.state.config, settings):
             yield
 
     def _url(self, endpoint, **values):
-        with self.app.test_request_context():
-            return url_for(f"api.{endpoint}", **values)
+        return self.app.url_path_for(f"api.{endpoint}", **values)
 
     def _post(self, step, **data):
         data = {"jid": "jid-1", **REQUESTS[step], **data}
-        if step == "plugin" and not self.app.config["PFCON_INNETWORK"]:
-            data["data_file"] = (_zip_of("in.txt"), "data.zip")
-        return self.client.post(
-            self._url(f"{step}joblist"), data=data, headers=self.headers
-        )
+        files = None
+        if step == "plugin" and not self.app.state.config["PFCON_INNETWORK"]:
+            files = {"data_file": ("data.zip", _zip_of("in.txt"))}
+        url = self._url(f"{step}joblist")
+        return self.client.post(url, data=data, files=files, headers=self.headers)
 
     def _get_output(self, path=None):
         query = {} if path is None else {"job_output_path": path}
         return self.client.get(
             self._url("pluginjobfile", job_id="jid-1"),
-            query_string=query,
+            params=query,
             headers=self.headers,
         )
 
@@ -236,8 +234,8 @@ class TestScheduledJobs(JobStepsTestBase):
         before = {"plugin": ["copy"], "upload": ["copy", "plugin"]}
         self._jobs_there(**dict.fromkeys(before.get(step, []), self.DONE))
         response = self._post(step, **data)
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.json["compute"]["jid"], "jid-1")
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["compute"]["jid"], "jid-1")
         self.mgr.schedule_job.assert_called_once()
         args, kwargs = self.mgr.schedule_job.call_args
         names = ("image", "cmd", "name", "resources", "env", "uid", "gid", "mounts")
@@ -348,7 +346,7 @@ class TestScheduledJobs(JobStepsTestBase):
             with self.subTest(step), self._mode("swift", PFCON_OP_IMAGE=""):
                 response = self._post(step)
                 self.assertEqual(response.status_code, 500)
-                self.assertIn("PFCON_OP_IMAGE", response.json["message"])
+                self.assertIn("PFCON_OP_IMAGE", response.json()["message"])
                 self.mgr.schedule_job.assert_not_called()
 
     def test_home_is_set_when_the_settings_say_so(self):
@@ -376,11 +374,11 @@ class TestServerInfo(JobStepsTestBase):
             for step, volume in zip(REQUESTS, (*VOLUMES, "host"), strict=True):
                 with self.subTest(storage, step=step), self._mode(storage, volume):
                     url = self._url(f"{step}joblist")
-                    info = self.client.get(url, headers=self.headers).json
+                    info = self.client.get(url, headers=self.headers).json()
                     self.assertEqual(
                         info,
                         {
-                            "server_version": self.app.config["SERVER_VERSION"],
+                            "server_version": self.app.state.config["SERVER_VERSION"],
                             "pfcon_innetwork": storage != "zipfile",
                             "storage_env": storage,
                             "requires_copy_job": copies,
@@ -416,7 +414,7 @@ class TestServerInfo(JobStepsTestBase):
                         "logs": "",
                     }
                     if not needed:
-                        self.assertEqual(response.json, {"compute": skipped})
+                        self.assertEqual(response.json(), {"compute": skipped})
                     shutil.rmtree(self.key_dir, ignore_errors=True)
 
 
@@ -443,7 +441,7 @@ class TestPluginOutput(JobStepsTestBase):
                     "job_output_path": "home/foo/out",
                     "rel_file_paths": ["sub/a.txt"],
                 }
-                self.assertEqual(json.loads(response.data), listing)
+                self.assertEqual(json.loads(response.content), listing)
                 self._assert_sent_as(response, "json")
 
     def test_a_zip_of_the_files(self):
@@ -458,13 +456,13 @@ class TestPluginOutput(JobStepsTestBase):
             with self.subTest(storage, path=path), self._mode(storage):
                 response = self._get_output(path)
                 self.assertEqual(response.status_code, 200)
-                with zipfile.ZipFile(io.BytesIO(response.data)) as job_zip:
+                with zipfile.ZipFile(io.BytesIO(response.content)) as job_zip:
                     self.assertEqual(job_zip.namelist(), ["sub/a.txt"])
                     self.assertEqual(job_zip.read("sub/a.txt"), b"data")
                 self._assert_sent_as(response, "zip")
 
     def _assert_sent_as(self, response, extension):
-        self.assertEqual(response.mimetype, f"application/{extension}")
+        self.assertEqual(response.headers["content-type"], f"application/{extension}")
         self.assertEqual(
             response.headers["Content-Disposition"],
             f"attachment; filename=jid-1.{extension}",
@@ -495,7 +493,10 @@ class TestPluginOutput(JobStepsTestBase):
     def test_an_error_of_the_storage(self):
         """Its own HTTP error goes through. Any other one is a 500 that says why."""
         self._write("home/foo/out/a.txt", "key-jid-1/outgoing/a.txt")
-        errors = ((NotFound("gone"), 404, "gone"), (OSError("no disk"), 500, "no disk"))
+        errors = (
+            (HTTPException(404, "gone"), 404, "gone"),
+            (OSError("no disk"), 500, "no disk"),
+        )
         logging.disable(logging.CRITICAL)
         for storage, class_name in self.STORAGE_CLASSES.items():
             for error, status, message in errors:
@@ -509,7 +510,7 @@ class TestPluginOutput(JobStepsTestBase):
                 ):
                     response = self._get_output("home/foo/out")
                     self.assertEqual(response.status_code, status)
-                    self.assertEqual(response.json["message"], message)
+                    self.assertEqual(response.json()["message"], message)
 
     def test_an_error_of_the_storage_is_logged_with_its_traceback(self):
         self._write("key-jid-1/outgoing/a.txt")
@@ -539,7 +540,7 @@ class TestSharedFolders(JobStepsTestBase):
                     response = self._get_output(path)
                     self.assertEqual(response.status_code, 400)
                     self.assertEqual(
-                        response.json["message"],
+                        response.json()["message"],
                         f"job_output_path: Invalid path: {path}",
                     )
         self.assertTrue(os.path.exists(f"{self.tmpdir}/home/bar/a.chrislink"))
@@ -560,7 +561,7 @@ class TestSharedFolders(JobStepsTestBase):
                     if field == "output_dir" and not path:
                         # FastAPI takes an empty field of a form for a missing one
                         message = "output_dir: field is required"
-                    self.assertEqual(response.json["message"], message)
+                    self.assertEqual(response.json()["message"], message)
                     self.mgr.schedule_job.assert_not_called()
 
     def test_a_folder_may_have_dots_in_its_name(self):
@@ -595,7 +596,7 @@ class TestPluginRequest(JobStepsTestBase):
                 response = self._post("plugin", **{field: []})
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(
-                    response.json["message"], f"{field}: field is required"
+                    response.json()["message"], f"{field}: field is required"
                 )
 
     def test_an_env_without_a_value_is_refused(self):
@@ -607,9 +608,9 @@ class TestPluginRequest(JobStepsTestBase):
         for storage, nfiles in (("filesystem", 2), ("zipfile", 1)):
             with self.subTest(storage), self._mode(storage):
                 self._jobs_there()
-                self.assertEqual(self._post("plugin").json["data"]["nfiles"], nfiles)
+                self.assertEqual(self._post("plugin").json()["data"]["nfiles"], nfiles)
                 # the job is there by now, so nothing is staged again
-                self.assertEqual(self._post("plugin").json["data"], {})
+                self.assertEqual(self._post("plugin").json()["data"], {})
 
 
 class TestJobId(JobStepsTestBase):
@@ -640,7 +641,7 @@ class TestJobId(JobStepsTestBase):
                     self.assertEqual(response.status_code, 400)
                     # FastAPI takes an empty field of a form for a missing one
                     problem = f"Invalid job id: {job_id}" if job_id else MISSING
-                    self.assertEqual(response.json["message"], {"jid": problem})
+                    self.assertEqual(response.json()["message"], {"jid": problem})
                     self.assertEqual(os.listdir(self.tmpdir), [])
                     self.assertEqual(self.mgr.mock_calls, [])
 
@@ -659,7 +660,7 @@ class TestJobId(JobStepsTestBase):
             ("//jid-1", "jid-1"),
         ):
             with self.subTest(sent), self._mode("fslink"):
-                compute = self._post("copy", jid=sent).json["compute"]
+                compute = self._post("copy", jid=sent).json()["compute"]
                 self.assertEqual(compute["jid"], job_id)
                 self.assertEqual(
                     self.mgr.schedule_job.call_args.args[2], f"{job_id}-copy"
@@ -692,7 +693,7 @@ class TestJobFolderRemoval(JobStepsTestBase):
             with self.subTest(status):
                 os.makedirs(self.key_dir, exist_ok=True)
                 response = self._get_delete_job(status)
-                self.assertEqual(response.json["compute"]["status"], status.value)
+                self.assertEqual(response.json()["compute"]["status"], status.value)
                 there = os.path.exists(self.key_dir)
                 self.assertEqual(there, status != JobStatus.finishedSuccessfully)
 
@@ -737,7 +738,7 @@ class TestRefusedJob(JobStepsTestBase):
                     with self.assertLogs("pfcon", "WARNING") as logs:
                         response = self._post(step)
                     self.assertEqual(response.status_code, status)
-                    self.assertEqual(response.json, {"message": "why"})
+                    self.assertEqual(response.json(), {"message": "why"})
                     (line,) = logs.output
                     self.assertEqual(
                         line,

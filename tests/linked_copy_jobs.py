@@ -10,7 +10,6 @@ import os
 import shutil
 import time
 
-from flask_like import url_for
 
 ROOT = "home/linkedcopy"
 UPLOADS = f"{ROOT}/uploads"
@@ -50,7 +49,7 @@ class CopyJobs:
 
     def new_job(self, name):
         """Return a copy job's id, with its clean-up, and clear what is there of it."""
-        job_id = f"{self.app.config['STORAGE_ENV']}-{name}"
+        job_id = f"{self.app.state.config['STORAGE_ENV']}-{name}"
         key_dir = os.path.join(self.storebase_mount, f"key-{job_id}")
         for step in (
             lambda: self._remove_container(f"{job_id}-copy"),
@@ -74,30 +73,28 @@ class CopyJobs:
 
     def post_copy(self, job_id, *input_paths):
         """Post a copy job of input paths, and return pfcon's answer."""
-        with self.app.test_request_context():
-            url = url_for("api.copyjoblist")
+        url = self.app.url_path_for("api.copyjoblist")
         data = {"jid": job_id, "input_dirs": list(input_paths), "output_dir": OUTPUT}
         return self.client.post(url, data=data, headers=self.headers)
 
     def request_copy(self, method, job_id):
         """Send a GET or a DELETE of a copy job, and return pfcon's answer."""
-        with self.app.test_request_context():
-            url = url_for("api.copyjob", job_id=job_id)
-        return self.client.open(url, method=method, headers=self.headers)
+        url = self.app.url_path_for("api.copyjob", job_id=job_id)
+        return self.client.request(method, url, headers=self.headers)
 
     def wait_for_copy(self, job_id):
         """Wait until a copy job has ended, and return its last status."""
         for _ in range(90):
             time.sleep(1)
             response = self.request_copy("GET", job_id)
-            self.assertEqual(response.status_code, 200, response.data)
-            if response.json["compute"]["status"] in ENDED:
+            self.assertEqual(response.status_code, 200, response.content)
+            if response.json()["compute"]["status"] in ENDED:
                 break
         return response
 
     def assertCopyFailedWith(self, response, error):
         """Assert that a copy job failed, with an error in its logs."""
-        compute = response.json["compute"]
+        compute = response.json()["compute"]
         self.assertEqual(compute["status"], "finishedWithError", compute.get("logs"))
         # the worker logs the traceback, so a crash for another reason fails here
         self.assertIn(error, compute["logs"])
