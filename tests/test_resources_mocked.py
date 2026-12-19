@@ -16,7 +16,7 @@ Tests cover:
 - No-op behavior for storage modes that don't need copy/upload
 - End-to-end kubernetes_pvc volume mount sub_path (regression #162)
 - The routes while Kubernetes ends a job's pod, and the jobs that it starts again (#185)
-- The POST routes when the cluster cannot tell whether a job is there
+- The routes when the cluster cannot tell whether a job is there
 - The log: no token, and no secret of a job
 - CONTAINER_ENV <-> COMPUTE_VOLUME_TYPE config validation
 """
@@ -2234,11 +2234,12 @@ class TestKubernetesJobsByKind(KubernetesResourcesTestBase):
         self.job_id = "k8s-kind-1"
         os.makedirs(os.path.join(self.tmpdir, "key-" + self.job_id))
 
-    def _schedule(self, kind, there=None):
-        """Post a job of the given kind, and return the V1Job that pfcon submits.
+    def _schedule(self, kind):
+        """Post a job of the given kind, and return the V1Job that pfcon submits."""
+        return self._captured_v1job(self._post_kind(kind))
 
-        When ``there`` is given, it is the job of this name that the cluster has.
-        """
+    def _post_kind(self, kind, *there):
+        """Post a job of the given kind to a cluster that has these jobs already."""
         folders = {"input_dirs": ["home/foo/in"], "output_dir": "home/foo/out"}
         data, siblings = {
             "copy": (folders, []),
@@ -2249,10 +2250,10 @@ class TestKubernetesJobsByKind(KubernetesResourcesTestBase):
             ),
             "delete": ({}, [self._finished_v1job(self.job_id)]),
         }[kind]
-        batch_client = self._cluster_with(*siblings, *([there] if there else []))
+        batch_client = self._cluster_with(*siblings, *there)
         response = self._post(f"api.{kind}joblist", {"jid": self.job_id, **data})
-        self.assertEqual(response.status_code, 201, response.json)
-        return there or self._captured_v1job(batch_client)
+        self.assertEqual(response.status_code, 201, response.data)
+        return batch_client
 
     def test_which_jobs_kubernetes_starts_again_and_their_user(self):
         """A plugin may not be able to run twice on the same output folder."""
@@ -2284,10 +2285,20 @@ class TestKubernetesJobsByKind(KubernetesResourcesTestBase):
                     url = url_for(f"api.{kind}job", job_id=self.job_id)
                 response = self.client.get(url, headers=self.headers)
                 self.assertEqual(response.json["compute"]["status"], "started")
-                self._schedule(kind, there=job)
+                self._post_kind(kind, job)
+                # the same job, once it has failed: it is replaced, then removed
+                job.status = self._v1job("", "Failed", failed=1).status
+                self._post_kind(kind, job)
+                response = self.client.delete(url, headers=self.headers)
+                self.assertEqual(response.status_code, 204)
                 output = "\n".join(logs.output)
                 self.assertNotIn("s3cr3t", output)
-                self.assertIn("started (waiting for its pods", output)
+                for line in (
+                    "started (waiting for its pods",
+                    "Removed failed job",
+                    "Successfully removed job",
+                ):
+                    self.assertIn(line, output)
 
 
 class TestJobLookup(NewResourcesTestBase):
@@ -2321,23 +2332,47 @@ class TestJobLookup(NewResourcesTestBase):
         with self.app.test_request_context():
             return url_for(f"api.{kind}job", job_id="jid-1")
 
+    def _get(self, kind):
+        return self.client.get(self._url(kind), headers=self.headers)
+
+    def _delete(self, kind):
+        return self.client.delete(self._url(kind), headers=self.headers)
+
     def test_a_job_that_may_run_is_not_taken_for_a_missing_one(self):
-        self.mgr.get_job.side_effect = ManagerException("busy", status_code=503)
-        requests = {
-            "POST": self._post,
-            "GET": lambda kind: self.client.get(self._url(kind), headers=self.headers),
-            "DELETE": lambda kind: self.client.delete(
-                self._url(kind), headers=self.headers
-            ),
-        }
-        for method, request in requests.items():
-            for kind in self.KINDS:
-                with self.subTest(method=method, kind=kind):
-                    response = request(kind)
-                    self.assertEqual(response.status_code, 503, response.json)
-                    self.assertEqual(response.json["message"], "busy")
+        """Only a 404 says that a job is not there."""
+        for status in (401, 403, 429, 503):
+            self.mgr.get_job.side_effect = ManagerException("why", status_code=status)
+            for request in (self._post, self._get, self._delete):
+                for kind in self.KINDS:
+                    with self.subTest(request.__name__, kind=kind, status=status):
+                        response = request(kind)
+                        self.assertEqual(response.status_code, status, response.data)
+                        self.assertEqual(response.json["message"], "why")
         self.mgr.schedule_job.assert_not_called()
         self.mgr.remove_job.assert_not_called()
+
+    def test_a_missing_job(self):
+        self.mgr.get_job.side_effect = ManagerException("no such job", status_code=404)
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.assertEqual(self._get(kind).status_code, 404)
+                self.assertEqual(self._delete(kind).status_code, 204)
+        self.mgr.remove_job.assert_not_called()
+
+    def test_jobs_are_kept_when_the_settings_say_so(self):
+        with mock.patch.dict(self.app.config, {"REMOVE_JOBS": False}):
+            self.assertEqual(self._delete("plugin").status_code, 204)
+        self.mgr.remove_job.assert_not_called()
+
+    def test_an_error_of_the_cluster_is_logged(self):
+        """An operator learns from it, for example, that pfcon lacks a right."""
+        logging.disable(logging.NOTSET)
+        self.mgr.remove_job.side_effect = ManagerException("forbidden", status_code=403)
+        with self.assertLogs("pfcon", "WARNING") as logs:
+            self.assertEqual(self._delete("copy").status_code, 403)
+        self.assertIn(
+            "DELETE /api/v1/copyjobs/jid-1/ failed: forbidden", logs.output[0]
+        )
 
     def test_a_job_whose_info_cannot_be_read_is_not_missing(self):
         def only_the_plugin_job(name):
@@ -2350,10 +2385,30 @@ class TestJobLookup(NewResourcesTestBase):
         self.assertEqual(self._post("delete").status_code, 500)
         self.mgr.schedule_job.assert_not_called()
 
-    def test_a_removal_that_fails_answers_its_error(self):
-        self.mgr.remove_job.side_effect = ManagerException("busy", status_code=503)
-        response = self.client.delete(self._url("copy"), headers=self.headers)
-        self.assertEqual(response.status_code, 503)
+    def test_a_failed_job_that_cannot_be_removed_is_not_replaced(self):
+        self.mgr.get_job_info.return_value = _make_job_info(JobStatus.finishedWithError)
+        self.mgr.remove_job.side_effect = ManagerException("not it", status_code=409)
+        response = self._post("copy")
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.json["message"], "not it")
+        self.mgr.schedule_job.assert_not_called()
+
+    def test_a_job_that_the_cluster_refuses(self):
+        self.mgr.get_job.side_effect = ManagerException("no such job", status_code=404)
+        self.mgr.schedule_job.side_effect = ManagerException("quota", status_code=403)
+        with mock.patch("pfcon.base_resources.get_pfcon_networks", return_value=[]):
+            response = self._post("copy")
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.json["message"], "quota")
+
+    def test_every_job_posted_again_answers_with_the_clients_jid(self):
+        self.mgr.get_job_info.return_value = _make_job_info(
+            JobStatus.finishedSuccessfully
+        )
+        self.mgr.get_job_logs.return_value = ""
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.assertEqual(self._post(kind).json["compute"]["jid"], "jid-1")
 
     def test_a_job_posted_again_answers_with_the_one_that_is_there(self):
         self.mgr.get_job_logs.return_value = "its \x00 log"
@@ -2377,8 +2432,10 @@ class TestJobLookup(NewResourcesTestBase):
                     "logs": "its \ufffd log",
                 }
                 self.assertEqual(self._post("copy").json, {"compute": there})
-                response = self.client.get(self._url("copy"), headers=self.headers)
-                self.assertEqual(response.json, {"compute": there})
+                self.assertEqual(self._get("copy").json, {"compute": there})
+                self.mgr.get_job_logs.assert_called_with(
+                    self.mgr.get_job.return_value, self.app.config["JOB_LOGS_TAIL"]
+                )
         self.mgr.remove_job.assert_not_called()
         self.mgr.schedule_job.assert_not_called()
 

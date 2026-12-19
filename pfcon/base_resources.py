@@ -10,6 +10,7 @@ from functools import cached_property
 from typing import Any, override
 
 from flask import current_app as app
+from flask import request
 from flask_restful import abort, Resource
 
 from .compute._helpers import get_pfcon_networks
@@ -56,15 +57,17 @@ class JobResource(Resource):
 
     @cached_property
     def compute_mgr(self) -> AbstractManager[Any]:
-        """The manager of the compute environment, made once a request needs it."""
+        """The manager of the compute environment, made at its first use."""
         return get_compute_mgr(self.container_env)
 
     @override
     def dispatch_request(self, *args: Any, **kwargs: Any) -> Any:
-        """Answer a request, and an error of the compute environment with its status."""
+        """Answer a request, or the error of the compute environment that stopped it."""
         try:
             return super().dispatch_request(*args, **kwargs)
         except ManagerException as e:
+            if e.status_code != 404:  # clients often ask for a job that is not there
+                logger.warning(f"{request.method} {request.path} failed: {e}")
             abort(e.status_code, message=str(e))
 
     def _find_job(self, job_name: str) -> Any | None:
@@ -357,22 +360,16 @@ class BaseJob(JobResource):
         }
 
     def _remove_job(self, job_name):
-        """Remove a container by name from the compute cluster.
-
-        A missing container is ignored. Return True if it was removed, False if not.
-        """
+        """Remove a container by name from the compute cluster, if it is there."""
         if not app.config.get("REMOVE_JOBS"):
             logger.info(
                 f"Not deleting job {job_name} from "
                 f"{self.container_env} because "
                 f"config.REMOVE_JOBS=no"
             )
-            return False
+            return
 
         job = self._find_job(job_name)
-        if job is None:
-            return False
-
-        self.compute_mgr.remove_job(job)
-        logger.info(f"Successfully removed job {job_name} from remote compute")
-        return True
+        if job is not None:
+            self.compute_mgr.remove_job(job)
+            logger.info(f"Successfully removed job {job_name} from remote compute")

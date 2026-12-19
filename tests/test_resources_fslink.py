@@ -332,10 +332,15 @@ class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
         self.assertEqual(staged, ["own.txt"])
 
 
+@pytest.mark.skipif(
+    os.environ.get("CONTAINER_ENV") != "kubernetes",
+    reason="only Kubernetes starts a job again",
+)
 class TestRestartedJobs(NewResourcesFsLinkTests):
     """Kubernetes starts a job again whose pod was killed, and not one that failed.
 
-    The jobs are restartable, as copy, upload and delete jobs are.
+    The jobs are restartable, as copy, upload and delete jobs are. The first one plays a
+    job that was killed: it ends with the exit code of one, 137.
     """
 
     # counts the tries in the job's folder, and ends with the exit code of this one
@@ -351,8 +356,6 @@ sys.exit(int(sys.argv[tries]))
 
     def setUp(self):
         super().setUp()
-        if self.container_env != "kubernetes":
-            self.skipTest("only Kubernetes starts a job again")
         with self.app.test_request_context():
             self.compute_mgr = get_compute_mgr(self.container_env)
 

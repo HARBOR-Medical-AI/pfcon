@@ -4,7 +4,8 @@ It schedules jobs and manages their state in the cluster.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, override
 import logging
@@ -33,12 +34,15 @@ from .abstractmgr import (
 
 logger = logging.getLogger(__name__)
 
-#: how a lookup or a removal is tried again, when the API server fails to answer it: 3
-#: times, within 3 seconds. A creation is not: the first one may have made the job
+#: how a lookup or a removal is tried again when the API server fails: 3 times, with 3
+#: seconds of pauses. A 504 is final, as it took a minute to come. A creation is tried
+#: again only when it never reached the server: otherwise it may have made the job
 TRY_AGAIN = Retry(
     total=3,
+    other=0,
     backoff_factor=0.5,
-    status_forcelist=(500, 502, 503, 504),
+    status_forcelist=(429, 500, 502, 503),
+    respect_retry_after_header=False,
     allowed_methods=("GET", "DELETE"),
     raise_on_status=False,
 )
@@ -49,8 +53,8 @@ LOG_TIMEOUT = 5
 #: what a client gets in place of a log that the API server does not give
 NO_LOG = "Error: check pfcon logs."
 
-#: how many times Kubernetes replaces a pod of a restartable job that was deleted or
-#: killed, for its memory for example
+#: how many pods of a restartable job Kubernetes replaces because they were deleted or
+#: killed, for their memory for example
 RESTARTS = 3
 #: the two ends of a pod that do not count as one of these times. An evicted pod is
 #: always replaced. A worker that failed, with exit code 1, ends the job at once
@@ -83,6 +87,17 @@ def name_of(resource: V1Job | V1Pod) -> str:
     if resource.metadata is None or resource.metadata.name is None:
         raise ManagerException("The API server sent a job or pod without a name")
     return resource.metadata.name
+
+
+@contextmanager
+def api_server_errors() -> Iterator[None]:
+    """Turn an error of the API server, or no answer, into a ManagerException."""
+    try:
+        yield
+    except ApiException as e:
+        raise ManagerException.from_status(str(e), e.status)
+    except HTTPError as e:
+        raise ManagerException(str(e), status_code=503)
 
 
 def creation_of(pod: V1Pod) -> datetime:
@@ -152,12 +167,10 @@ class KubernetesManager(AbstractManager[V1Job]):
     @override
     def get_job(self, name: JobName) -> V1Job:
         """Get a previously scheduled job object."""
-        try:
+        with api_server_errors():
             job: V1Job = self.kube_v1_batch_client.read_namespaced_job(
                 name, self.job_namespace
             )
-        except ApiException as e:
-            raise ManagerException.from_status(str(e), e.status)
         return job
 
     @override
@@ -231,12 +244,13 @@ class KubernetesManager(AbstractManager[V1Job]):
             ),
         )
         try:
-            self.kube_v1_batch_client.delete_namespaced_job(
-                name_of(job), body=body, namespace=self.job_namespace
-            )
-        except ApiException as e:
-            if e.status != 404:
-                raise ManagerException.from_status(str(e), e.status)
+            with api_server_errors():
+                self.kube_v1_batch_client.delete_namespaced_job(
+                    name_of(job), body=body, namespace=self.job_namespace
+                )
+        except ManagerException as e:
+            if e.status_code != 404:
+                raise
 
     def create_job(
         self,
@@ -393,12 +407,10 @@ class KubernetesManager(AbstractManager[V1Job]):
 
     def submit_job(self, job: V1Job) -> V1Job:
         """Submit a new job and return the job object."""
-        try:
+        with api_server_errors():
             created: V1Job = self.kube_v1_batch_client.create_namespaced_job(
                 body=job, namespace=self.job_namespace
             )
-        except ApiException as e:
-            raise ManagerException.from_status(str(e), e.status)
         return created
 
     def get_job_pods(self, name: str) -> V1PodList:

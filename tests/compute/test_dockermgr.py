@@ -123,9 +123,11 @@ def test_only_a_container_that_is_not_found_is_missing():
         mgr.get_job("jid-1")
 
 
-def test_a_container_that_is_gone_is_removed():
+def test_a_container_is_removed_even_while_it_runs_or_when_it_is_gone():
     mgr = DockerManager(CONFIG, docker_client=mock.Mock())
     job = mock.Mock()
+    mgr.remove_job(job)
+    job.remove.assert_called_once_with(force=True)
     job.remove.side_effect = docker.errors.NotFound("gone")
     mgr.remove_job(job)
     job.remove.side_effect = docker.errors.APIError("busy")

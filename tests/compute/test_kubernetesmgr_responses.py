@@ -1,8 +1,9 @@
 """Unit tests of KubernetesManager against canned API server responses.
 
 kubernetes 37's client parses every response into typed models. These tests give the
-real client responses through a fake HTTP layer, so they need no cluster. The responses
-are written by hand, in the API server's JSON shape.
+real client responses, so they need no cluster. The responses are written by hand, in
+the API server's JSON shape. Most come through a fake HTTP layer. The tests of what
+pfcon tries again and how long it waits use a server on this machine.
 """
 
 import http.server
@@ -277,7 +278,7 @@ class TestKubernetesManagerResponses(unittest.TestCase):
     def test_failed_job_whose_pod_is_ending(self):
         """Before 1.31, Kubernetes sends Failed first: such a job has still failed."""
         failed = {"conditions": [condition("Failed", BACKOFF)]}
-        info = self.info(failed | {"terminating": 1, "failed": 1})
+        info = self.info(failed | {"terminating": 1, "failed": 1, "active": 1})
         self.assertEqual(info.status, JobStatus.finishedWithError)
 
     def test_a_condition_that_is_not_true_does_not_count(self):
@@ -562,7 +563,8 @@ class BusyApiServer(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), self.Handler)
         self.errors = list(errors)
         self.requests = []
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        # it looks for the order to stop every 10 ms
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def answer(self):
@@ -601,22 +603,46 @@ class TestBusyApiServer(unittest.TestCase):
         return mgr, server
 
     def test_a_lookup_is_tried_again(self):
-        mgr, server = self.manager([503, 500, 504])
+        mgr, server = self.manager([503, 500, 429])
         self.assertEqual(mgr.get_job("jid-1").metadata.name, "jid-1")
         self.assertEqual(server.requests, ["GET"] * 4)
 
-    def test_a_lookup_that_fails_4_times_has_failed(self):
-        mgr, server = self.manager([503] * 9)
-        with self.assertRaises(ManagerException) as raised:
-            mgr.get_job("jid-1")
-        self.assertEqual(raised.exception.status_code, 503)
-        self.assertEqual(server.requests, ["GET"] * 4)
+    def test_how_often_a_lookup_that_fails_is_tried(self):
+        """A 504 has made pfcon wait already, by default for 60 seconds."""
+        for status, tries in ((502, 4), (504, 1), (404, 1), (403, 1)):
+            with self.subTest(status):
+                mgr, server = self.manager([status] * 9)
+                with self.assertRaises(ManagerException) as raised:
+                    mgr.get_job("jid-1")
+                self.assertEqual(raised.exception.status_code, status)
+                self.assertEqual(server.requests, ["GET"] * tries)
 
-    def test_a_missing_job_is_looked_up_once(self):
-        mgr, server = self.manager([404])
-        with self.assertRaises(ManagerException) as raised:
-            mgr.get_job("jid-1")
-        self.assertEqual((raised.exception.status_code, len(server.requests)), (404, 1))
+    def test_the_pauses_between_the_tries(self):
+        """They take 3 seconds, whatever the server asks for."""
+        headers = {"Retry-After": "30"}
+        busy = urllib3.HTTPResponse(status=503, headers=headers)
+        tries, pauses = TRY_AGAIN, []
+        with mock.patch("time.sleep", pauses.append):
+            for _ in range(3):
+                tries = tries.increment("GET", "/", busy)
+                tries.sleep(busy)
+        self.assertEqual(sum(pauses), 3)
+
+    def test_an_api_server_that_is_down(self):
+        """It refuses connections, as while it starts again."""
+        mgr, server = self.manager([])
+        there = mgr.get_job("jid-1")
+        server.shutdown()
+        server.server_close()
+        for name, request in (
+            ("lookup", lambda: mgr.get_job("jid-1")),
+            ("removal", lambda: mgr.remove_job(there)),
+            ("creation", lambda: schedule(mgr)),
+        ):
+            with self.subTest(name), self.assertRaises(ManagerException) as raised:
+                request()
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertIn("refused", str(raised.exception))
 
     def test_a_removal_is_tried_again_and_a_creation_is_not(self):
         """The first try of a creation may have made the job."""
