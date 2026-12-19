@@ -185,6 +185,10 @@ class DockerManager(AbstractManager[Container]):
         except docker.errors.NotFound:
             pass
 
+    @override
+    def wait_until_removed(self, job: Container) -> None:
+        """Return at once: a forced removal ends the container before it returns."""
+
 
 def _get_timestamp_from(c: Container) -> TimeStamp:
     state = c.attrs["State"]

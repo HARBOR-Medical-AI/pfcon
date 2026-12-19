@@ -59,6 +59,8 @@ class JobInfo:
     """Time of completion."""
     message: str
     status: JobStatus
+    removing: bool = False
+    """Whether the job was removed, and stays only until its containers have ended."""
 
 
 class ResourcesDict(TypedDict):
@@ -183,5 +185,18 @@ class AbstractManager(ABC, Generic[J]):
 
     @abstractmethod
     def remove_job(self, job: J) -> None:
-        """Remove a previously scheduled job. One that is gone already is no error."""
+        """Remove a previously scheduled job. One that is gone already is no error.
+
+        The job may stay until its containers have ended. Its info then says that it is
+        ``removing``, and ``wait_until_removed`` waits for its end.
+        """
+        ...
+
+    @abstractmethod
+    def wait_until_removed(self, job: J) -> None:
+        """Return once a removed job is gone, so that a new one can take its place.
+
+        :raises ManagerException: with a 409 when its containers still run after some
+                                  seconds, or when a new job has taken its name.
+        """
         ...

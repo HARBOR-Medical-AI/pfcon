@@ -190,6 +190,10 @@ class SwarmManager(AbstractManager[Service]):
         """Remove a previously scheduled job."""
         job.remove()
 
+    @override
+    def wait_until_removed(self, job: Service) -> None:
+        """Return at once. The container may still run: Swarm is unsupported."""
+
     def get_job_task(self, job: Service) -> dict[str, Any] | None:
         """Get the job's task for a previously scheduled job object."""
         tasks: list[dict[str, Any]] = job.tasks()

@@ -204,7 +204,8 @@ class CopyJobList(OpJobList):
     """Resource for scheduling copy jobs, for fslink, Swift and S3 storage only.
 
     For other storage the copy is a no-op. POST is idempotent: it returns the status of
-    the copy container that is there, unless that one failed or is undefined.
+    the copy container that is there, unless that one failed, is undefined or was
+    removed.
     """
 
     step = JobStep.COPY
@@ -253,7 +254,7 @@ class PluginJobList(BaseJobList):
 
     The client schedules the copy, upload and delete jobs separately. POST is
     idempotent: it returns the status of the plugin container that is there, unless
-    that one failed or is undefined.
+    that one failed, is undefined or was removed.
     """
 
     step = JobStep.PLUGIN
@@ -528,7 +529,8 @@ class UploadJobList(OpJobList):
     """Resource for scheduling upload jobs, for Swift and S3 storage only.
 
     For other storage the upload is a no-op. POST is idempotent: it returns the status
-    of the upload container that is there, unless that one failed or is undefined.
+    of the upload container that is there, unless that one failed, is undefined or was
+    removed.
     """
 
     step = JobStep.UPLOAD
@@ -585,7 +587,7 @@ class DeleteJobList(OpJobList):
 
     POST schedules a container that removes the job's storebase data. POST is
     idempotent: it returns the status of the delete container that is there, unless
-    that one failed or is undefined.
+    that one failed, is undefined or was removed.
     """
 
     step = JobStep.DELETE

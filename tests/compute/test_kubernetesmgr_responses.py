@@ -20,7 +20,8 @@ from kubernetes import client as k_client
 from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
-from pfcon.compute.kubernetesmgr import LOG_TIMEOUT, TRY_AGAIN
+from pfcon.compute.kubernetesmgr import LOG_TIMEOUT, RESTART_POLICY, TRY_AGAIN
+from pfcon.worker import TERMINATED
 
 JOB_PATH = "/apis/batch/v1/namespaces/default/jobs/jid-1"
 RESOURCES = {
@@ -52,8 +53,8 @@ def schedule(mgr, env=()):
     )
 
 
-def job(status, workers=1):
-    """Return a Job as the API server sends it, with the given status."""
+def job(status, workers=1, **metadata):
+    """Return a Job as the API server sends it, with the given status and metadata."""
     return {
         "kind": "Job",
         "apiVersion": "batch/v1",
@@ -62,6 +63,7 @@ def job(status, workers=1):
             "namespace": "default",
             "uid": "a5b1c2d3",
             "futureField": {},
+            **metadata,
         },
         "spec": {
             "parallelism": workers,
@@ -135,7 +137,9 @@ class FakeApiServer:
         raise AssertionError(f"no route for {method} {url}")
 
 
-class TestKubernetesManagerResponses(unittest.TestCase):
+class KubernetesManagerTestBase(unittest.TestCase):
+    """Base class of the tests of a manager whose API server is a FakeApiServer."""
+
     def setUp(self):
         self.server = FakeApiServer()
         patcher = mock.patch.object(urllib3.PoolManager, "urlopen", self.server.urlopen)
@@ -153,6 +157,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         with mock.patch("pfcon.compute.kubernetesmgr.k_config.load_incluster_config"):
             return KubernetesManager(config)
 
+
+class TestKubernetesManagerResponses(KubernetesManagerTestBase):
     def info(self, status):
         """Return what the manager answers for the job jid-1 with this status alone."""
         self.server.routes.clear()
@@ -311,6 +317,13 @@ class TestKubernetesManagerResponses(unittest.TestCase):
             schedule(self.mgr, ["CHRIS_USER_TOKEN=s3cr3t"])
         self.assertIn("exceeded quota", str(raised.exception))
         self.assertNotIn("s3cr3t", str(raised.exception))
+
+    def test_a_worker_ended_by_a_sigterm_is_started_again(self):
+        """One that failed is not: its exit code ends the job."""
+        _, failed = RESTART_POLICY.rules
+        self.assertEqual(failed.action, "FailJob")
+        self.assertIn(1, failed.on_exit_codes.values)
+        self.assertNotIn(TERMINATED, failed.on_exit_codes.values)
 
     def test_a_job_is_not_started_again_by_default(self):
         self.server.route("POST", "/namespaces/default/jobs", 201, None)
@@ -528,7 +541,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         method, _, body = self.server.requests[-1]
         self.assertEqual(method, "DELETE")
         options = json.loads(body)
-        self.assertEqual(options["propagationPolicy"], "Background")
+        # the job stays until its pods have ended, so that pfcon can wait for them
+        self.assertEqual(options["propagationPolicy"], "Foreground")
         # not a new job of this name, which another request may have made meanwhile
         self.assertEqual(options["preconditions"], {"uid": "a5b1c2d3"})
 
@@ -546,6 +560,104 @@ class TestKubernetesManagerResponses(unittest.TestCase):
                 with self.assertRaises(ManagerException) as raised:
                     self.mgr.remove_job(there)
                 self.assertEqual(raised.exception.status_code, expected)
+
+
+class TestRemovedJob(KubernetesManagerTestBase):
+    """A removed job, which Kubernetes keeps until its pods have ended (#196)."""
+
+    REMOVED = {
+        "deletionTimestamp": "2026-12-19T10:00:30Z",
+        "finalizers": ["foregroundDeletion"],
+    }
+
+    def there(self, **metadata):
+        """Make the cluster have the job jid-1 alone, with the given metadata."""
+        self.server.routes.clear()
+        status = {"active": 1, "terminating": 0}
+        self.server.route("GET", JOB_PATH, 200, job(status, **metadata))
+
+    def gone(self):
+        """Make the cluster have no job jid-1."""
+        self.server.routes.clear()
+        self.server.route("GET", JOB_PATH, 404, {"kind": "Status", "code": 404})
+
+    def wait(self, *changes):
+        """Wait for the removed job, with a change of the cluster at each pause."""
+        self.there(**self.REMOVED)
+        removed, pauses = self.mgr.get_job("jid-1"), []
+        self.server.requests.clear()
+
+        def pause(seconds):
+            pauses.append(seconds)
+            if len(pauses) <= len(changes):
+                changes[len(pauses) - 1]()
+
+        # the clock moves with the pauses alone
+        with (
+            mock.patch("pfcon.compute.kubernetesmgr.time.sleep", pause),
+            mock.patch(
+                "pfcon.compute.kubernetesmgr.time.monotonic", lambda: sum(pauses)
+            ),
+        ):
+            try:
+                self.mgr.wait_until_removed(removed)
+            finally:
+                self.waited = sum(pauses)
+
+    def test_its_info_says_so(self):
+        for metadata, removing in (({}, False), (self.REMOVED, True)):
+            with self.subTest(removing=removing):
+                self.there(**metadata)
+                info = self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+                self.assertIs(info.removing, removing)
+                self.assertEqual(info.status, JobStatus.started)
+
+    def test_the_wait_ends_once_it_is_gone(self):
+        still_there = mock.Mock()
+        self.wait(still_there, self.gone)
+        self.assertEqual(self.waited, 0.5)
+        self.assertEqual([r[0] for r in self.server.requests], ["GET"] * 3)
+
+    def test_a_new_job_of_its_name_is_a_conflict(self):
+        """Another request has posted it: this one must not write to its folder."""
+        with self.assertRaises(ManagerException) as raised:
+            self.wait(lambda: self.there(uid="e6f7a8b9"))
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("posted the job jid-1 again", str(raised.exception))
+
+    def test_it_is_started_until_it_is_gone_even_if_it_failed(self):
+        """Before 1.31, Failed comes while its container still runs."""
+        failed = {"conditions": [condition("Failed", BACKOFF)], "failed": 1}
+        self.server.route("GET", JOB_PATH, 200, job(failed, **self.REMOVED))
+        info = self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+        self.assertEqual(
+            (info.status, info.message),
+            (JobStatus.started, "removed, waiting for its pods to end"),
+        )
+
+    def test_one_that_succeeded_reads_so_until_it_is_gone(self):
+        """Its containers have ended: a plugin may run on what a copy has staged."""
+        complete = {"conditions": [condition("Complete", COMPLETED)], "succeeded": 1}
+        self.server.route("GET", JOB_PATH, 200, job(complete, **self.REMOVED))
+        info = self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+        self.assertEqual(info.status, JobStatus.finishedSuccessfully)
+
+    def test_the_wait_is_short(self):
+        """A plugin can take 30 seconds, and each POST holds a process of pfcon."""
+        with self.assertRaises(ManagerException) as raised:
+            self.wait()
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("jid-1 was removed", str(raised.exception))
+        self.assertTrue(10 <= self.waited <= 10.5, self.waited)
+
+    def test_an_error_of_the_api_server_does_not_pass_for_its_end(self):
+        def forbidden():
+            self.server.routes.clear()
+            self.server.route("GET", JOB_PATH, 403, {"kind": "Status", "code": 403})
+
+        with self.assertRaises(ManagerException) as raised:
+            self.wait(forbidden)
+        self.assertEqual(raised.exception.status_code, 403)
 
 
 def local_config(port):
@@ -604,7 +716,7 @@ class TestBusyApiServer(unittest.TestCase):
             ),
             mock.patch("pfcon.compute.kubernetesmgr.TRY_AGAIN", at_once),
         ):
-            mgr = TestKubernetesManagerResponses.manager({"VOLUME_NAME": "pvc"})
+            mgr = KubernetesManagerTestBase.manager({"VOLUME_NAME": "pvc"})
         return mgr, server
 
     def test_a_lookup_is_tried_again(self):
@@ -706,7 +818,7 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
             mock.patch("pfcon.compute.kubernetesmgr.LOG_TIMEOUT", 0.2),
             self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"),
         ):
-            mgr = TestKubernetesManagerResponses.manager({"VOLUME_NAME": "pvc"})
+            mgr = KubernetesManagerTestBase.manager({"VOLUME_NAME": "pvc"})
             with mock.patch.object(mgr, "get_job_pods", return_value=pods):
                 log = mgr.get_job_logs(three_workers, 10)
 
