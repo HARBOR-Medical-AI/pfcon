@@ -1,7 +1,7 @@
 """Shared base classes for pfcon API resources.
 
-Every job-type resource reuses them for its initialization, container scheduling,
-status queries and container removal.
+They hold what the steps of a plugin run have in common, from the storage modes to the
+recipe of pfcon's own jobs.
 """
 
 import json
