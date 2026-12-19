@@ -47,7 +47,8 @@ All subsequent requests include `Authorization: Bearer <JWT>`.
 
 - **Two exceptions to "writes no more files",** both on Kubernetes. Before version 1.31, the container of a failed plugin may run on for its grace period, 30 seconds by default. On any version, a container may run on after its pod was deleted by force.
 - **pfcon refuses a job that comes too early with a `409`.** The client posts it again later. With fslink, Swift and S3, a plugin job needs a copy job that succeeded. With Swift and S3, an upload job needs a plugin job that has finished. A delete job needs all the others to have ended.
-- **When pfcon cannot tell whether a job is there, it answers with the cluster's error,** for example a `503`. It has started nothing, and removed no job that may still run. So the client can send the request again later.
+- **When pfcon cannot look a job up, it answers with the cluster's error,** for example a `503`. It has then started nothing, and removed no job that may still run.
+- **A `503` to a POST can also mean that the cluster's answer was lost** after it made the job. So a client asks for the job's status before it posts a plugin job again: a plugin job that has failed would run a second time.
 - **When Kubernetes ends a job, the job stays `started` until its container has stopped.** That can take a little over 30 seconds. On a node that is cut off, it lasts until the node is back or is removed.
 - **Kubernetes starts a copy, upload or delete job again** when its pod was evicted, as often as needed. It does so up to 3 times when the pod was deleted or killed. The job stays `started` meanwhile. When the job's program fails by itself, the job ends as `finishedWithError` at once.
 - **Kubernetes never starts a plugin job again.** When its pod is evicted, deleted or killed, the job ends as `finishedWithError`. A client can post it again.
