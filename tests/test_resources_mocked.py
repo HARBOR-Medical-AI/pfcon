@@ -2352,9 +2352,11 @@ class TestJobLookup(NewResourcesTestBase):
         self.mgr.remove_job.assert_not_called()
 
     def test_a_missing_job(self):
+        logging.disable(logging.NOTSET)
         self.mgr.get_job.side_effect = ManagerException("no such job", status_code=404)
         for kind in self.KINDS:
-            with self.subTest(kind):
+            # clients often ask for one: the log would fill with them
+            with self.subTest(kind), self.assertNoLogs("pfcon", "WARNING"):
                 self.assertEqual(self._get(kind).status_code, 404)
                 self.assertEqual(self._delete(kind).status_code, 204)
         self.mgr.remove_job.assert_not_called()
@@ -2364,15 +2366,16 @@ class TestJobLookup(NewResourcesTestBase):
             self.assertEqual(self._delete("plugin").status_code, 204)
         self.mgr.remove_job.assert_not_called()
 
-    def test_an_error_of_the_cluster_is_logged(self):
+    def test_an_error_of_the_cluster_is_logged_once(self):
         """An operator learns from it, for example, that pfcon lacks a right."""
         logging.disable(logging.NOTSET)
-        self.mgr.remove_job.side_effect = ManagerException("forbidden", status_code=403)
-        with self.assertLogs("pfcon", "WARNING") as logs:
-            self.assertEqual(self._delete("copy").status_code, 403)
-        self.assertIn(
-            "DELETE /api/v1/copyjobs/jid-1/ failed: forbidden", logs.output[0]
-        )
+        for status in (403, 503):
+            failure = ManagerException("forbidden", status_code=status)
+            self.mgr.remove_job.side_effect = failure
+            with self.subTest(status), self.assertLogs("pfcon", "WARNING") as logs:
+                self.assertEqual(self._delete("copy").status_code, status)
+                (line,) = logs.output
+                self.assertIn("DELETE /api/v1/copyjobs/jid-1/ failed: forbidden", line)
 
     def test_a_job_whose_info_cannot_be_read_is_not_missing(self):
         def only_the_plugin_job(name):

@@ -17,7 +17,7 @@ from unittest import mock
 
 import urllib3
 from kubernetes import client as k_client
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
 from pfcon.compute.kubernetesmgr import LOG_TIMEOUT, TRY_AGAIN
@@ -557,7 +557,10 @@ def local_config(port):
 
 
 class BusyApiServer(http.server.ThreadingHTTPServer):
-    """An API server that answers its first requests with errors, then with a Job."""
+    """An API server that answers its first requests with errors, then with a Job.
+
+    An error is a status, or None for a connection that ends without an answer.
+    """
 
     def __init__(self, errors):
         super().__init__(("127.0.0.1", 0), self.Handler)
@@ -572,6 +575,8 @@ class BusyApiServer(http.server.ThreadingHTTPServer):
             self.server.requests.append(self.command)
             errors = self.server.errors
             status = errors.pop(0) if errors else 200
+            if status is None:
+                return  # the connection ends without an answer
             body = json.dumps(job({}) if status == 200 else {"kind": "Status"}).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -616,6 +621,25 @@ class TestBusyApiServer(unittest.TestCase):
                     mgr.get_job("jid-1")
                 self.assertEqual(raised.exception.status_code, status)
                 self.assertEqual(server.requests, ["GET"] * tries)
+
+    def test_a_request_whose_answer_is_lost(self):
+        """A creation that reached the server may have made the job."""
+        mgr, server = self.manager([None] * 5)
+        for request, tries in (
+            (lambda: mgr.get_job("jid-1"), ["GET"] * 4),
+            (lambda: schedule(mgr), ["POST"]),
+        ):
+            with self.subTest(tries[0]):
+                server.requests.clear()
+                with self.assertRaises(ManagerException) as raised:
+                    request()
+                self.assertEqual(raised.exception.status_code, 503)
+                self.assertEqual(server.requests, tries)
+
+    def test_a_failed_tls_handshake_is_final(self):
+        """urllib3 would send a creation again too."""
+        with self.assertRaises(MaxRetryError):
+            TRY_AGAIN.increment("POST", "/", error=SSLError("handshake failed"))
 
     def test_the_pauses_between_the_tries(self):
         """They take 3 seconds, whatever the server asks for."""

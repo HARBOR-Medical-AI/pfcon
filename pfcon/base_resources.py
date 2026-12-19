@@ -68,7 +68,8 @@ class JobResource(Resource):
         except ManagerException as e:
             if e.status_code != 404:  # clients often ask for a job that is not there
                 logger.warning(f"{request.method} {request.path} failed: {e}")
-            abort(e.status_code, message=str(e))
+            # not abort: flask-restful would log a 5xx again, with a long traceback
+            return {"message": str(e)}, e.status_code
 
     def _find_job(self, job_name: str) -> Any | None:
         """Return a job of the cluster, or None when the cluster does not have it.

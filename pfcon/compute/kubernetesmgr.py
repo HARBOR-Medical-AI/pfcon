@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 #: again only when it never reached the server: otherwise it may have made the job
 TRY_AGAIN = Retry(
     total=3,
-    other=0,
+    other=0,  # a failed TLS handshake is final, as it could be a creation's
     backoff_factor=0.5,
     status_forcelist=(429, 500, 502, 503),
     respect_retry_after_header=False,
@@ -56,8 +56,8 @@ NO_LOG = "Error: check pfcon logs."
 #: how many pods of a restartable job Kubernetes replaces because they were deleted or
 #: killed, for their memory for example
 RESTARTS = 3
-#: the two ends of a pod that do not count as one of these times. An evicted pod is
-#: always replaced. A worker that failed, with exit code 1, ends the job at once
+#: the two ends of a pod that RESTARTS does not count. An evicted pod is always
+#: replaced. A worker that failed, with exit code 1, ends the job at once
 RESTART_POLICY = k_client.V1PodFailurePolicy(
     rules=[
         k_client.V1PodFailurePolicyRule(
