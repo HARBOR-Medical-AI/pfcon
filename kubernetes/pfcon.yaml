@@ -53,6 +53,40 @@ roleRef:
 
 ---
 
+# For the integration tests alone, which run with pfcon's service account and delete the pod
+# of a running job. pfcon deletes no pod, so production does not need this right.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pfcon-tests
+  labels:
+    app: pfcon
+    env: development
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pfcon-tests
+  labels:
+    app: pfcon
+    env: development
+subjects:
+  - kind: ServiceAccount
+    name: pfcon
+    namespace: default
+roleRef:
+  kind: Role
+  name: pfcon-tests
+  apiGroup: rbac.authorization.k8s.io
+
+---
+
 # The storeBase of pfcon and its job pods: the cluster has a single node, so one
 # ReadWriteOnce volume serves them all.
 apiVersion: v1

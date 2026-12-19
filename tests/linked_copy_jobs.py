@@ -1,8 +1,9 @@
 """Copy jobs that follow ChRIS links, run by each in-network suite.
 
 The integration suites of fslink, Swift and S3 mix LinkedFolderCopyJobs into a test
-case of their own. Swift and S3 mix in ObjectCopyJobs, which extends it. The jobs run
-in the op-job images, through the stack's compute.
+case of their own. Swift and S3 mix in ObjectCopyJobs, which extends it. CopyJobs holds
+what any test of a copy job needs. The jobs run in the op-job images, through the
+stack's compute.
 """
 
 import os
@@ -23,8 +24,8 @@ def expanded(path):
     return path.replace("/", "_")
 
 
-class LinkedFolderCopyJobs:
-    """Tests of copy jobs that follow ChRIS links, or refuse them.
+class CopyJobs:
+    """What a test of a copy job needs: to post it, wait for it and see its files.
 
     The test case that mixes it in derives from a suite's base test case. That supplies:
 
@@ -48,15 +49,17 @@ class LinkedFolderCopyJobs:
         self.put_file(f"{path}.chrislink", target)
 
     def new_job(self, name):
-        """Return a copy job's id, with its clean-up, and clear the test's files."""
+        """Return a copy job's id, with its clean-up, and clear what is there of it."""
         job_id = f"{self.app.config['STORAGE_ENV']}-{name}"
-        # files of a run that was killed would change what the job stages
-        self.remove_tree(ROOT)
-        # each step apart, so that one that fails leaves the others to run
-        self.addCleanup(self.remove_tree, ROOT)
         key_dir = os.path.join(self.storebase_mount, f"key-{job_id}")
-        self.addCleanup(shutil.rmtree, key_dir, ignore_errors=True)
-        self.addCleanup(self._remove_container, f"{job_id}-copy")
+        for step in (
+            lambda: self._remove_container(f"{job_id}-copy"),
+            lambda: shutil.rmtree(key_dir, ignore_errors=True),
+            lambda: self.remove_tree(ROOT),
+        ):
+            step()  # a run that was killed can have left them
+            # each step apart, so that one that fails leaves the others to run
+            self.addCleanup(step)
         return job_id
 
     def copy(self, job_id, *input_paths):
@@ -66,17 +69,28 @@ class LinkedFolderCopyJobs:
 
     def run_copy(self, job_id, *input_paths):
         """Run a copy job of input paths to its end, and return its last status."""
+        self.assertEqual(self.post_copy(job_id, *input_paths).status_code, 201)
+        return self.wait_for_copy(job_id)
+
+    def post_copy(self, job_id, *input_paths):
+        """Post a copy job of input paths, and return pfcon's answer."""
         with self.app.test_request_context():
-            copy_list_url = url_for("api.copyjoblist")
-            copy_url = url_for("api.copyjob", job_id=job_id)
-
+            url = url_for("api.copyjoblist")
         data = {"jid": job_id, "input_dirs": list(input_paths), "output_dir": OUTPUT}
-        response = self.client.post(copy_list_url, data=data, headers=self.headers)
-        self.assertEqual(response.status_code, 201)
+        return self.client.post(url, data=data, headers=self.headers)
 
-        for _ in range(30):
-            time.sleep(3)
-            response = self.client.get(copy_url, headers=self.headers)
+    def request_copy(self, method, job_id):
+        """Send a GET or a DELETE of a copy job, and return pfcon's answer."""
+        with self.app.test_request_context():
+            url = url_for("api.copyjob", job_id=job_id)
+        return self.client.open(url, method=method, headers=self.headers)
+
+    def wait_for_copy(self, job_id):
+        """Wait until a copy job has ended, and return its last status."""
+        for _ in range(90):
+            time.sleep(1)
+            response = self.request_copy("GET", job_id)
+            self.assertEqual(response.status_code, 200, response.data)
             if response.json["compute"]["status"] in ENDED:
                 break
         return response
@@ -96,6 +110,10 @@ class LinkedFolderCopyJobs:
             for root, _, files in os.walk(incoming)
             for name in files
         )
+
+
+class LinkedFolderCopyJobs(CopyJobs):
+    """Tests of copy jobs that follow ChRIS links, or refuse them."""
 
     def test_copy_stages_a_linked_folder_whose_path_extends_one_linked_before(self):
         job_id = self.new_job("links-alike")
@@ -158,6 +176,16 @@ class LinkedFolderCopyJobs:
         self.assertCopyFailedWith(response, "Invalid input path")
         # the files met before the link may be there, in a job that no plugin follows
         self.assertLessEqual(set(self.staged(job_id)), {"own.txt"})
+
+    def test_one_post_replaces_a_copy_that_failed(self):
+        job_id = self.new_job("failed")
+        self.link(f"{INPUT}/bad", f"{ROOT}/feed/../v")
+        response = self.run_copy(job_id, INPUT)
+        self.assertCopyFailedWith(response, "Invalid input path")
+
+        self.remove_tree(INPUT)
+        self.put_file(f"{INPUT}/good.txt", "good")
+        self.assertEqual(self.copy(job_id, INPUT), ["good.txt"])
 
 
 class ObjectCopyJobs(LinkedFolderCopyJobs):
