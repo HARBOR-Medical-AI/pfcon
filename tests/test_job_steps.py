@@ -20,8 +20,8 @@ import stat
 import zipfile
 from unittest import mock
 
-from flask import url_for
-from werkzeug.exceptions import NotFound
+from flask_like import url_for
+from flask_like import NotFound
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
 from test_resources_mocked import (
@@ -103,6 +103,10 @@ WORKER_PARAMS = {
     ),
     "delete": ("delete_params.json", {"jid": "jid-1"}),
 }
+
+
+#: what pfcon answers about a field that a request lacks
+MISSING = "Missing required parameter in the request"
 
 
 class JobStepsTestBase(NewResourcesTestBase):
@@ -552,9 +556,11 @@ class TestSharedFolders(JobStepsTestBase):
                 with self.subTest(storage, field=field, path=path), self._mode(storage):
                     response = self._post("plugin", **{field: path})
                     self.assertEqual(response.status_code, 400)
-                    self.assertEqual(
-                        response.json["message"], f"{field}: Invalid path: {path}"
-                    )
+                    message = f"{field}: Invalid path: {path}"
+                    if field == "output_dir" and not path:
+                        # FastAPI takes an empty field of a form for a missing one
+                        message = "output_dir: field is required"
+                    self.assertEqual(response.json["message"], message)
                     self.mgr.schedule_job.assert_not_called()
 
     def test_a_folder_may_have_dots_in_its_name(self):
@@ -632,8 +638,9 @@ class TestJobId(JobStepsTestBase):
                 with self.subTest(step, job_id=job_id), self._mode("fslink"):
                     response = self._post(step, jid=job_id)
                     self.assertEqual(response.status_code, 400)
-                    message = {"jid": f"Invalid job id: {job_id}"}
-                    self.assertEqual(response.json["message"], message)
+                    # FastAPI takes an empty field of a form for a missing one
+                    problem = f"Invalid job id: {job_id}" if job_id else MISSING
+                    self.assertEqual(response.json["message"], {"jid": problem})
                     self.assertEqual(os.listdir(self.tmpdir), [])
                     self.assertEqual(self.mgr.mock_calls, [])
 

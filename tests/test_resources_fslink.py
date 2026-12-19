@@ -22,14 +22,14 @@ import json
 from unittest import TestCase, mock
 
 import pytest
-from flask import url_for
+from flask_like import url_for
 from kubernetes.watch import Watch
-from werkzeug.exceptions import NotFound
+from flask_like import NotFound
 
-from pfcon.app import create_app
+from flask_like import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
-from pfcon.base_resources import get_compute_mgr
+from flask_like import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.worker import TERMINATED
 

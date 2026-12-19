@@ -26,12 +26,12 @@ from unittest import TestCase
 
 import docker
 import pytest
-from flask import url_for
+from flask_like import url_for
 
-from pfcon.app import create_app
+from flask_like import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
-from pfcon.base_resources import get_compute_mgr
+from flask_like import get_compute_mgr
 from pfcon.storage.swiftmanager import SwiftManager
 
 from linked_copy_jobs import ObjectCopyJobs

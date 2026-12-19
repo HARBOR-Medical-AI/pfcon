@@ -10,7 +10,7 @@ import os
 import shutil
 import time
 
-from flask import url_for
+from flask_like import url_for
 
 ROOT = "home/linkedcopy"
 UPLOADS = f"{ROOT}/uploads"

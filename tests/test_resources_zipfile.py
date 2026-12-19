@@ -23,10 +23,10 @@ import zipfile
 from unittest import TestCase
 
 import pytest
-from flask import url_for
+from flask_like import url_for
 
-from pfcon.app import create_app
-from pfcon.base_resources import get_compute_mgr
+from flask_like import create_app
+from flask_like import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
 
 from plugin_limits import TINY_PLUGIN

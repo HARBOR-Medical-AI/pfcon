@@ -34,10 +34,10 @@ from datetime import UTC, datetime, timedelta
 from unittest import TestCase, mock
 
 import jwt
-from flask import url_for
+from flask_like import url_for
 
 from pfcon.__version__ import __version__
-from pfcon.app import create_app
+from flask_like import create_app
 from pfcon.compute.abstractmgr import JobInfo, JobStatus, ManagerException
 
 #: the op jobs' settings in these tests, which differ from pfcon's defaults

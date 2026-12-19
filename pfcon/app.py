@@ -1,10 +1,17 @@
+import logging
 import os
+import sys
 from collections.abc import Mapping
 from typing import Any
 
-from flask import Flask, request
-from flask_restful import Api
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.security import HTTPBearer
+from starlette.exceptions import HTTPException
 
+from .__version__ import __version__
+from .base_resources import JSON, IndentedJSON, answer, compute_error
+from .compute.abstractmgr import ManagerException
 from .config import Config, DevConfig, ProdConfig
 from pfcon.resources import (
     HealthCheck,
@@ -21,7 +28,41 @@ from pfcon.resources import (
 )
 
 
-def create_app(config_dict: Mapping[str, Any] | None = None) -> Flask:
+logger = logging.getLogger(__name__)
+
+#: where a request carries its token, for the API's description: Auth checks it
+bearer_token = HTTPBearer(auto_error=False, description="A token of /auth-token/")
+
+
+async def http_error(request: Request, error: Exception) -> JSON:
+    """Answer an HTTP error as a JSON object with its message."""
+    if not isinstance(error, HTTPException):
+        raise error
+    content = {"message": error.detail}
+    return answer(request, content, error.status_code, error.headers)
+
+
+async def invalid_request(request: Request, error: Exception) -> JSON:
+    """Answer a 400 that says, field by field, what a request lacks or has wrong."""
+    if not isinstance(error, RequestValidationError):
+        raise error
+    messages = {}
+    for problem in error.errors():
+        place = [name for name in problem["loc"] if isinstance(name, str)]
+        if problem["type"] == "missing":
+            message = "Missing required parameter in the request"
+        else:
+            message = str(problem["msg"]).removeprefix("Value error, ")
+        messages[place[-1]] = message
+    return answer(request, {"message": messages}, 400)
+
+
+async def server_error(request: Request, error: Exception) -> JSON:
+    """Answer an error that pfcon did not expect: the server logs its traceback."""
+    return answer(request, {"message": "Internal Server Error"}, 500)
+
+
+def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     app_mode = os.environ.get("APPLICATION_MODE", default="production")
     config_obj: Config
     if app_mode == "production":
@@ -29,38 +70,54 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> Flask:
     else:
         config_obj = DevConfig()
 
-    app = Flask(__name__)
-    app.config.from_object(config_obj)
-    app.config.update(config_dict or {})
+    # the settings in upper case, of the instance and of its class
+    settings = {key: getattr(config_obj, key) for key in dir(config_obj)}
+    settings = {key: value for key, value in settings.items() if key.isupper()}
+    settings.update(config_dict or {})
 
-    @app.before_request
-    def hook() -> None:
-        if request.endpoint and request.endpoint not in ("api.auth", "api.healthcheck"):
-            Auth.check_token()
+    debug = bool(settings.get("DEBUG"))
+    json_class = IndentedJSON if debug else JSON
+    app = FastAPI(
+        title="pfcon",
+        version=__version__,
+        debug=debug,
+        default_response_class=json_class,
+        # A copy job can name thousands of folders, and one argument can list as many
+        # paths. So pfcon sets no limit on a form's fields, as it never has.
+        form_limits={"max_fields": sys.maxsize, "max_part_size": sys.maxsize},
+        # the pages that describe the API: the development server alone has them
+        docs_url="/docs" if debug else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if debug else None,
+    )
+    app.state.config = settings
+    app.state.json = json_class
 
-    api = Api(app, prefix="/api/v1/")
+    app.add_exception_handler(HTTPException, http_error)
+    app.add_exception_handler(RequestValidationError, invalid_request)
+    app.add_exception_handler(ManagerException, compute_error)
+    app.add_exception_handler(Exception, server_error)
 
     # url mappings
-    api.add_resource(HealthCheck, "/health/", endpoint="api.healthcheck")
-    api.add_resource(Auth, "/auth-token/", endpoint="api.auth")
+    api = APIRouter(prefix="/api/v1")
+    HealthCheck.add_to(api, "/health/", "api.healthcheck")
+    Auth.add_to(api, "/auth-token/", "api.auth")
 
-    # Client-managed job routes
-    api.add_resource(PluginJobList, "/pluginjobs/", endpoint="api.pluginjoblist")
-    api.add_resource(
-        PluginJob, "/pluginjobs/<string:job_id>/", endpoint="api.pluginjob"
+    # Client-managed job routes, which take a token
+    jobs = APIRouter(
+        prefix="/api/v1",
+        dependencies=[Depends(bearer_token), Depends(Auth.check_token)],
     )
-    api.add_resource(
-        PluginJobFile, "/pluginjobs/<string:job_id>/file/", endpoint="api.pluginjobfile"
-    )
-    api.add_resource(CopyJobList, "/copyjobs/", endpoint="api.copyjoblist")
-    api.add_resource(CopyJob, "/copyjobs/<string:job_id>/", endpoint="api.copyjob")
-    api.add_resource(UploadJobList, "/uploadjobs/", endpoint="api.uploadjoblist")
-    api.add_resource(
-        UploadJob, "/uploadjobs/<string:job_id>/", endpoint="api.uploadjob"
-    )
-    api.add_resource(DeleteJobList, "/deletejobs/", endpoint="api.deletejoblist")
-    api.add_resource(
-        DeleteJob, "/deletejobs/<string:job_id>/", endpoint="api.deletejob"
-    )
+    PluginJobList.add_to(jobs, "/pluginjobs/", "api.pluginjoblist")
+    PluginJob.add_to(jobs, "/pluginjobs/{job_id}/", "api.pluginjob")
+    PluginJobFile.add_to(jobs, "/pluginjobs/{job_id}/file/", "api.pluginjobfile")
+    CopyJobList.add_to(jobs, "/copyjobs/", "api.copyjoblist")
+    CopyJob.add_to(jobs, "/copyjobs/{job_id}/", "api.copyjob")
+    UploadJobList.add_to(jobs, "/uploadjobs/", "api.uploadjoblist")
+    UploadJob.add_to(jobs, "/uploadjobs/{job_id}/", "api.uploadjob")
+    DeleteJobList.add_to(jobs, "/deletejobs/", "api.deletejoblist")
+    DeleteJob.add_to(jobs, "/deletejobs/{job_id}/", "api.deletejob")
 
+    app.include_router(api)
+    app.include_router(jobs)
     return app
