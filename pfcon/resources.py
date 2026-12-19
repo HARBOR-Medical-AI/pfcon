@@ -590,7 +590,7 @@ class DeleteJobList(OpJobList):
     step = JobStep.DELETE
     parser = parser_delete
     params_file = "delete_params.json"
-    uses_storage_service = False
+    moves_files = False
 
     @override
     def _is_needed(self, job_id: str) -> bool:

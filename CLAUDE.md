@@ -112,7 +112,7 @@ Invariants enforced in the resources (keep them when changing anything):
 - **Run-as user.** Op-job containers run as pfcon's own uid/gid (`OpJobList.__init__`). Plugin containers run as `CONTAINER_USER`.
 - **Op-job resources.** Every op job runs with `OP_JOB_CPU_LIMIT` and `OP_JOB_MEMORY_LIMIT` (`OpJobList._op_job_resources`, defaults 1000 millicores and 256 MiB), never with the plugin's limits. pfcon ignores a `cpu_limit` or `memory_limit` sent with an op job, whatever its value (#173). Never refuse them: CUBE sends both with its copy and upload jobs. The suites' lifecycle tests send a tiny plugin's limits (`tests/plugin_limits.py`), with which Kubernetes kills a copy or upload job. The memory of an op job does not grow with the size or the number of its files (**Bounded memory**, below).
 - **Job-type labels.** Every container gets a `job_type` label, translated per backend via `AbstractManager.LABEL_KEYS`.
-- **Networks.** On Docker and Podman, Swift and S3 copy and upload jobs are created on pfcon's networks (found by `PFCON_SELECTOR`) and start only once they are on all of them: started first, a job's first request can fail before it joins them. Plugin and delete jobs never join them, and a delete job does not get the storage's key (`uses_storage_service`).
+- **Networks.** On Docker and Podman, Swift and S3 copy and upload jobs are created on pfcon's networks (found by `PFCON_SELECTOR`) and start only once they are on all of them: started first, a job's first request can fail before it joins them. Plugin and delete jobs never join them, and a delete job does not get the storage's key (`moves_files`).
 
 Only `zipfile` and `filesystem` storage handle data synchronously inside the plugin POST (`PluginJobList._process_data`).
 

@@ -308,8 +308,8 @@ class OpJobList(BaseJobList, ABC):
     parser: ClassVar[RequestParser]
     #: the file of the job's folder in which the worker finds its parameters
     params_file: ClassVar[str]
-    #: whether the worker moves files from or to the storage: Swift and S3 are services
-    uses_storage_service: ClassVar[bool] = True
+    #: whether the worker moves files between the storage and the job's folder
+    moves_files: ClassVar[bool] = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -363,7 +363,8 @@ class OpJobList(BaseJobList, ABC):
         worker = f"pfcon.{self.step}_worker"
         env: list[str] = []
         networks = None
-        if self.uses_storage_service:
+        # the modes that need an upload job are Swift and S3: the worker calls a service
+        if self.moves_files and self.requires_upload_job:
             env = self._storage_service_env()
             networks = self._storage_service_networks()
         return self._schedule_job(
@@ -377,12 +378,10 @@ class OpJobList(BaseJobList, ABC):
         )
 
     def _storage_service_env(self) -> list[str]:
-        """Return the settings with which a worker reaches Swift or S3, if used."""
+        """Return the settings with which a worker reaches Swift or S3."""
         if self.storage_env == "swift":
             return self._build_swift_env()
-        if self.storage_env == "s3":
-            return self._build_s3_env()
-        return []
+        return self._build_s3_env()
 
     def _build_swift_env(self) -> list[str]:
         """Return env var list with Swift credentials for op containers."""
@@ -408,10 +407,9 @@ class OpJobList(BaseJobList, ABC):
         ]
 
     def _storage_service_networks(self) -> list[str] | None:
-        """Return pfcon's networks for a Swift or S3 copy or upload job."""
-        # The job reaches its storage service on them, on Docker and Podman only. Other
-        # storage needs no service, and a Kubernetes pod shares the cluster's network.
-        if self.requires_upload_job and self.container_env == "docker":
+        """Return pfcon's networks, on which a worker reaches Swift or S3."""
+        # on Docker and Podman only: a Kubernetes pod shares the cluster's network
+        if self.container_env == "docker":
             return get_pfcon_networks(app.config["PFCON_SELECTOR"])
         return None
 
@@ -425,9 +423,9 @@ class OpJobList(BaseJobList, ABC):
             "gpu_limit": 0,
         }
 
-    def _get_op_image(self):
+    def _get_op_image(self) -> str:
         """Get the PFCON_OP_IMAGE, aborting with 500 if not configured."""
-        op_image = app.config.get("PFCON_OP_IMAGE")
+        op_image: str = app.config.get("PFCON_OP_IMAGE", "")
         if not op_image:
             abort(
                 500,
