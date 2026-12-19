@@ -19,7 +19,7 @@ from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
-from .compute.abstractmgr import JobStatus, MountsDict
+from .compute.abstractmgr import JobStatus
 from .base_resources import (
     BaseJob,
     BaseJobList,
@@ -236,17 +236,10 @@ class CopyJobList(BaseJobList):
 
         resources_dict = self._op_job_resources()
 
-        # For fslink: inputdir -> storebase root (read-only shared filesystem)
-        # For swift/s3: no input mount needed (copy worker reads from network)
-        if self.storage_env == "fslink":
-            if self.compute_volume_type in ("host", "docker_local_volume"):
-                inputdir_override = app.config.get("STOREBASE")
-            elif self.compute_volume_type == "kubernetes_pvc":
-                inputdir_override = ""  # PVC root
-            mounts_dict = self._build_key_mounts(job_id, inputdir_override)
-        else:
-            mounts_dict = self._build_key_mounts(job_id)
-            mounts_dict["inputdir_source"] = None  # swift/s3 copy reads from network
+        # An fslink copy reads the client's files where they are, in the storeBase. A
+        # Swift or S3 one reads from a service.
+        input_dir = "" if self.storage_env == "fslink" else None
+        mounts_dict = self._build_mounts(input_dir, self._key_folder(job_id))
 
         copy_env = []
         if self.storage_env == "swift":
@@ -413,20 +406,7 @@ class PluginJobList(BaseJobList):
             "memory_limit": args.memory_limit,
             "gpu_limit": args.gpu_limit,
         }
-        mounts_dict: MountsDict = {
-            "inputdir_source": None,
-            "inputdir_target": self.str_app_container_inputdir,
-            "outputdir_source": "",
-            "outputdir_target": self.str_app_container_outputdir,
-        }
-
-        if self.compute_volume_type in ("host", "docker_local_volume"):
-            storebase: str = app.config["STOREBASE"]
-            mounts_dict["inputdir_source"] = os.path.join(storebase, input_dir)
-            mounts_dict["outputdir_source"] = os.path.join(storebase, output_dir)
-        elif self.compute_volume_type == "kubernetes_pvc":
-            mounts_dict["inputdir_source"] = input_dir
-            mounts_dict["outputdir_source"] = output_dir
+        mounts_dict = self._build_mounts(input_dir, output_dir)
 
         d_compute = self._schedule_container(
             args.image,
@@ -645,8 +625,7 @@ class UploadJobList(BaseJobList):
 
         resources_dict = self._op_job_resources()
 
-        mounts_dict = self._build_key_mounts(job_id)
-        mounts_dict["inputdir_source"] = None  # upload worker needs no input mount
+        mounts_dict = self._build_mounts(None, self._key_folder(job_id))
         if self.storage_env == "swift":
             upload_env = self._build_swift_env()
         else:
@@ -733,8 +712,7 @@ class DeleteJobList(BaseJobList):
 
         resources_dict = self._op_job_resources()
 
-        mounts_dict = self._build_key_mounts(job_id)
-        mounts_dict["inputdir_source"] = None  # delete worker needs no input mount
+        mounts_dict = self._build_mounts(None, self._key_folder(job_id))
 
         d_compute = self._schedule_container(
             op_image,

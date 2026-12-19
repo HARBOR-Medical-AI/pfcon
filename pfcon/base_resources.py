@@ -213,38 +213,26 @@ class BaseJobList(JobResource):
                 response["s3_endpoint_url"] = s3_params["endpoint_url"]
         return response
 
-    def _build_key_mounts(
-        self, job_id: str, inputdir_source_override: str | None = None
-    ) -> MountsDict:
-        """Build the mounts of a container that mounts the storebase key directory.
+    def _build_mounts(self, input_dir: str | None, output_dir: str) -> MountsDict:
+        """Build a container's mounts from folders relative to the storeBase.
 
-        It handles the host, docker_local_volume and kubernetes_pvc volume types. An
-        inputdir_source_override replaces the default inputdir_source: the fslink copy
-        job's input is the storebase root.
+        An input_dir of None mounts no input, and an empty one the whole storeBase.
         """
-        mounts_dict: MountsDict = {
-            "inputdir_source": None,
+        return {
+            "inputdir_source": None
+            if input_dir is None
+            else self._mount_source(input_dir),
             "inputdir_target": self.str_app_container_inputdir,
-            "outputdir_source": "",
+            "outputdir_source": self._mount_source(output_dir),
             "outputdir_target": self.str_app_container_outputdir,
         }
-        key_subpath = self._key_folder(job_id)
 
-        if self.compute_volume_type in ("host", "docker_local_volume"):
-            storebase: str = app.config["STOREBASE"]
-            if inputdir_source_override is not None:
-                mounts_dict["inputdir_source"] = inputdir_source_override
-            else:
-                mounts_dict["inputdir_source"] = os.path.join(storebase, key_subpath)
-            mounts_dict["outputdir_source"] = os.path.join(storebase, key_subpath)
-        elif self.compute_volume_type == "kubernetes_pvc":
-            if inputdir_source_override is not None:
-                mounts_dict["inputdir_source"] = inputdir_source_override
-            else:
-                mounts_dict["inputdir_source"] = key_subpath
-            mounts_dict["outputdir_source"] = key_subpath
-
-        return mounts_dict
+    def _mount_source(self, folder: str) -> str:
+        """Return the source of a folder's mount: a path of the host, or of the PVC."""
+        if self.compute_volume_type == "kubernetes_pvc":
+            return folder
+        storebase: str = app.config["STOREBASE"]
+        return os.path.join(storebase, folder) if folder else storebase
 
     def _build_swift_env(self) -> list[str]:
         """Return env var list with Swift credentials for op containers."""
