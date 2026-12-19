@@ -1,7 +1,7 @@
 """The Swift or S3 storage of an op job, from the settings in its environment.
 
 pfcon gives each Swift or S3 copy job and upload job the settings of its storage, as
-environment variables (``BaseJobList._build_swift_env`` and ``_build_s3_env``). The
+environment variables (``OpJobList._build_swift_env`` and ``_build_s3_env``). The
 workers build their storage here. The op-job images run this module, so it imports a
 mode's storage client only when that mode is asked for.
 """
