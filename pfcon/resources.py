@@ -2,12 +2,13 @@ import io
 import os
 import logging
 import zipfile
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, override
 import jwt
 
-from flask import request, send_file, current_app as app
+from flask import Response, request, send_file, current_app as app
 from flask_restful import reqparse, abort, Resource
 from werkzeug.exceptions import HTTPException
 
@@ -411,111 +412,94 @@ class PluginJobFile(StorageResource):
     It does NOT schedule upload containers: the client schedules them.
     """
 
-    def get(self, job_id):
-        # the default is never sent: an out-of-network pfcon has zipfile storage only
-        content = io.BytesIO()
-        download_name = f"{job_id}.zip"
-        mimetype = "application/zip"
+    def get(self, job_id: str) -> Response:
+        """Send a job's output: the list of its files in JSON, or the files in a zip."""
+        output_path = request.args.get("job_output_path", "")
 
         if self.output_is_shared:
-            job_output_path = request.args.get("job_output_path", "")
-
-            if not job_output_path:
-                abort(400, message="job_output_path: query parameter is required")
-
-            job_output_path = job_output_path.strip("/")
-            outgoing_dir = self._local_path(job_output_path)
-
-            if not os.path.isdir(outgoing_dir):
-                abort(404)
-
-            storage: BaseStorage
-            if self.storage_env == "filesystem":
-                storage = FileSystemStorage(app.config)
-            else:
-                storage = FSLinkStorage(app.config)
-
-            try:
-                content = storage.get_data(
-                    job_id, outgoing_dir, job_output_path=job_output_path
-                )
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.exception(f"Error fetching job {job_id} output data")
-                abort(500, message=str(e))
-            download_name = f"{job_id}.json"
-            mimetype = "application/json"
-
-        elif self.requires_upload_job:
-            job_output_path = request.args.get("job_output_path", "")
-
-            if job_output_path:
-                job_output_path = job_output_path.lstrip("/")
-                job_dir = self._local_path(self._key_folder(job_id))
-                outgoing_dir = os.path.join(job_dir, "outgoing")
-
-                if not os.path.exists(outgoing_dir):
-                    os.mkdir(outgoing_dir)
-
-                object_storage: ObjectStorage
-                if self.storage_env == "swift":
-                    object_storage = SwiftStorage(app.config)
-                else:
-                    object_storage = S3Storage(app.config)
-                try:
-                    content = object_storage.get_output_metadata(
-                        job_id, outgoing_dir, job_output_path=job_output_path
-                    )
-                except HTTPException:
-                    raise
-                except Exception as e:
-                    logger.exception(f"Error fetching job {job_id} output metadata")
-                    abort(500, message=str(e))
-
-                download_name = f"{job_id}.json"
-                mimetype = "application/json"
-            else:
-                job_dir = self._local_path(self._key_folder(job_id))
-                if not os.path.isdir(job_dir):
-                    abort(404)
-
-                outgoing_dir = os.path.join(job_dir, "outgoing")
-                if not os.path.exists(outgoing_dir):
-                    os.mkdir(outgoing_dir)
-
-                storage = ZipFileStorage(app.config)
-                try:
-                    content = storage.get_data(job_id, outgoing_dir)
-                except HTTPException:
-                    raise
-                except Exception as e:
-                    logger.exception(f"Error fetching job {job_id} output data")
-                    abort(500, message=str(e))
+            content = self._list_shared_output(job_id, output_path)
+            extension = "json"
+        elif self.requires_upload_job and output_path:
+            content = self._list_uploaded_output(job_id, output_path)
+            extension = "json"
         else:
-            job_dir = self._local_path(self._key_folder(job_id))
-            if not os.path.isdir(job_dir):
-                abort(404)
-
-            outgoing_dir = os.path.join(job_dir, "outgoing")
-            if not os.path.exists(outgoing_dir):
-                os.mkdir(outgoing_dir)
-
-            if self.storage_env == "zipfile":
-                storage = ZipFileStorage(app.config)
-                try:
-                    content = storage.get_data(job_id, outgoing_dir)
-                except HTTPException:
-                    raise
-                except Exception as e:
-                    logger.exception(f"Error fetching job {job_id} output data")
-                    abort(500, message=str(e))
+            content = self._zip_output(job_id)
+            extension = "zip"
 
         logger.info(f"Successfully retrieved job {job_id} output data")
 
         return send_file(
-            content, download_name=download_name, as_attachment=True, mimetype=mimetype
+            content,
+            download_name=f"{job_id}.{extension}",
+            as_attachment=True,
+            mimetype=f"application/{extension}",
         )
+
+    def _list_shared_output(self, job_id: str, output_path: str) -> io.BytesIO:
+        """List the files that a plugin wrote into the client's own filesystem."""
+        if not output_path:
+            abort(400, message="job_output_path: query parameter is required")
+
+        output_path = output_path.strip("/")
+        output_dir = self._local_path(output_path)
+        if not os.path.isdir(output_dir):
+            abort(404)
+
+        storage: BaseStorage
+        if self.storage_env == "filesystem":
+            storage = FileSystemStorage(app.config)
+        else:
+            storage = FSLinkStorage(app.config)
+
+        with self._storage_errors(job_id):
+            content = storage.get_data(job_id, output_dir, job_output_path=output_path)
+        return content
+
+    def _list_uploaded_output(self, job_id: str, output_path: str) -> io.BytesIO:
+        """List the files of an output by the paths that its upload job gives them."""
+        outgoing_dir = self._make_outgoing_dir(job_id)
+
+        storage: ObjectStorage
+        if self.storage_env == "swift":
+            storage = SwiftStorage(app.config)
+        else:
+            storage = S3Storage(app.config)
+
+        with self._storage_errors(job_id):
+            content = storage.get_output_metadata(
+                job_id, outgoing_dir, job_output_path=output_path.lstrip("/")
+            )
+        return content
+
+    def _zip_output(self, job_id: str) -> io.BytesIO:
+        """Zip the files of an output that is still in the job's folder."""
+        if not os.path.isdir(self._local_path(self._key_folder(job_id))):
+            abort(404)
+
+        outgoing_dir = self._make_outgoing_dir(job_id)
+        storage = ZipFileStorage(app.config)
+        with self._storage_errors(job_id):
+            content = storage.get_data(job_id, outgoing_dir)
+        return content
+
+    def _make_outgoing_dir(self, job_id: str) -> str:
+        """Return the folder of a job's output, made if the plugin has left none."""
+        outgoing_dir = self._local_path(self._key_folder(job_id, "outgoing"))
+        if not os.path.exists(outgoing_dir):
+            os.mkdir(outgoing_dir)
+        return outgoing_dir
+
+    @staticmethod
+    @contextmanager
+    def _storage_errors(job_id: str) -> Iterator[None]:
+        """Answer a storage's error with a 500, but let its HTTPException through."""
+        try:
+            yield
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception(f"Error fetching job {job_id} output data")
+            abort(500, message=str(e))
 
 
 # ---------------------------------------------------------------------------
