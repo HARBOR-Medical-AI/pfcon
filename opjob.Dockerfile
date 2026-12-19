@@ -5,9 +5,9 @@
 #   docker build -f opjob.Dockerfile --build-arg STORAGE_ENV=swift -t <name> .
 #   docker build -f opjob.Dockerfile --build-arg STORAGE_ENV=s3 -t <name> .
 #
-# The image holds the workers, pfcon/storage and, for swift or s3, the storage client at the
-# versions of uv.lock, with urllib3 for swift. The workers must import nothing else of
-# pfcon's: see CLAUDE.md.
+# The image holds the workers, the module they share (pfcon/worker.py), pfcon/storage and, for
+# swift or s3, the storage client at the versions of uv.lock, with urllib3 for swift. The
+# workers must import nothing else of pfcon's: see CLAUDE.md.
 #
 
 # `uv export` lists the dependency group of the storage mode with the hashes of every
@@ -44,7 +44,7 @@ RUN if [ -s /tmp/requirements.txt ]; then \
     fi \
     && rm /tmp/requirements.txt
 
-COPY pfcon/__init__.py pfcon/copy_worker.py pfcon/upload_worker.py pfcon/delete_worker.py /app/pfcon/
+COPY pfcon/__init__.py pfcon/worker.py pfcon/copy_worker.py pfcon/upload_worker.py pfcon/delete_worker.py /app/pfcon/
 COPY pfcon/storage /app/pfcon/storage
 
 WORKDIR /app
