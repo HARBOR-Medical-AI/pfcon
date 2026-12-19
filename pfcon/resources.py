@@ -19,6 +19,7 @@ from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
+from .storage.storagemanager import is_plain_path
 from .compute.abstractmgr import JobStatus, ResourcesDict
 from .base_resources import (
     BaseJob,
@@ -288,8 +289,8 @@ class PluginJobList(BaseJobList):
 
     def _make_output_dir(self, args: Any, job_id: str) -> str:
         """Return the storeBase folder in which a plugin writes its output."""
-        if self.output_is_shared:  # the client has made it
-            shared_dir: str = args.output_dir.strip("/")
+        if self.output_is_shared:
+            shared_dir: str = args.output_dir  # the client has made it
             return shared_dir
 
         output_dir = self._key_folder(job_id, "outgoing")
@@ -305,8 +306,8 @@ class PluginJobList(BaseJobList):
         output_dir = self._key_folder(job_id, "outgoing")
 
         if self.pfcon_innetwork and self.storage_env == "filesystem":
-            input_dir = args.input_dirs[0].strip("/")
-            output_dir = args.output_dir.strip("/")
+            input_dir = args.input_dirs[0]
+            output_dir = args.output_dir
             incoming_dir = self._local_path(input_dir)
             storage: BaseStorage = FileSystemStorage(app.config)
 
@@ -382,6 +383,9 @@ class PluginJobList(BaseJobList):
         With fslink, swift or s3, the plugin POST never reads input_dirs: the copy
         worker already staged the data in key-<jid>/incoming/. Filesystem storage uses
         args.input_dirs[0] directly, so it must be there and not empty.
+
+        The plugin's container mounts the folders that the client shares with pfcon. So
+        their paths must be plain, and lose their outer slashes here.
         """
         if self.pfcon_innetwork:
             if not self.requires_copy_job and not args.input_dirs:
@@ -391,6 +395,11 @@ class PluginJobList(BaseJobList):
         else:
             if request.files["data_file"] is None:
                 abort(400, message="data_file: field is required")
+
+        if self.output_is_shared:
+            args.output_dir = _plain_folder("output_dir", args.output_dir)
+            if not self.requires_copy_job:
+                args.input_dirs[0] = _plain_folder("input_dirs", args.input_dirs[0])
 
         if len(args.entrypoint) == 0:
             abort(400, message="entrypoint: cannot be empty")
@@ -440,7 +449,7 @@ class PluginJobFile(StorageResource):
         if not output_path:
             abort(400, message="job_output_path: query parameter is required")
 
-        output_path = output_path.strip("/")
+        output_path = _plain_folder("job_output_path", output_path)
         output_dir = self._local_path(output_path)
         if not os.path.isdir(output_dir):
             abort(404)
@@ -624,6 +633,16 @@ class DeleteJob(BaseJob):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _plain_folder(field: str, path: str) -> str:
+    """Return the storeBase folder that a client names, or abort if it is not plain."""
+    # An fslink listing deletes the links in this folder, and a plugin may write to it.
+    # So it is never the whole storeBase, nor outside it.
+    folder = path.strip("/")
+    if not is_plain_path(folder):
+        abort(400, message=f"{field}: Invalid path: {path}")
+    return folder
 
 
 def _build_app_cmd(args, args_path_flags, entrypoint, plugin_type, inputdir, outputdir):

@@ -481,6 +481,55 @@ class TestPluginOutput(JobStepsTestBase):
                     self.assertEqual(response.json["message"], message)
 
 
+class TestSharedFolders(JobStepsTestBase):
+    """Tests of the folders that a client shares with pfcon, in the storeBase itself."""
+
+    NOT_PLAIN = ("/", "//", ".", "..", "../outside", "home/foo/../bar", "home//bar")
+
+    def test_an_output_is_listed_at_a_plain_path_only(self):
+        """The fslink list deletes the links it finds: elsewhere, they are CUBE's."""
+        self._write("home/bar/a.chrislink")
+        for storage in ("fslink", "filesystem"):
+            for path in self.NOT_PLAIN:
+                with self.subTest(storage, path=path), self._mode(storage):
+                    response = self._get_output(path)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.json["message"],
+                        f"job_output_path: Invalid path: {path}",
+                    )
+        self.assertTrue(os.path.exists(f"{self.tmpdir}/home/bar/a.chrislink"))
+
+    def test_a_plugin_mounts_plain_paths_only(self):
+        """It could write to every user's files, or read them."""
+        for storage, field in (
+            ("fslink", "output_dir"),
+            ("filesystem", "output_dir"),
+            ("filesystem", "input_dirs"),
+        ):
+            for path in ("", *self.NOT_PLAIN):
+                self._jobs_there(copy=JobStatus.finishedSuccessfully)
+                with self.subTest(storage, field=field, path=path), self._mode(storage):
+                    response = self._post("plugin", **{field: path})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.json["message"], f"{field}: Invalid path: {path}"
+                    )
+                    self.mgr.schedule_job.assert_not_called()
+
+    def test_swift_and_s3_take_any_path(self):
+        """It names objects only: the plugin writes to the job's folder."""
+        for storage in ("swift", "s3"):
+            with self.subTest(storage), self._mode(storage):
+                self._jobs_there(copy=JobStatus.finishedSuccessfully)
+                response = self._post("plugin", output_dir="/")
+                self.assertEqual(response.status_code, 201)
+                mounts = self.mgr.schedule_job.call_args.args[7]
+                outgoing = f"{HOST_STOREBASE}/key-jid-1/outgoing"
+                self.assertEqual(mounts["outputdir_source"], outgoing)
+                self.assertEqual(self._get_output("a/../b").status_code, 200)
+
+
 class TestJobFolderRemoval(JobStepsTestBase):
     """Tests of the job's folder, which its delete job empties but cannot remove."""
 
