@@ -1,5 +1,4 @@
 import io
-import json
 import os
 import logging
 import zipfile
@@ -19,13 +18,13 @@ from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
-from .compute.abstractmgr import JobStatus
+from .compute.abstractmgr import JobStatus, ResourcesDict
 from .base_resources import (
     BaseJob,
     BaseJobList,
     JobStep,
+    OpJobList,
     StorageResource,
-    skipped_job_response,
 )
 
 
@@ -187,78 +186,41 @@ parser_delete.add_argument("jid", dest="jid", required=True, location="form")
 # ---------------------------------------------------------------------------
 
 
-class CopyJobList(BaseJobList):
-    """Resource for scheduling and listing copy jobs.
+class CopyJobList(OpJobList):
+    """Resource for scheduling copy jobs, for fslink, Swift and S3 storage only.
 
-    POST schedules an async copy container for fslink, swift or s3 storage. For other
-    storage modes the copy is a no-op. POST is idempotent: it returns the status of
+    For other storage the copy is a no-op. POST is idempotent: it returns the status of
     the copy container that is there, unless that one failed or is undefined.
     """
 
     step = JobStep.COPY
+    parser = parser_copy
+    params_file = "job_params.json"
 
-    def post(self):
-        args = parser_copy.parse_args()
-        job_id = args.jid.lstrip("/")
+    @override
+    def _is_needed(self, job_id: str) -> bool:
+        return self.requires_copy_job
 
-        logger.info(f"Received copy job request for {job_id}")
-
-        # No-op for storage modes that don't need async copy
-        if not self.requires_copy_job:
-            return {"compute": skipped_job_response(job_id, self.step)}, 201
-
-        d_compute = self._existing_job(job_id)
-        if d_compute is not None:
-            return {"compute": d_compute}, 201
-
-        key_dir = self._local_path(self._key_folder(job_id))
-        incoming_dir = os.path.join(key_dir, "incoming")
-        os.makedirs(incoming_dir, exist_ok=True)
-
-        # Save parameters for the copy worker
-        params = {
+    @override
+    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+        return {
             "jid": job_id,
             "storage_env": self.storage_env,
             "input_dirs": args.input_dirs,
             "output_dir": args.output_dir,
         }
-        params_file = os.path.join(key_dir, "job_params.json")
-        with open(params_file, "w") as f:
-            json.dump(params, f)
 
-        op_image = self._get_op_image()
-        copy_cmd = [
-            "python",
-            "-m",
-            "pfcon.copy_worker",
-            self.str_app_container_outputdir,
-        ]
+    @override
+    def _worker_input_dir(self) -> str | None:
+        """Return the whole storeBase for fslink: the others read from a service."""
+        return "" if self.storage_env == "fslink" else None
 
-        resources_dict = self._op_job_resources()
-
-        # An fslink copy reads the client's files where they are, in the storeBase. A
-        # Swift or S3 one reads from a service.
-        input_dir = "" if self.storage_env == "fslink" else None
-        mounts_dict = self._build_mounts(input_dir, self._key_folder(job_id))
-
-        copy_env = []
-        if self.storage_env == "swift":
-            copy_env = self._build_swift_env()
-        elif self.storage_env == "s3":
-            copy_env = self._build_s3_env()
-
-        d_compute = self._schedule_container(
-            op_image,
-            copy_cmd,
-            job_id,
-            resources_dict,
-            copy_env,
-            mounts_dict,
-            op_job=True,
-            networks=self._storage_service_networks(),
-        )
-
-        return {"compute": d_compute}, 201
+    @override
+    def _write_params(self, job_id: str, params: dict[str, Any]) -> None:
+        """Make the job's folder first: a copy is the first step of a run."""
+        incoming_dir = self._local_path(self._key_folder(job_id, "incoming"))
+        os.makedirs(incoming_dir, exist_ok=True)
+        super()._write_params(job_id, params)
 
 
 class CopyJob(BaseJob):
@@ -387,7 +349,10 @@ class PluginJobList(BaseJobList):
         logger.info(f"Successfully stored job {job_id} input data")
         return input_dir, output_dir, d_info
 
-    def _process_compute(self, args, job_id, input_dir, output_dir):
+    def _process_compute(
+        self, args: Any, job_id: str, input_dir: str, output_dir: str
+    ) -> dict[str, str]:
+        """Schedule the plugin's job, and return the response for it."""
         if app.config.get("ENABLE_HOME_WORKAROUND"):
             args.env.append("HOME=/tmp")
 
@@ -399,25 +364,16 @@ class PluginJobList(BaseJobList):
             self.str_app_container_inputdir,
             self.str_app_container_outputdir,
         )
-
-        resources_dict = {
+        resources_dict: ResourcesDict = {
             "number_of_workers": args.number_of_workers,
             "cpu_limit": args.cpu_limit,
             "memory_limit": args.memory_limit,
             "gpu_limit": args.gpu_limit,
         }
         mounts_dict = self._build_mounts(input_dir, output_dir)
-
-        d_compute = self._schedule_container(
-            args.image,
-            cmd,
-            job_id,
-            resources_dict,
-            args.env,
-            mounts_dict,
+        return self._schedule_job(
+            job_id, args.image, cmd, resources_dict, args.env, mounts_dict
         )
-
-        return d_compute
 
     def _validate_data(self, args):
         """Abort with a 400 unless the request has what the storage mode needs.
@@ -567,7 +523,7 @@ class PluginJobFile(StorageResource):
 # ---------------------------------------------------------------------------
 
 
-class UploadJobList(BaseJobList):
+class UploadJobList(OpJobList):
     """Resource for scheduling upload jobs, for Swift and S3 storage only.
 
     For other storage the upload is a no-op. POST is idempotent: it returns the status
@@ -575,18 +531,16 @@ class UploadJobList(BaseJobList):
     """
 
     step = JobStep.UPLOAD
+    parser = parser_upload
+    params_file = "upload_params.json"
 
-    def post(self):
-        args = parser_upload.parse_args()
-        job_id = args.jid.lstrip("/")
-        job_output_path = args.job_output_path.lstrip("/")
+    @override
+    def _is_needed(self, job_id: str) -> bool:
+        return self.requires_upload_job
 
-        logger.info(f"Received upload job request for {job_id}")
-
-        # No-op for storage modes that don't need async upload
-        if not self.requires_upload_job:
-            return {"compute": skipped_job_response(job_id, self.step)}, 201
-
+    @override
+    def _check_order(self, job_id: str) -> None:
+        """Abort with a 409 unless the plugin job has finished, well or not."""
         plugin_info = self._find_job_info(JobStep.PLUGIN, job_id)
         if plugin_info is None:
             abort(
@@ -605,44 +559,13 @@ class UploadJobList(BaseJobList):
                 f"job must finish before uploading.",
             )
 
-        d_compute = self._existing_job(job_id)
-        if d_compute is not None:
-            return {"compute": d_compute}, 201
-
-        # Write upload parameters to disk
-        key_dir = self._local_path(self._key_folder(job_id))
-        params = {
+    @override
+    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+        return {
             "jid": job_id,
-            "job_output_path": job_output_path,
+            "job_output_path": args.job_output_path.lstrip("/"),
             "storage_env": self.storage_env,
         }
-        params_file = os.path.join(key_dir, "upload_params.json")
-        with open(params_file, "w") as f:
-            json.dump(params, f)
-
-        op_image = self._get_op_image()
-        upload_cmd = ["python", "-m", "pfcon.upload_worker", "/share/outgoing"]
-
-        resources_dict = self._op_job_resources()
-
-        mounts_dict = self._build_mounts(None, self._key_folder(job_id))
-        if self.storage_env == "swift":
-            upload_env = self._build_swift_env()
-        else:
-            upload_env = self._build_s3_env()
-
-        d_compute = self._schedule_container(
-            op_image,
-            upload_cmd,
-            job_id,
-            resources_dict,
-            upload_env,
-            mounts_dict,
-            op_job=True,
-            networks=self._storage_service_networks(),
-        )
-
-        return {"compute": d_compute}, 201
 
 
 class UploadJob(BaseJob):
@@ -656,7 +579,7 @@ class UploadJob(BaseJob):
 # ---------------------------------------------------------------------------
 
 
-class DeleteJobList(BaseJobList):
+class DeleteJobList(OpJobList):
     """Resource for scheduling async data deletion jobs.
 
     POST schedules a container that removes the job's storebase data. POST is
@@ -665,66 +588,31 @@ class DeleteJobList(BaseJobList):
     """
 
     step = JobStep.DELETE
+    parser = parser_delete
+    params_file = "delete_params.json"
+    uses_storage_service = False
 
-    def post(self):
-        args = parser_delete.parse_args()
-        job_id = args.jid.lstrip("/")
+    @override
+    def _is_needed(self, job_id: str) -> bool:
+        return os.path.isdir(self._local_path(self._key_folder(job_id)))
 
-        logger.info(f"Received delete job request for {job_id}")
-
-        key_dir = self._local_path(self._key_folder(job_id))
-
-        if not os.path.isdir(key_dir):
-            # Nothing to delete — return success immediately
-            return {"compute": skipped_job_response(job_id, self.step)}, 201
-
-        # Ensure no sibling jobs are still running
-        non_terminal = (JobStatus.started, JobStatus.notStarted)
-
+    @override
+    def _check_order(self, job_id: str) -> None:
+        """Abort with a 409 while another job of the run is active."""
         for step in (JobStep.COPY, JobStep.PLUGIN, JobStep.UPLOAD):
-            sibling_info = self._find_job_info(step, job_id)
-            if sibling_info is not None and sibling_info.status in non_terminal:
+            info = self._find_job_info(step, job_id)
+            if info and info.status in (JobStatus.started, JobStatus.notStarted):
                 abort(
                     409,
                     message=f"The {step} job is still active "
-                    f"(status: {sibling_info.status.value}). "
+                    f"(status: {info.status.value}). "
                     f"All jobs must finish before scheduling "
                     f"a delete job.",
                 )
 
-        d_compute = self._existing_job(job_id)
-        if d_compute is not None:
-            return {"compute": d_compute}, 201
-
-        # Write delete parameters for the worker
-        params = {"jid": job_id}
-        params_file = os.path.join(key_dir, "delete_params.json")
-        with open(params_file, "w") as f:
-            json.dump(params, f)
-
-        op_image = self._get_op_image()
-        delete_cmd = [
-            "python",
-            "-m",
-            "pfcon.delete_worker",
-            self.str_app_container_outputdir,
-        ]
-
-        resources_dict = self._op_job_resources()
-
-        mounts_dict = self._build_mounts(None, self._key_folder(job_id))
-
-        d_compute = self._schedule_container(
-            op_image,
-            delete_cmd,
-            job_id,
-            resources_dict,
-            [],
-            mounts_dict,
-            op_job=True,
-        )
-
-        return {"compute": d_compute}, 201
+    @override
+    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+        return {"jid": job_id}
 
 
 class DeleteJob(BaseJob):

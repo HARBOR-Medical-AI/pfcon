@@ -4,8 +4,10 @@ Every job-type resource reuses them for its initialization, container scheduling
 status queries and container removal.
 """
 
-import os
+import json
 import logging
+import os
+from abc import ABC, abstractmethod
 from enum import StrEnum
 from functools import cached_property
 from typing import Any, ClassVar, override
@@ -13,6 +15,7 @@ from typing import Any, ClassVar, override
 from flask import current_app as app
 from flask import request
 from flask_restful import abort, Resource
+from flask_restful.reqparse import RequestParser
 
 from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
@@ -178,13 +181,12 @@ class JobResource(StorageResource):
 
 
 class BaseJobList(JobResource):
-    """Base class for job-list resources that schedule containers.
+    """Base class of the job lists: GET gives the server's info, and POST a new job."""
 
-    It holds what they share: __init__, a job's mounts and storage environment, and the
-    scheduling of its container.
-    """
+    #: whether a job can start again from its beginning at any time
+    restartable: ClassVar[bool] = False
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
 
         self.compute_volume_type: str = app.config["COMPUTE_VOLUME_TYPE"]
@@ -234,6 +236,160 @@ class BaseJobList(JobResource):
         storebase: str = app.config["STOREBASE"]
         return os.path.join(storebase, folder) if folder else storebase
 
+    def _existing_job(self, job_id: str) -> dict[str, str] | None:
+        """Return the response for the job of an earlier POST, if it is to be kept.
+
+        A failed or undefined job is removed, so that this POST schedules a new one.
+        """
+        job_name = self.step.job_name(job_id)
+        job = self._find_job(job_name)
+        if job is None:
+            return None
+
+        job_info = self.compute_mgr.get_job_info(job)
+        if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
+            self.compute_mgr.remove_job(job)
+            logger.info(f"Removed failed job {job_name}, will re-schedule")
+            return None
+
+        logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
+        return job_response(job_id, job_info, self._get_job_logs(job))
+
+    def _schedule_job(
+        self,
+        job_id: str,
+        image: str,
+        cmd: list[str],
+        resources_dict: ResourcesDict,
+        env: list[str],
+        mounts_dict: MountsDict,
+        networks: list[str] | None = None,
+    ) -> dict[str, str]:
+        """Schedule the step's job on the cluster, and return the response for it.
+
+        The container joins the given networks before it starts.
+        """
+        job_name = self.step.job_name(job_id)
+        logger.info(f"Scheduling job {job_name} on the {self.container_env} cluster")
+
+        try:
+            job = self.compute_mgr.schedule_job(
+                Image(image),
+                cmd,
+                job_name,
+                resources_dict,
+                env,
+                self.user.get_uid(),
+                self.user.get_gid(),
+                mounts_dict,
+                extra_labels={"job_type": self.step.value},
+                networks=networks,
+                restartable=self.restartable,
+            )
+        except ManagerException as e:
+            logger.error(
+                f"Error from {self.container_env} while scheduling "
+                f"job {job_name}, detail: {str(e)}"
+            )
+            abort(e.status_code, message=str(e))
+
+        job_info = self.compute_mgr.get_job_info(job)
+
+        logger.info(
+            f"Successful job {job_name} schedule response from "
+            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
+        )
+        return job_response(job_id, job_info)
+
+
+class OpJobList(BaseJobList, ABC):
+    """Base class of the lists of pfcon's own jobs: copy, upload and delete.
+
+    They share one recipe, ``post``. A subclass says when its step is needed, what must
+    come before it, and what its worker gets. The worker is ``pfcon.<step>_worker``.
+    """
+
+    restartable = True
+    #: the parser of the step's POST
+    parser: ClassVar[RequestParser]
+    #: the file of the job's folder in which the worker finds its parameters
+    params_file: ClassVar[str]
+    #: whether the worker moves files from or to the storage: Swift and S3 are services
+    uses_storage_service: ClassVar[bool] = True
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        # an op job runs as pfcon itself, the owner of the job's folder
+        self.user = ContainerUser(os.getuid(), os.getgid())
+
+    def post(self) -> tuple[dict[str, Any], int]:
+        """Schedule the step's job, unless the step needs none or its job is there."""
+        args = self.parser.parse_args()
+        job_id: str = args.jid.lstrip("/")
+        logger.info(f"Received {self.step} job request for {job_id}")
+
+        if not self._is_needed(job_id):
+            return {"compute": skipped_job_response(job_id, self.step)}, 201
+
+        self._check_order(job_id)
+
+        d_compute = self._existing_job(job_id)
+        if d_compute is None:
+            self._write_params(job_id, self._worker_params(job_id, args))
+            d_compute = self._schedule_worker(job_id)
+        return {"compute": d_compute}, 201
+
+    @abstractmethod
+    def _is_needed(self, job_id: str) -> bool:
+        """Tell whether the step has anything to do for this job."""
+        ...
+
+    def _check_order(self, job_id: str) -> None:
+        """Abort with a 409 when the step comes too early."""
+
+    @abstractmethod
+    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+        """Return the worker's parameters, from the arguments of the request."""
+        ...
+
+    def _worker_input_dir(self) -> str | None:
+        """Return the storeBase folder that the worker reads from, if any."""
+        return None
+
+    def _write_params(self, job_id: str, params: dict[str, Any]) -> None:
+        """Write the worker's parameters to the job's folder, which it mounts."""
+        path = self._local_path(self._key_folder(job_id, self.params_file))
+        with open(path, "w") as f:
+            json.dump(params, f)
+
+    def _schedule_worker(self, job_id: str) -> dict[str, str]:
+        """Schedule the step's worker, and return the response for its job."""
+        image = self._get_op_image()
+        worker = f"pfcon.{self.step}_worker"
+        env: list[str] = []
+        networks = None
+        if self.uses_storage_service:
+            env = self._storage_service_env()
+            networks = self._storage_service_networks()
+        return self._schedule_job(
+            job_id,
+            image,
+            ["python", "-m", worker, self.str_app_container_outputdir],
+            self._op_job_resources(),
+            env,
+            self._build_mounts(self._worker_input_dir(), self._key_folder(job_id)),
+            networks,
+        )
+
+    def _storage_service_env(self) -> list[str]:
+        """Return the settings with which a worker reaches Swift or S3, if used."""
+        if self.storage_env == "swift":
+            return self._build_swift_env()
+        if self.storage_env == "s3":
+            return self._build_s3_env()
+        return []
+
     def _build_swift_env(self) -> list[str]:
         """Return env var list with Swift credentials for op containers."""
         swift_params = app.config["SWIFT_CONNECTION_PARAMS"]
@@ -257,68 +413,7 @@ class BaseJobList(JobResource):
             f"S3_BUCKET_NAME={s3_bucket}",
         ]
 
-    def _schedule_container(
-        self,
-        image,
-        cmd,
-        job_id,
-        resources_dict,
-        env_vars,
-        mounts_dict,
-        op_job=False,
-        networks=None,
-    ):
-        """Schedule the step's job on the cluster, and return the response for it.
-
-        An op_job is one of pfcon's copy, upload and delete jobs. It runs as pfcon's own
-        uid and gid, the owner of the job's folder. It can start again from its
-        beginning at any time.
-
-        The container joins the given networks before it starts.
-        """
-        job_name = self.step.job_name(job_id)
-        logger.info(f"Scheduling job {job_name} on the {self.container_env} cluster")
-
-        uid: int | None
-        gid: int | None
-        if op_job:
-            uid = os.getuid()
-            gid = os.getgid()
-        else:
-            uid = self.user.get_uid()
-            gid = self.user.get_gid()
-
-        try:
-            job = self.compute_mgr.schedule_job(
-                image,
-                cmd,
-                job_name,
-                resources_dict,
-                env_vars,
-                uid,
-                gid,
-                mounts_dict,
-                extra_labels={"job_type": self.step.value},
-                networks=networks,
-                restartable=op_job,
-            )
-        except ManagerException as e:
-            logger.error(
-                f"Error from {self.container_env} while scheduling "
-                f"job {job_name}, detail: {str(e)}"
-            )
-            abort(e.status_code, message=str(e))
-
-        job_info = self.compute_mgr.get_job_info(job)
-
-        logger.info(
-            f"Successful job {job_name} schedule response from "
-            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
-        )
-
-        return job_response(job_id, job_info)
-
-    def _storage_service_networks(self):
+    def _storage_service_networks(self) -> list[str] | None:
         """Return pfcon's networks for a Swift or S3 copy or upload job."""
         # The job reaches its storage service on them, on Docker and Podman only. Other
         # storage needs no service, and a Kubernetes pod shares the cluster's network.
@@ -345,25 +440,6 @@ class BaseJobList(JobResource):
                 message="PFCON_OP_IMAGE must be configured for async operation jobs",
             )
         return op_image
-
-    def _existing_job(self, job_id: str) -> dict[str, str] | None:
-        """Return the response for the job of an earlier POST, if it is to be kept.
-
-        A failed or undefined job is removed, so that this POST schedules a new one.
-        """
-        job_name = self.step.job_name(job_id)
-        job = self._find_job(job_name)
-        if job is None:
-            return None
-
-        job_info = self.compute_mgr.get_job_info(job)
-        if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
-            self.compute_mgr.remove_job(job)
-            logger.info(f"Removed failed job {job_name}, will re-schedule")
-            return None
-
-        logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
-        return job_response(job_id, job_info, self._get_job_logs(job))
 
 
 class BaseJob(JobResource):
