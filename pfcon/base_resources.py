@@ -6,8 +6,9 @@ status queries and container removal.
 
 import os
 import logging
+from enum import StrEnum
 from functools import cached_property
-from typing import Any, override
+from typing import Any, ClassVar, override
 
 from flask import current_app as app
 from flask import request
@@ -16,12 +17,14 @@ from flask_restful import abort, Resource
 from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
     AbstractManager,
+    Image,
     ManagerException,
     JobInfo,
     JobName,
     JobStatus,
     MountsDict,
     ResourcesDict,
+    TimeStamp,
 )
 from .compute.container_user import ContainerUser
 from .compute.dockermgr import DockerManager
@@ -43,8 +46,52 @@ def get_compute_mgr(container_env: str) -> AbstractManager[Any]:
     raise ValueError(f"Unsupported CONTAINER_ENV {container_env!r}")
 
 
+class JobStep(StrEnum):
+    """A step of a plugin run, each a job of its own in the cluster."""
+
+    COPY = "copy"
+    PLUGIN = "plugin"
+    UPLOAD = "upload"
+    DELETE = "delete"
+
+    def job_name(self, job_id: str) -> JobName:
+        """Return the name of a run's job: the plugin's is the client's id alone."""
+        return JobName(job_id if self is JobStep.PLUGIN else f"{job_id}-{self}")
+
+
+def job_response(job_id: str, info: JobInfo, logs: str = "") -> dict[str, str]:
+    """Return what pfcon answers about a job, under the id that the client gave it."""
+    return {
+        "jid": job_id,
+        "image": info.image,
+        "cmd": info.cmd,
+        "status": info.status.value,
+        "message": info.message,
+        "timestamp": info.timestamp,
+        "logs": logs,
+    }
+
+
+def skipped_job_response(job_id: str, step: JobStep) -> dict[str, str]:
+    """Return what pfcon answers for a step that needs no job: a success."""
+    info = JobInfo(
+        name=step.job_name(job_id),
+        image=Image(""),
+        cmd="",
+        timestamp=TimeStamp(""),
+        message=f"{step}Skipped",
+        status=JobStatus.finishedSuccessfully,
+    )
+    return job_response(job_id, info)
+
+
 class JobResource(Resource):
-    """Base class of the resources that look jobs up in the compute environment."""
+    """Base class of the resources that look jobs up in the compute environment.
+
+    A subclass names the ``step`` whose jobs it handles.
+    """
+
+    step: ClassVar[JobStep]
 
     def __init__(self):
         super().__init__()
@@ -71,21 +118,21 @@ class JobResource(Resource):
             # not abort: flask-restful would log a 5xx again, with a long traceback
             return {"message": str(e)}, e.status_code
 
-    def _find_job(self, job_name: str) -> Any | None:
+    def _find_job(self, job_name: JobName) -> Any | None:
         """Return a job of the cluster, or None when the cluster does not have it.
 
         Any other error ends the request with its status: the job may be there, and run.
         """
         try:
-            return self.compute_mgr.get_job(JobName(job_name))
+            return self.compute_mgr.get_job(job_name)
         except ManagerException as e:
             if e.status_code != 404:
                 raise
             return None
 
-    def _find_job_info(self, job_name: str) -> JobInfo | None:
-        """Return the info of a job, or None when the cluster does not have the job."""
-        job = self._find_job(job_name)
+    def _find_job_info(self, step: JobStep, job_id: str) -> JobInfo | None:
+        """Return the info of a run's job, or None when the cluster does not have it."""
+        job = self._find_job(step.job_name(job_id))
         return None if job is None else self.compute_mgr.get_job_info(job)
 
     def _get_job_logs(self, job: Any) -> str:
@@ -197,16 +244,14 @@ class BaseJobList(JobResource):
         self,
         image,
         cmd,
-        job_name,
+        job_id,
         resources_dict,
         env_vars,
         mounts_dict,
-        jid_for_response=None,
         op_job=False,
-        job_type=None,
         networks=None,
     ):
-        """Schedule a container on the cluster and return the standard response.
+        """Schedule the step's job on the cluster, and return the response for it.
 
         An op_job is one of pfcon's copy, upload and delete jobs. It runs as pfcon's own
         uid and gid, the owner of the job's folder. It can start again from its
@@ -214,8 +259,7 @@ class BaseJobList(JobResource):
 
         The container joins the given networks before it starts.
         """
-        jid = jid_for_response or job_name
-
+        job_name = self.step.job_name(job_id)
         logger.info(f"Scheduling job {job_name} on the {self.container_env} cluster")
 
         uid: int | None
@@ -227,10 +271,6 @@ class BaseJobList(JobResource):
             uid = self.user.get_uid()
             gid = self.user.get_gid()
 
-        extra_labels = {}
-        if job_type:
-            extra_labels["job_type"] = job_type
-
         try:
             job = self.compute_mgr.schedule_job(
                 image,
@@ -241,7 +281,7 @@ class BaseJobList(JobResource):
                 uid,
                 gid,
                 mounts_dict,
-                extra_labels=extra_labels,
+                extra_labels={"job_type": self.step.value},
                 networks=networks,
                 restartable=op_job,
             )
@@ -259,15 +299,7 @@ class BaseJobList(JobResource):
             f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
 
-        return job, {
-            "jid": jid,
-            "image": job_info.image,
-            "cmd": job_info.cmd,
-            "status": job_info.status.value,
-            "message": job_info.message,
-            "timestamp": job_info.timestamp,
-            "logs": "",
-        }
+        return job_response(job_id, job_info)
 
     def _storage_service_networks(self):
         """Return pfcon's networks for a Swift or S3 copy or upload job."""
@@ -297,46 +329,32 @@ class BaseJobList(JobResource):
             )
         return op_image
 
-    def _check_existing_job(self, job_name, jid_for_response=None):
-        """Check whether a job of this name exists, for idempotent POSTs.
+    def _existing_job(self, job_id: str) -> dict[str, str] | None:
+        """Return the response for the job of an earlier POST, if it is to be kept.
 
-        A failed or undefined job is removed, and gives (False, None) as a missing one
-        does. Any other job gives (True, its response), whether it started or not.
+        A failed or undefined job is removed, so that this POST schedules a new one.
         """
+        job_name = self.step.job_name(job_id)
         job = self._find_job(job_name)
         if job is None:
-            return False, None
+            return None
 
         job_info = self.compute_mgr.get_job_info(job)
         if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
             self.compute_mgr.remove_job(job)
             logger.info(f"Removed failed job {job_name}, will re-schedule")
-            return False, None
+            return None
 
         logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
-        return True, {
-            "compute": {
-                "jid": jid_for_response or job_name,
-                "image": job_info.image,
-                "cmd": job_info.cmd,
-                "status": job_info.status.value,
-                "message": job_info.message,
-                "timestamp": job_info.timestamp,
-                "logs": self._get_job_logs(job),
-            }
-        }
+        return job_response(job_id, job_info, self._get_job_logs(job))
 
 
 class BaseJob(JobResource):
-    """Base class for single-job resources: status checks and container removal."""
+    """Base class of the single jobs: GET gives the status, and DELETE removes it."""
 
-    def _get_job_status(self, job_name, jid_for_response=None):
-        """Query the compute manager for a container's status.
-
-        Return the standard response dict: {'compute': {...}}.
-        """
-        jid = jid_for_response or job_name
-
+    def get(self, job_id: str) -> dict[str, Any]:
+        """Return the status of the step's job."""
+        job_name = self.step.job_name(job_id)
         logger.info(
             f"Getting job {job_name} status from the {self.container_env} cluster"
         )
@@ -347,30 +365,21 @@ class BaseJob(JobResource):
             f"Successful job {job_name} status response from "
             f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
+        return {"compute": job_response(job_id, job_info, self._get_job_logs(job))}
 
-        return {
-            "compute": {
-                "jid": jid,
-                "image": job_info.image,
-                "cmd": job_info.cmd,
-                "status": job_info.status.value,
-                "message": job_info.message,
-                "timestamp": job_info.timestamp,
-                "logs": self._get_job_logs(job),
-            }
-        }
-
-    def _remove_job(self, job_name):
-        """Remove a container by name from the compute cluster, if it is there."""
+    def delete(self, job_id: str) -> tuple[str, int]:
+        """Remove the step's job from the cluster, if it is there."""
+        job_name = self.step.job_name(job_id)
         if not app.config.get("REMOVE_JOBS"):
             logger.info(
                 f"Not deleting job {job_name} from "
                 f"{self.container_env} because "
                 f"config.REMOVE_JOBS=no"
             )
-            return
+            return "", 204
 
         job = self._find_job(job_name)
         if job is not None:
             self.compute_mgr.remove_job(job)
             logger.info(f"Successfully removed job {job_name} from remote compute")
+        return "", 204

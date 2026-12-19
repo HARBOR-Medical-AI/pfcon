@@ -5,6 +5,7 @@ import logging
 import zipfile
 from collections.abc import Collection
 from datetime import datetime, timedelta
+from typing import Any, override
 import jwt
 
 from flask import request, send_file, current_app as app
@@ -19,7 +20,7 @@ from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
 from .compute.abstractmgr import JobStatus, MountsDict
-from .base_resources import BaseJobList, BaseJob
+from .base_resources import BaseJob, BaseJobList, JobStep, skipped_job_response
 
 
 logger = logging.getLogger(__name__)
@@ -188,6 +189,8 @@ class CopyJobList(BaseJobList):
     the copy container that is there, unless that one failed or is undefined.
     """
 
+    step = JobStep.COPY
+
     def get(self):
         return self._get_server_info()
 
@@ -199,23 +202,11 @@ class CopyJobList(BaseJobList):
 
         # No-op for storage modes that don't need async copy
         if not (self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3")):
-            return {
-                "compute": {
-                    "jid": job_id,
-                    "image": "",
-                    "cmd": "",
-                    "status": "finishedSuccessfully",
-                    "message": "copySkipped",
-                    "timestamp": "",
-                    "logs": "",
-                }
-            }, 201
+            return {"compute": skipped_job_response(job_id, self.step)}, 201
 
-        copy_name = job_id + "-copy"
-
-        exists, response = self._check_existing_job(copy_name, jid_for_response=job_id)
-        if exists:
-            return response, 201
+        d_compute = self._existing_job(job_id)
+        if d_compute is not None:
+            return {"compute": d_compute}, 201
 
         key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
         incoming_dir = os.path.join(key_dir, "incoming")
@@ -260,16 +251,14 @@ class CopyJobList(BaseJobList):
         elif self.storage_env == "s3":
             copy_env = self._build_s3_env()
 
-        _, d_compute = self._schedule_container(
+        d_compute = self._schedule_container(
             op_image,
             copy_cmd,
-            copy_name,
+            job_id,
             resources_dict,
             copy_env,
             mounts_dict,
-            jid_for_response=job_id,
             op_job=True,
-            job_type="copy",
             networks=self._storage_service_networks(),
         )
 
@@ -279,12 +268,7 @@ class CopyJobList(BaseJobList):
 class CopyJob(BaseJob):
     """Resource for checking status of and deleting a single data copy job."""
 
-    def get(self, job_id):
-        return self._get_job_status(job_id + "-copy", jid_for_response=job_id)
-
-    def delete(self, job_id):
-        self._remove_job(job_id + "-copy")
-        return "", 204
+    step = JobStep.COPY
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +284,8 @@ class PluginJobList(BaseJobList):
     that one failed or is undefined.
     """
 
+    step = JobStep.PLUGIN
+
     def get(self):
         return self._get_server_info()
 
@@ -310,14 +296,14 @@ class PluginJobList(BaseJobList):
         job_id = args.jid.lstrip("/")
         logger.info(f"Received plugin job {job_id}")
 
-        exists, response = self._check_existing_job(job_id)
-        if exists:
-            return {"data": {}, "compute": response["compute"]}, 201
+        d_compute = self._existing_job(job_id)
+        if d_compute is not None:
+            return {"data": {}, "compute": d_compute}, 201
 
         # For fslink/swift/s3 in-network: copy already done by client via
         # CopyJobList. Schedule the plugin container directly.
         if self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3"):
-            copy_info = self._find_job_info(job_id + "-copy")
+            copy_info = self._find_job_info(JobStep.COPY, job_id)
             if copy_info is None:
                 abort(
                     409,
@@ -437,14 +423,13 @@ class PluginJobList(BaseJobList):
             mounts_dict["inputdir_source"] = input_dir
             mounts_dict["outputdir_source"] = output_dir
 
-        _, d_compute = self._schedule_container(
+        d_compute = self._schedule_container(
             args.image,
             cmd,
             job_id,
             resources_dict,
             args.env,
             mounts_dict,
-            job_type="plugin",
         )
 
         return d_compute
@@ -477,12 +462,7 @@ class PluginJobList(BaseJobList):
 class PluginJob(BaseJob):
     """Resource for checking status of and deleting a single plugin job."""
 
-    def get(self, job_id):
-        return self._get_job_status(job_id)
-
-    def delete(self, job_id):
-        self._remove_job(job_id)
-        return "", 204
+    step = JobStep.PLUGIN
 
 
 class PluginJobFile(Resource):
@@ -617,6 +597,8 @@ class UploadJobList(BaseJobList):
     of the upload container that is there, unless that one failed or is undefined.
     """
 
+    step = JobStep.UPLOAD
+
     def get(self):
         return self._get_server_info()
 
@@ -629,19 +611,9 @@ class UploadJobList(BaseJobList):
 
         # No-op for storage modes that don't need async upload
         if not (self.pfcon_innetwork and self.storage_env in ("swift", "s3")):
-            return {
-                "compute": {
-                    "jid": job_id,
-                    "image": "",
-                    "cmd": "",
-                    "status": "finishedSuccessfully",
-                    "message": "uploadSkipped",
-                    "timestamp": "",
-                    "logs": "",
-                }
-            }, 201
+            return {"compute": skipped_job_response(job_id, self.step)}, 201
 
-        plugin_info = self._find_job_info(job_id)
+        plugin_info = self._find_job_info(JobStep.PLUGIN, job_id)
         if plugin_info is None:
             abort(
                 409,
@@ -659,13 +631,9 @@ class UploadJobList(BaseJobList):
                 f"job must finish before uploading.",
             )
 
-        upload_name = job_id + "-upload"
-
-        exists, response = self._check_existing_job(
-            upload_name, jid_for_response=job_id
-        )
-        if exists:
-            return response, 201
+        d_compute = self._existing_job(job_id)
+        if d_compute is not None:
+            return {"compute": d_compute}, 201
 
         # Write upload parameters to disk
         key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
@@ -690,16 +658,14 @@ class UploadJobList(BaseJobList):
         else:
             upload_env = self._build_s3_env()
 
-        _, d_compute = self._schedule_container(
+        d_compute = self._schedule_container(
             op_image,
             upload_cmd,
-            upload_name,
+            job_id,
             resources_dict,
             upload_env,
             mounts_dict,
-            jid_for_response=job_id,
             op_job=True,
-            job_type="upload",
             networks=self._storage_service_networks(),
         )
 
@@ -709,12 +675,7 @@ class UploadJobList(BaseJobList):
 class UploadJob(BaseJob):
     """Resource for checking status of and deleting a single data upload job."""
 
-    def get(self, job_id):
-        return self._get_job_status(job_id + "-upload", jid_for_response=job_id)
-
-    def delete(self, job_id):
-        self._remove_job(job_id + "-upload")
-        return "", 204
+    step = JobStep.UPLOAD
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +691,8 @@ class DeleteJobList(BaseJobList):
     that one failed or is undefined.
     """
 
+    step = JobStep.DELETE
+
     def get(self):
         return self._get_server_info()
 
@@ -743,39 +706,25 @@ class DeleteJobList(BaseJobList):
 
         if not os.path.isdir(key_dir):
             # Nothing to delete — return success immediately
-            return {
-                "compute": {
-                    "jid": job_id,
-                    "image": "",
-                    "cmd": "",
-                    "status": "finishedSuccessfully",
-                    "message": "deleteSkipped",
-                    "timestamp": "",
-                    "logs": "",
-                }
-            }, 201
+            return {"compute": skipped_job_response(job_id, self.step)}, 201
 
         # Ensure no sibling jobs are still running
         non_terminal = (JobStatus.started, JobStatus.notStarted)
 
-        for suffix, label in (("-copy", "copy"), ("", "plugin"), ("-upload", "upload")):
-            sibling_info = self._find_job_info(job_id + suffix)
+        for step in (JobStep.COPY, JobStep.PLUGIN, JobStep.UPLOAD):
+            sibling_info = self._find_job_info(step, job_id)
             if sibling_info is not None and sibling_info.status in non_terminal:
                 abort(
                     409,
-                    message=f"The {label} job is still active "
+                    message=f"The {step} job is still active "
                     f"(status: {sibling_info.status.value}). "
                     f"All jobs must finish before scheduling "
                     f"a delete job.",
                 )
 
-        delete_name = job_id + "-delete"
-
-        exists, response = self._check_existing_job(
-            delete_name, jid_for_response=job_id
-        )
-        if exists:
-            return response, 201
+        d_compute = self._existing_job(job_id)
+        if d_compute is not None:
+            return {"compute": d_compute}, 201
 
         # Write delete parameters for the worker
         params = {"jid": job_id}
@@ -796,16 +745,14 @@ class DeleteJobList(BaseJobList):
         mounts_dict = self._build_key_mounts(job_id)
         mounts_dict["inputdir_source"] = None  # delete worker needs no input mount
 
-        _, d_compute = self._schedule_container(
+        d_compute = self._schedule_container(
             op_image,
             delete_cmd,
-            delete_name,
+            job_id,
             resources_dict,
             [],
             mounts_dict,
-            jid_for_response=job_id,
             op_job=True,
-            job_type="delete",
         )
 
         return {"compute": d_compute}, 201
@@ -814,8 +761,12 @@ class DeleteJobList(BaseJobList):
 class DeleteJob(BaseJob):
     """Resource for checking status of and deleting a single data delete job."""
 
-    def get(self, job_id):
-        response = self._get_job_status(job_id + "-delete", jid_for_response=job_id)
+    step = JobStep.DELETE
+
+    @override
+    def get(self, job_id: str) -> dict[str, Any]:
+        """Return the job's status. Its success removes the emptied key folder."""
+        response = super().get(job_id)
         if response["compute"]["status"] == JobStatus.finishedSuccessfully.value:
             key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
             try:
@@ -827,10 +778,6 @@ class DeleteJob(BaseJob):
                     f"Could not remove key directory {key_dir}; it may not be empty"
                 )
         return response
-
-    def delete(self, job_id):
-        self._remove_job(job_id + "-delete")
-        return "", 204
 
 
 # ---------------------------------------------------------------------------
