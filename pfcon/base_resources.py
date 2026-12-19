@@ -151,7 +151,9 @@ class JobResource(StorageResource):
         try:
             return super().dispatch_request(*args, **kwargs)
         except ManagerException as e:
-            if e.status_code != 404:  # clients often ask for a job that is not there
+            # clients often ask for the status of a job that is not there
+            asks_status = request.method in ("GET", "HEAD")
+            if not (asks_status and e.status_code == 404):
                 logger.warning(f"{request.method} {request.path} failed: {e}")
             # not abort: flask-restful would log a 5xx again, with a long traceback
             return {"message": str(e)}, e.status_code
@@ -272,27 +274,19 @@ class BaseJobList(JobResource):
         job_name = self.step.job_name(job_id)
         logger.info(f"Scheduling job {job_name} on the {self.container_env} cluster")
 
-        try:
-            job = self.compute_mgr.schedule_job(
-                Image(image),
-                cmd,
-                job_name,
-                resources_dict,
-                env,
-                self.user.get_uid(),
-                self.user.get_gid(),
-                mounts_dict,
-                extra_labels={"job_type": self.step.value},
-                networks=networks,
-                restartable=self.restartable,
-            )
-        except ManagerException as e:
-            logger.error(
-                f"Error from {self.container_env} while scheduling "
-                f"job {job_name}, detail: {str(e)}"
-            )
-            abort(e.status_code, message=str(e))
-
+        job = self.compute_mgr.schedule_job(
+            Image(image),
+            cmd,
+            job_name,
+            resources_dict,
+            env,
+            self.user.get_uid(),
+            self.user.get_gid(),
+            mounts_dict,
+            extra_labels={"job_type": self.step.value},
+            networks=networks,
+            restartable=self.restartable,
+        )
         job_info = self.compute_mgr.get_job_info(job)
 
         logger.info(

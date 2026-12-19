@@ -508,6 +508,32 @@ class TestJobFolderRemoval(JobStepsTestBase):
         self.assertTrue(os.path.exists(os.path.join(self.key_dir, "a.txt")))
 
 
+class TestRefusedJob(JobStepsTestBase):
+    def test_it_is_logged_once(self):
+        """Even with a 404, as when the namespace of the jobs is not there."""
+        self._write("key-jid-1/x")
+        logging.disable(logging.NOTSET)
+        for status in (403, 404, 503):
+            for step, before in (
+                ("copy", {}),
+                ("plugin", {"copy": JobStatus.finishedSuccessfully}),
+                ("upload", {"plugin": JobStatus.finishedSuccessfully}),
+                ("delete", {}),
+            ):
+                self._jobs_there(**before)
+                self.mgr.schedule_job.side_effect = ManagerException("why", status)
+                with (
+                    self.subTest(step, status=status),
+                    self._mode("swift"),
+                ):
+                    with self.assertLogs("pfcon", "WARNING") as logs:
+                        response = self._post(step)
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(response.json, {"message": "why"})
+                    (line,) = logs.output
+                    self.assertIn(f"POST /api/v1/{step}jobs/ failed: why", line)
+
+
 class TestMissingJob(JobStepsTestBase):
     def test_a_request_for_its_status_is_not_logged(self):
         """Clients often ask for one: the log would fill with them."""
