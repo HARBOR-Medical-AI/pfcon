@@ -538,6 +538,52 @@ class TestSharedFolders(JobStepsTestBase):
                 self.assertEqual(self._get_output("a/../b").status_code, 200)
 
 
+class TestJobId(JobStepsTestBase):
+    """Tests of the id that a client gives a run: it names a folder and the jobs."""
+
+    def test_one_that_cannot_name_a_job_is_refused(self):
+        """With a slash, pfcon would write to a folder that is not the run's."""
+        for step in REQUESTS:
+            for job_id in ("", "/", "..", ".x", "-x", "a/b", "x/../home", "a b", "a\n"):
+                self._jobs_there()
+                with self.subTest(step, job_id=job_id), self._mode("fslink"):
+                    response = self._post(step, jid=job_id)
+                    self.assertEqual(response.status_code, 400)
+                    message = {"jid": f"Invalid job id: {job_id}"}
+                    self.assertEqual(response.json["message"], message)
+                    self.assertEqual(os.listdir(self.tmpdir), [])
+                    self.assertEqual(self.mgr.mock_calls, [])
+
+    def test_any_other_one_is_taken(self):
+        """The slashes before it go."""
+        for sent, job_id in (
+            ("chris-jid-12", "chris-jid-12"),
+            ("7", "7"),
+            ("A_b.c", "A_b.c"),
+            ("a..b", "a..b"),
+            ("//jid-1", "jid-1"),
+        ):
+            with self.subTest(sent), self._mode("fslink"):
+                compute = self._post("copy", jid=sent).json["compute"]
+                self.assertEqual(compute["jid"], job_id)
+                self.assertEqual(
+                    self.mgr.schedule_job.call_args.args[2], f"{job_id}-copy"
+                )
+
+    def test_the_routes_of_one_run_take_no_slash(self):
+        """They need no check: an encoded slash matches no route."""
+        for url in (
+            self._url("pluginjobfile", job_id="jid-1"),
+            *(self._url(f"{step}job", job_id="jid-1") for step in REQUESTS),
+        ):
+            url = url.replace("jid-1", "x%2F..%2Fhome")
+            for request in (self.client.get, self.client.delete):
+                with self.subTest(url):
+                    response = request(url, headers=self.headers)
+                    self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.mgr.mock_calls, [])
+
+
 class TestJobFolderRemoval(JobStepsTestBase):
     """Tests of the job's folder, which its delete job empties but cannot remove."""
 

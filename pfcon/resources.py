@@ -1,6 +1,7 @@
 import io
 import os
 import logging
+import re
 import zipfile
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
@@ -98,8 +99,22 @@ class HealthCheck(Resource):
 # Parsers for client-managed job resources
 # ---------------------------------------------------------------------------
 
-parser_plugin = reqparse.RequestParser(bundle_errors=True)
-parser_plugin.add_argument("jid", dest="jid", required=True, location="form")
+
+def _job_id(value: str) -> str:
+    """Return the id that a client gives a run, without the slashes before it."""
+    # It names the run's jobs and its folder. No engine takes another name for a job,
+    # and one with a slash could lead to another user's folder.
+    job_id = value.lstrip("/")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", job_id):
+        raise ValueError(f"Invalid job id: {value}")
+    return job_id
+
+
+#: what each of the four POSTs takes: the id of the run
+parser_run = reqparse.RequestParser(bundle_errors=True)
+parser_run.add_argument("jid", dest="jid", type=_job_id, required=True, location="form")
+
+parser_plugin = parser_run.copy()
 parser_plugin.add_argument(
     "args", dest="args", type=str, action="append", location="form", default=[]
 )
@@ -158,8 +173,7 @@ parser_plugin.add_argument(
     "data_file", dest="data_file", required=False, location="files"
 )
 
-parser_copy = reqparse.RequestParser(bundle_errors=True)
-parser_copy.add_argument("jid", dest="jid", required=True, location="form")
+parser_copy = parser_run.copy()
 parser_copy.add_argument(
     "input_dirs",
     dest="input_dirs",
@@ -173,14 +187,12 @@ parser_copy.add_argument(
     "output_dir", dest="output_dir", required=True, location="form"
 )
 
-parser_upload = reqparse.RequestParser(bundle_errors=True)
-parser_upload.add_argument("jid", dest="jid", required=True, location="form")
+parser_upload = parser_run.copy()
 parser_upload.add_argument(
     "job_output_path", dest="job_output_path", required=True, location="form"
 )
 
-parser_delete = reqparse.RequestParser(bundle_errors=True)
-parser_delete.add_argument("jid", dest="jid", required=True, location="form")
+parser_delete = parser_run.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +262,7 @@ class PluginJobList(BaseJobList):
         args = parser_plugin.parse_args()
         self._validate_data(args)
 
-        job_id = args.jid.lstrip("/")
+        job_id = args.jid
         logger.info(f"Received plugin job {job_id}")
 
         d_compute = self._existing_job(job_id)

@@ -320,7 +320,7 @@ class OpJobList(BaseJobList, ABC):
     def post(self) -> tuple[dict[str, Any], int]:
         """Schedule the step's job, unless the step needs none or its job is there."""
         args = self.parser.parse_args()
-        job_id: str = args.jid.lstrip("/")
+        job_id: str = args.jid
         logger.info(f"Received {self.step} job request for {job_id}")
 
         if not self._is_needed(job_id):
