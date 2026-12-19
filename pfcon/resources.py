@@ -110,7 +110,7 @@ def _job_id(value: str) -> str:
     return job_id
 
 
-#: what each of the four POSTs takes: the id of the run
+#: what every POST takes: the id of the run
 parser_run = reqparse.RequestParser(bundle_errors=True)
 parser_run.add_argument("jid", dest="jid", type=_job_id, required=True, location="form")
 
@@ -258,24 +258,27 @@ class PluginJobList(BaseJobList):
 
     step = JobStep.PLUGIN
 
-    def post(self):
+    def post(self) -> tuple[dict[str, Any], int]:
         args = parser_plugin.parse_args()
         self._validate_data(args)
 
-        job_id = args.jid
+        job_id: str = args.jid
         logger.info(f"Received plugin job {job_id}")
 
         d_compute = self._existing_job(job_id)
         if d_compute is not None:
             return {"data": {}, "compute": d_compute}, 201
 
+        input_dir = self._key_folder(job_id, "incoming")
         if self.requires_copy_job:
             self._check_copy_job(job_id)
             d_info: dict[str, Any] = {}  # the copy job has staged the input
-            input_dir = self._key_folder(job_id, "incoming")
-            output_dir = self._make_output_dir(args, job_id)
+        elif self.output_is_shared:
+            input_dir = args.input_dirs[0]
+            d_info = self._count_shared_input(job_id, input_dir)
         else:
-            input_dir, output_dir, d_info = self._process_data(args, job_id)
+            d_info = self._unzip_input(job_id, input_dir)
+        output_dir = self._make_output_dir(args, job_id)
 
         d_compute = self._process_compute(args, job_id, input_dir, output_dir)
         return {"data": d_info, "compute": d_compute}, 201
@@ -300,68 +303,59 @@ class PluginJobList(BaseJobList):
             )
 
     def _make_output_dir(self, args: Any, job_id: str) -> str:
-        """Return the storeBase folder in which a plugin writes its output."""
+        """Return the folder of a plugin's output. If it is in the job's, make it first."""
         if self.output_is_shared:
-            shared_dir: str = args.output_dir  # the client has made it
+            shared_dir: str = args.output_dir
             return shared_dir
 
         output_dir = self._key_folder(job_id, "outgoing")
         outgoing_dir = self._local_path(output_dir)
         os.makedirs(outgoing_dir, exist_ok=True)
-        # the plugin runs as CONTAINER_USER, which can be any UID of a range
-        os.chmod(outgoing_dir, 0o777)  # nosec B103 - the plugin writes its output here
+        if self.requires_upload_job:
+            # the plugin runs as CONTAINER_USER, which can be any UID of a range
+            os.chmod(outgoing_dir, 0o777)  # nosec B103 - the plugin writes its output
         return output_dir
 
-    def _process_data(self, args, job_id):
-        """Stage the input of a job while its client waits: filesystem and zipfile."""
-        input_dir = self._key_folder(job_id, "incoming")
-        output_dir = self._key_folder(job_id, "outgoing")
+    def _count_shared_input(self, job_id: str, input_dir: str) -> dict[str, Any]:
+        """Count the files of an input, which the plugin reads where the client has it."""
+        storage = FileSystemStorage(app.config)
+        try:
+            d_info = storage.store_data(job_id, self._local_path(input_dir), None)
+        except Exception as e:
+            logger.error(
+                f"Error while accessing files from shared "
+                f"filesystem for job {job_id}, detail: {str(e)}"
+            )
+            abort(
+                400,
+                message="input_dirs: Error accessing files from shared filesystem",
+            )
+        return d_info
 
-        if self.pfcon_innetwork and self.storage_env == "filesystem":
-            input_dir = args.input_dirs[0]
-            output_dir = args.output_dir
-            incoming_dir = self._local_path(input_dir)
-            storage: BaseStorage = FileSystemStorage(app.config)
-
-            try:
-                d_info = storage.store_data(job_id, incoming_dir, None)
-            except Exception as e:
-                logger.error(
-                    f"Error while accessing files from shared "
-                    f"filesystem for job {job_id}, detail: {str(e)}"
-                )
-                abort(
-                    400,
-                    message="input_dirs: Error accessing files from shared filesystem",
-                )
-            return input_dir, output_dir, d_info
-
+    def _unzip_input(self, job_id: str, input_dir: str) -> dict[str, Any]:
+        """Unpack the input that came with the request into the job's folder."""
         incoming_dir = self._local_path(input_dir)
         os.makedirs(incoming_dir, exist_ok=True)
 
-        if not self.pfcon_innetwork and self.storage_env == "zipfile":
-            outgoing_dir = self._local_path(output_dir)
-            os.makedirs(outgoing_dir, exist_ok=True)
-            storage = ZipFileStorage(app.config)
-            data_file = request.files["data_file"]
-
-            try:
-                d_info = storage.store_data(job_id, incoming_dir, data_file)
-            except zipfile.BadZipFile as e:
-                logger.error(
-                    f"Error while decompressing and storing "
-                    f"job {job_id} data, detail: {str(e)}"
-                )
-                abort(400, message="data_file: Bad zip file")
-            except ValueError as e:  # a bad ChRIS link, or a cycle of links
-                logger.error(
-                    f"Error while expanding the ChRIS links of job {job_id}, "
-                    f"detail: {str(e)}"
-                )
-                abort(400, message=f"data_file: {e}")
+        storage = ZipFileStorage(app.config)
+        data_file = request.files["data_file"]
+        try:
+            d_info = storage.store_data(job_id, incoming_dir, data_file)
+        except zipfile.BadZipFile as e:
+            logger.error(
+                f"Error while decompressing and storing "
+                f"job {job_id} data, detail: {str(e)}"
+            )
+            abort(400, message="data_file: Bad zip file")
+        except ValueError as e:  # a bad ChRIS link, or a cycle of links
+            logger.error(
+                f"Error while expanding the ChRIS links of job {job_id}, "
+                f"detail: {str(e)}"
+            )
+            abort(400, message=f"data_file: {e}")
 
         logger.info(f"Successfully stored job {job_id} input data")
-        return input_dir, output_dir, d_info
+        return d_info
 
     def _process_compute(
         self, args: Any, job_id: str, input_dir: str, output_dir: str
@@ -390,7 +384,7 @@ class PluginJobList(BaseJobList):
             job_id, args.image, cmd, resources_dict, env, mounts_dict
         )
 
-    def _validate_data(self, args):
+    def _validate_data(self, args: Any) -> None:
         """Abort with a 400 unless the request has what the storage mode needs.
 
         With fslink, swift or s3, the plugin POST never reads input_dirs: the copy
