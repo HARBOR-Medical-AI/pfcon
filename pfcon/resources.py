@@ -102,8 +102,8 @@ class HealthCheck(Resource):
 
 def _job_id(value: str) -> str:
     """Return the id that a client gives a run, without the slashes before it."""
-    # It names the run's jobs and its folder. No engine takes another name for a job,
-    # and one with a slash could lead to another user's folder.
+    # The id names the run's jobs and its folder. With a slash, that folder could be
+    # another user's. Docker, Podman and Kubernetes take no other name for a job.
     job_id = value.lstrip("/")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", job_id):
         raise ValueError(f"Invalid job id: {value}")
@@ -303,7 +303,7 @@ class PluginJobList(BaseJobList):
             )
 
     def _make_output_dir(self, args: Any, job_id: str) -> str:
-        """Return the folder of a plugin's output. If it is in the job's, make it first."""
+        """Return the folder of a plugin's output, made here unless it is shared."""
         if self.output_is_shared:
             shared_dir: str = args.output_dir
             return shared_dir
@@ -317,7 +317,7 @@ class PluginJobList(BaseJobList):
         return output_dir
 
     def _count_shared_input(self, job_id: str, input_dir: str) -> dict[str, Any]:
-        """Count the files of an input, which the plugin reads where the client has it."""
+        """Count the files of an input that the plugin reads from its shared folder."""
         storage = FileSystemStorage(app.config)
         try:
             d_info = storage.store_data(job_id, self._local_path(input_dir), None)
@@ -361,7 +361,8 @@ class PluginJobList(BaseJobList):
         self, args: Any, job_id: str, input_dir: str, output_dir: str
     ) -> dict[str, str]:
         """Schedule the plugin's job, and return the response for it."""
-        env = list(args.env)  # it can be the parser's default, which requests share
+        # a copy: without an env, args.env is the one default list of all requests
+        env = list(args.env)
         if app.config.get("ENABLE_HOME_WORKAROUND"):
             env.append("HOME=/tmp")
 
@@ -436,7 +437,7 @@ class PluginJobFile(StorageResource):
             content = self._list_shared_output(job_id, output_path)
             extension = "json"
         elif self.requires_upload_job and output_path:
-            content = self._list_uploaded_output(job_id, output_path)
+            content = self._list_staged_output(job_id, output_path)
             extension = "json"
         else:
             content = self._zip_output(job_id)
@@ -452,7 +453,7 @@ class PluginJobFile(StorageResource):
         )
 
     def _list_shared_output(self, job_id: str, output_path: str) -> io.BytesIO:
-        """List the files that a plugin wrote into the client's own filesystem."""
+        """List the output in the client's folder, where fslink deletes every link."""
         if not output_path:
             abort(400, message="job_output_path: query parameter is required")
 
@@ -471,8 +472,8 @@ class PluginJobFile(StorageResource):
             content = storage.get_data(job_id, output_dir, job_output_path=output_path)
         return content
 
-    def _list_uploaded_output(self, job_id: str, output_path: str) -> io.BytesIO:
-        """List the files of an output by the paths that its upload job gives them."""
+    def _list_staged_output(self, job_id: str, output_path: str) -> io.BytesIO:
+        """List the output in the job's folder, for an upload job to send."""
         outgoing_dir = self._make_outgoing_dir(job_id)
 
         storage: ObjectStorage
@@ -540,7 +541,7 @@ class UploadJobList(OpJobList):
 
     @override
     def _check_order(self, job_id: str) -> None:
-        """Abort with a 409 unless the plugin job has finished, well or not."""
+        """Abort with a 409 unless the plugin job has finished, even with an error."""
         plugin_info = self._find_job_info(JobStep.PLUGIN, job_id)
         if plugin_info is None:
             abort(
@@ -622,7 +623,7 @@ class DeleteJob(BaseJob):
 
     @override
     def get(self, job_id: str) -> dict[str, Any]:
-        """Return the job's status. Its success removes the emptied key folder."""
+        """Return the job's status. Once it has succeeded, remove its empty folder."""
         response = super().get(job_id)
         if response["compute"]["status"] == JobStatus.finishedSuccessfully.value:
             key_dir = self._local_path(self._key_folder(job_id))

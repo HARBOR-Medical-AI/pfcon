@@ -1936,7 +1936,7 @@ class KubernetesResourcesTestBase(TestCase):
         batch_client.read_namespaced_job.side_effect = read_side_effect
 
         # The echoed V1Job gets a default V1JobStatus: the get_job_info() call of
-        # _schedule_container reads job.status.* next.
+        # _schedule_job reads job.status.* next.
         k_client = self._k_client
 
         def _create(body, namespace):

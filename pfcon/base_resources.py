@@ -58,7 +58,7 @@ class JobStep(StrEnum):
     DELETE = "delete"
 
     def job_name(self, job_id: str) -> JobName:
-        """Return the name of a run's job: the plugin's is the client's id alone."""
+        """Return the job's name: <id>-<step>, or the id alone for the plugin."""
         return JobName(job_id if self is JobStep.PLUGIN else f"{job_id}-{self}")
 
 
@@ -113,7 +113,7 @@ class StorageResource(Resource):
 
     @property
     def output_is_shared(self) -> bool:
-        """Whether a plugin writes its output right into the client's filesystem."""
+        """Whether a plugin writes its output right into the folder the client names."""
         return self.pfcon_innetwork and self.storage_env in ("filesystem", "fslink")
 
     @staticmethod
@@ -309,7 +309,7 @@ class OpJobList(BaseJobList, ABC):
     restartable = True
     #: the parser of the step's POST
     parser: ClassVar[RequestParser]
-    #: the file of the job's folder in which the worker finds its parameters
+    #: the name of the file, in the job's folder, that holds the worker's parameters
     params_file: ClassVar[str]
     #: whether the worker moves files between the storage and the job's folder
     moves_files: ClassVar[bool] = True
@@ -351,7 +351,7 @@ class OpJobList(BaseJobList, ABC):
         ...
 
     def _worker_input_dir(self) -> str | None:
-        """Return the storeBase folder that the worker reads from, if any."""
+        """Return the storeBase folder to mount as the worker's input, if any."""
         return None
 
     def _write_params(self, job_id: str, params: dict[str, Any]) -> None:
@@ -438,7 +438,7 @@ class OpJobList(BaseJobList, ABC):
 
 
 class BaseJob(JobResource):
-    """Base class of the single jobs: GET gives the status, and DELETE removes it."""
+    """Base class of the resources of one job: GET its status, or DELETE the job."""
 
     def get(self, job_id: str) -> dict[str, Any]:
         """Return the status of the step's job."""

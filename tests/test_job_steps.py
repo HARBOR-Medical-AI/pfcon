@@ -5,8 +5,9 @@ compute manager is mocked. They cover:
 - the whole job that each step schedules, and the parameters that its worker reads;
 - the server's info, which must agree with the steps that pfcon skips;
 - the output of a plugin job, as JSON or as a zip;
+- the paths and the job ids that pfcon refuses;
 - the removal of the job's folder once its delete job has succeeded;
-- the log of a request for a job that is not there.
+- the log of a job that the cluster refuses, and of one that is not there.
 """
 
 import contextlib
@@ -105,7 +106,7 @@ class JobStepsTestBase(NewResourcesTestBase):
 
     def setUp(self):
         super().setUp()
-        self._use_storage_service("fslink")  # gives the app the settings of both
+        self._use_storage_service("fslink")  # adds the settings of Swift and S3
         self.key_dir = os.path.join(self.tmpdir, "key-jid-1")
         self.mgr = mock.MagicMock()
         self._jobs_there()
@@ -228,7 +229,7 @@ class TestScheduledJobs(JobStepsTestBase):
         return {**dict(zip(names, args, strict=True)), **kwargs}
 
     def test_a_copy_upload_or_delete_job(self):
-        """A delete job reaches no storage: it gets neither its key nor its network."""
+        """A delete job only empties a folder: it gets no storage key and no network."""
         for storage, volume, step in (
             (storage, volume, step)
             for storage, (_, uploads) in STORAGES.items()
@@ -269,7 +270,7 @@ class TestScheduledJobs(JobStepsTestBase):
                     self.assertEqual(json.load(f), params)
 
     def test_a_plugin_job(self):
-        """It sees its input and output at one place, wherever the storage has them."""
+        """It finds its input and output at the same two paths in every storage mode."""
         staged = ("key-jid-1/incoming", "key-jid-1/outgoing")
         folders = {
             "fslink": ("key-jid-1/incoming", "home/foo/out"),
@@ -320,7 +321,7 @@ class TestScheduledJobs(JobStepsTestBase):
                 self.assertFalse(os.path.exists(self.key_dir))
 
     def test_an_op_job_needs_the_setting_of_its_image(self):
-        """The answer tells the operator which one is missing."""
+        """The answer names the setting that is missing."""
         self._write("key-jid-1/x")
         logging.disable(logging.CRITICAL)
         for step in ("copy", "upload", "delete"):
@@ -495,7 +496,7 @@ class TestSharedFolders(JobStepsTestBase):
     NOT_PLAIN = ("/", "//", ".", "..", "../outside", "home/foo/../bar", "home//bar")
 
     def test_an_output_is_listed_at_a_plain_path_only(self):
-        """The fslink list deletes the links it finds: elsewhere, they are CUBE's."""
+        """An fslink list deletes links, and those outside a job's output are CUBE's."""
         self._write("home/bar/a.chrislink")
         for storage in ("fslink", "filesystem"):
             for path in self.NOT_PLAIN:
@@ -509,7 +510,7 @@ class TestSharedFolders(JobStepsTestBase):
         self.assertTrue(os.path.exists(f"{self.tmpdir}/home/bar/a.chrislink"))
 
     def test_a_plugin_mounts_plain_paths_only(self):
-        """It could write to every user's files, or read them."""
+        """With another path, it could write to every user's files, or read them."""
         for storage, field in (
             ("fslink", "output_dir"),
             ("filesystem", "output_dir"),
@@ -526,7 +527,7 @@ class TestSharedFolders(JobStepsTestBase):
                     self.mgr.schedule_job.assert_not_called()
 
     def test_swift_and_s3_take_any_path(self):
-        """It names objects only: the plugin writes to the job's folder."""
+        """It only names objects there: the plugin writes to the job's folder."""
         for storage in ("swift", "s3"):
             with self.subTest(storage), self._mode(storage):
                 self._jobs_there(copy=JobStatus.finishedSuccessfully)
@@ -555,7 +556,7 @@ class TestJobId(JobStepsTestBase):
                     self.assertEqual(self.mgr.mock_calls, [])
 
     def test_any_other_one_is_taken(self):
-        """The slashes before it go."""
+        """The slashes before it are dropped."""
         for sent, job_id in (
             ("chris-jid-12", "chris-jid-12"),
             ("7", "7"),
@@ -602,7 +603,7 @@ class TestJobFolderRemoval(JobStepsTestBase):
                 self.assertEqual(there, status != JobStatus.finishedSuccessfully)
 
     def test_one_that_still_holds_files_stays(self):
-        """The status of the job is what the client asked for."""
+        """The client still gets the job's status, and pfcon logs a warning."""
         self._write("key-jid-1/a.txt")
         logging.disable(logging.NOTSET)
         with self.assertLogs("pfcon", "WARNING"):
