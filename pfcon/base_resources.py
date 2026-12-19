@@ -154,7 +154,10 @@ class JobResource(StorageResource):
             # clients often ask for the status of a job that is not there
             asks_status = request.method in ("GET", "HEAD")
             if not (asks_status and e.status_code == 404):
-                logger.warning(f"{request.method} {request.path} failed: {e}")
+                # the path of a POST does not name the job
+                jid = request.form.get("jid")
+                job = f" for {jid!r}" if jid else ""
+                logger.warning(f"{request.method} {request.path}{job} failed: {e}")
             # not abort: flask-restful would log a 5xx again, with a long traceback
             return {"message": str(e)}, e.status_code
 

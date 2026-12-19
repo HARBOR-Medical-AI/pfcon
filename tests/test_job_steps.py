@@ -634,7 +634,8 @@ class TestRefusedJob(JobStepsTestBase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(response.json, {"message": "why"})
                     (line,) = logs.output
-                    self.assertIn(f"POST /api/v1/{step}jobs/ failed: why", line)
+                    request = f"POST /api/v1/{step}jobs/ for 'jid-1'"
+                    self.assertIn(f"{request} failed: why", line)
 
 
 class TestMissingJob(JobStepsTestBase):
