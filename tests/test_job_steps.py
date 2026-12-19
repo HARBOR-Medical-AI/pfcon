@@ -471,11 +471,14 @@ class TestPluginOutput(JobStepsTestBase):
             ("fslink", "home/foo/out"),
             ("filesystem", "home/foo/out"),
             ("swift", None),
+            ("swift", "home/foo/out"),
             ("s3", None),
+            ("s3", "home/foo/out"),
             ("zipfile", None),
         ):
-            with self.subTest(storage), self._mode(storage):
+            with self.subTest(storage, path=path), self._mode(storage):
                 self.assertEqual(self._get_output(path).status_code, 404)
+                self.assertFalse(os.path.exists(self.key_dir))
 
     def test_a_job_that_wrote_nothing(self):
         """The folder of its output may not be there."""

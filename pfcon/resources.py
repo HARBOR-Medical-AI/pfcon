@@ -490,9 +490,6 @@ class PluginJobFile(StorageResource):
 
     def _zip_output(self, job_id: str) -> io.BytesIO:
         """Zip the files of an output that is still in the job's folder."""
-        if not os.path.isdir(self._local_path(self._key_folder(job_id))):
-            abort(404)
-
         outgoing_dir = self._make_outgoing_dir(job_id)
         storage = ZipFileStorage(app.config)
         with self._storage_errors(job_id):
@@ -501,6 +498,9 @@ class PluginJobFile(StorageResource):
 
     def _make_outgoing_dir(self, job_id: str) -> str:
         """Return the folder of a job's output, made if the plugin has left none."""
+        if not os.path.isdir(self._local_path(self._key_folder(job_id))):
+            abort(404)  # a delete job has removed it, or the job never was
+
         outgoing_dir = self._local_path(self._key_folder(job_id, "outgoing"))
         if not os.path.exists(outgoing_dir):
             os.mkdir(outgoing_dir)
