@@ -244,7 +244,9 @@ class BaseJobList(JobResource):
     def _existing_job(self, job_id: str) -> dict[str, str] | None:
         """Return the response for the job of an earlier POST, if it is to be kept.
 
-        A failed or undefined job is removed, so that this POST schedules a new one.
+        A failed or undefined job is removed, so that this POST schedules a new one. The
+        new one would write to the same folder. So the request ends with a 409 when the
+        containers of the old one do not end in time.
         """
         job_name = self.step.job_name(job_id)
         job = self._find_job(job_name)
@@ -252,13 +254,16 @@ class BaseJobList(JobResource):
             return None
 
         job_info = self.compute_mgr.get_job_info(job)
-        if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
-            self.compute_mgr.remove_job(job)
-            logger.info(f"Removed failed job {job_name}, will re-schedule")
-            return None
+        if not job_info.removing:
+            status = job_info.status
+            if status not in (JobStatus.finishedWithError, JobStatus.undefined):
+                logger.info(f"Job {job_name} already exists (status: {status.value})")
+                return job_response(job_id, job_info, self._get_job_logs(job))
 
-        logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
-        return job_response(job_id, job_info, self._get_job_logs(job))
+            self.compute_mgr.remove_job(job)
+            logger.info(f"Removed failed job {job_name}")
+        self.compute_mgr.wait_until_removed(job)
+        return None
 
     def _schedule_job(
         self,
@@ -448,6 +453,10 @@ class BaseJob(JobResource):
         )
         job = self.compute_mgr.get_job(job_name)
         job_info = self.compute_mgr.get_job_info(job)
+        if job_info.removing:
+            # Docker forgets a removed job at once. And a client that waits for this one
+            # would never see it finish
+            raise ManagerException(f"Job {job_name} was removed", status_code=404)
 
         logger.info(
             f"Successful job {job_name} status response from "

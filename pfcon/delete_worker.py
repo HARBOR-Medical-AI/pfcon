@@ -10,20 +10,18 @@ Inside the container:
 
 The script reads its parameters from /share/outgoing/delete_params.json. It removes
 the incoming/ and outgoing/ subdirectories and any leftover param files. It exits with
-0 on success, also when nothing was left, and with 1 on any failure.
+0 on success, also when nothing was left. It exits with 1 on any failure, and with 143
+on a SIGTERM.
 """
 
 import json
 import os
-import sys
 import logging
 
 from pfcon.storage.plain_fs import remove_tree
+from pfcon.worker import run_worker
 
 
-logging.basicConfig(
-    level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
-)
 logger = logging.getLogger(__name__)
 
 
@@ -65,16 +63,7 @@ def do_delete(key_dir):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
-        sys.exit(1)
-
-    key_dir = sys.argv[1]  # /share/outgoing
-    try:
-        do_delete(key_dir)
-    except Exception:
-        logger.exception(f"Delete worker failed for {key_dir}")
-        sys.exit(1)
+    run_worker("Delete", do_delete)
 
 
 if __name__ == "__main__":

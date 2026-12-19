@@ -16,16 +16,20 @@ Tests cover:
 - No-op behavior for storage modes that don't need copy/upload
 - End-to-end kubernetes_pvc volume mount sub_path (regression #162)
 - The routes while Kubernetes ends a job's pod, and the jobs that it starts again (#185)
+- The routes while the pods of a removed job end (#196)
 - The routes when the cluster cannot tell whether a job is there
 - The log: no token, and no secret of a job
 - CONTAINER_ENV <-> COMPUTE_VOLUME_TYPE config validation
 """
 
+import copy
+import io
 import json
 import logging
 import os
 import shutil
 import tempfile
+import zipfile
 from datetime import UTC, datetime, timedelta
 from unittest import TestCase, mock
 
@@ -1952,16 +1956,41 @@ class KubernetesResourcesTestBase(TestCase):
 
         return batch_client
 
-    def _cluster_with(self, *jobs):
-        """Make the API server hold these jobs alone, each under its own name."""
-        by_name = {job.metadata.name: job for job in jobs}
+    def _cluster_with(self, *jobs, looks=0):
+        """Make the API server hold these jobs, each under its own name.
+
+        It keeps a removed job for as many more ``looks``, as if its pods were ending,
+        and refuses another job of that name meanwhile.
+        """
+        by_name = {job.metadata.name: copy.deepcopy(job) for job in jobs}
+        looks_left = dict.fromkeys(by_name, looks)
 
         def read(name, namespace):
+            job = by_name.get(name)
+            if job and job.metadata.deletion_timestamp:
+                looks_left[name] -= 1
+                if looks_left[name] < 0:
+                    del by_name[name]
             if name not in by_name:
                 raise self._ApiException(status=404, reason="Not Found")
-            return by_name[name]
+            return job
 
-        return self._setup_batch_api(read)
+        def delete(name, body, namespace):
+            by_name[name].metadata.deletion_timestamp = self._datetime.now()
+
+        batch_client = self._setup_batch_api(read)
+        echo = batch_client.create_namespaced_job.side_effect
+
+        def create(body, namespace):
+            if body.metadata.name in by_name:
+                raise self._ApiException(status=409, reason="object is being deleted")
+            by_name[body.metadata.name] = created = echo(body, namespace)
+            looks_left[body.metadata.name] = looks
+            return created
+
+        batch_client.create_namespaced_job.side_effect = create
+        batch_client.delete_namespaced_job.side_effect = delete
+        return batch_client
 
     def _captured_v1job(self, batch_client):
         return batch_client.create_namespaced_job.call_args.kwargs["body"]
@@ -2195,6 +2224,191 @@ class TestKubernetesEndingJob(KubernetesResourcesTestBase):
                 self.assertIn("plugin job", response.json["message"].lower())
                 self.assertIn("status: started", response.json["message"])
                 batch_client.create_namespaced_job.assert_not_called()
+
+
+class TestKubernetesRemovedJob(KubernetesResourcesTestBase):
+    """Tests of the routes while the pods of a removed job end (#196).
+
+    Its Job can still run, or have ended before its removal. Before 1.31, it can have
+    the condition Failed while its container runs.
+    """
+
+    JOB_ID = "k8s-gone-1"
+    COPY = {
+        "jid": JOB_ID,
+        "input_dirs": ["home/foo/feed/input"],
+        "output_dir": "home/foo/feed/output",
+    }
+    STATUSES = {
+        "running": {"active": 1},
+        "finished": {"condition": "Complete", "succeeded": 1},
+        "failed": {"condition": "Failed", "failed": 1, "terminating": 1},
+    }
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("pfcon.compute.kubernetesmgr.REMOVAL_POLL", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.key_dir = os.path.join(self.tmpdir, "key-" + self.JOB_ID)
+
+    def _removed_v1job(self, name, **status):
+        job = self._v1job(name, **status)
+        job.metadata.deletion_timestamp = self._datetime.now()
+        return job
+
+    def _request(self, method, endpoint):
+        with self.app.test_request_context():
+            url = url_for(endpoint, job_id=self.JOB_ID)
+        return self.client.open(url, method=method, headers=self.headers)
+
+    def test_a_job_posted_again_starts_once_the_removed_one_is_gone(self):
+        for name, status in self.STATUSES.items():
+            with self.subTest(name):
+                removed = self._removed_v1job(self.JOB_ID + "-copy", **status)
+                batch_client = self._cluster_with(removed, looks=5)
+                response = self._post("api.copyjoblist", self.COPY)
+
+                self.assertEqual(response.status_code, 201, response.data)
+                self.assertEqual(response.json["compute"]["status"], "started")
+                batch_client.create_namespaced_job.assert_called_once()
+                batch_client.delete_namespaced_job.assert_not_called()
+
+    def test_a_failed_job_posted_again_is_replaced_once_it_is_gone(self):
+        failed = self._v1job(self.JOB_ID + "-copy", "Failed", failed=1)
+        batch_client = self._cluster_with(failed, looks=5)
+        response = self._post("api.copyjoblist", self.COPY)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        batch_client.delete_namespaced_job.assert_called_once()
+        batch_client.create_namespaced_job.assert_called_once()
+
+    def test_a_job_posted_again_is_refused_while_the_removed_one_stays(self):
+        """Its container may run on for 30 seconds: the client posts again later."""
+        os.makedirs(self.key_dir)
+        ended = self._finished_v1job
+        cases = {
+            "copy": (self.COPY, []),
+            "plugin": (TestKubernetesJobsByKind.PLUGIN, [ended(self.JOB_ID + "-copy")]),
+            "upload": ({"job_output_path": "home/foo/out"}, [ended(self.JOB_ID)]),
+            "delete": ({}, [ended(self.JOB_ID)]),
+        }
+        settings = mock.patch.dict(self.app.config, TestKubernetesJobsByKind.S3)
+        timeout = mock.patch("pfcon.compute.kubernetesmgr.REMOVAL_TIMEOUT", 0)
+        for step, (data, siblings) in cases.items():
+            with self.subTest(step), settings, timeout:
+                name = self.JOB_ID if step == "plugin" else f"{self.JOB_ID}-{step}"
+                removed = self._removed_v1job(name, active=1)
+                batch_client = self._cluster_with(removed, *siblings, looks=10**9)
+                response = self._post(
+                    f"api.{step}joblist", {**data, "jid": self.JOB_ID}
+                )
+
+                self.assertEqual(response.status_code, 409, response.data)
+                self.assertIn(f"The job {name} was removed", response.json["message"])
+                batch_client.create_namespaced_job.assert_not_called()
+                # the container that still runs may read its parameters, or delete them
+                self.assertEqual(os.listdir(self.key_dir), [])
+
+    def test_a_removed_job_is_missing_for_a_status_request(self):
+        """It may never read as finished, and a client would wait for that."""
+        for name, status in self.STATUSES.items():
+            for step in ("copy", "plugin", "upload", "delete"):
+                with self.subTest(name, step=step):
+                    job_name = (
+                        self.JOB_ID if step == "plugin" else f"{self.JOB_ID}-{step}"
+                    )
+                    self._cluster_with(self._removed_v1job(job_name, **status), looks=9)
+                    response = self._request("GET", f"api.{step}job")
+                    self.assertEqual(response.status_code, 404, response.data)
+                    self.assertIn("was removed", response.json["message"])
+
+    def test_a_job_can_be_removed_twice(self):
+        running = self._v1job(self.JOB_ID, active=1)
+        batch_client = self._cluster_with(running, looks=9)
+        for _ in range(2):
+            response = self._request("DELETE", "api.pluginjob")
+            self.assertEqual(response.status_code, 204)
+        self.assertEqual(batch_client.delete_namespaced_job.call_count, 2)
+
+    def test_no_other_step_starts_while_a_removed_plugin_still_writes(self):
+        os.makedirs(self.key_dir)
+        settings = mock.patch.dict(self.app.config, TestKubernetesJobsByKind.S3)
+        steps = {"upload": {"job_output_path": "home/foo/out"}, "delete": {}}
+        for name in ("running", "failed"):
+            for step, data in steps.items():
+                with self.subTest(name, step=step), settings:
+                    removed = self._removed_v1job(self.JOB_ID, **self.STATUSES[name])
+                    batch_client = self._cluster_with(removed, looks=9)
+                    response = self._post(
+                        f"api.{step}joblist", {**data, "jid": self.JOB_ID}
+                    )
+                    self.assertEqual(response.status_code, 409, response.data)
+                    self.assertIn("status: started", response.json["message"])
+                    batch_client.create_namespaced_job.assert_not_called()
+
+    def test_a_delete_job_starts_once_the_removed_plugin_is_gone(self):
+        os.makedirs(self.key_dir)
+        self._cluster_with(self._removed_v1job(self.JOB_ID, active=1), looks=1)
+        for expected in (409, 201):
+            response = self._post("api.deletejoblist", {"jid": self.JOB_ID})
+            self.assertEqual(response.status_code, expected, response.data)
+
+    def test_a_zipped_input_is_not_unpacked_while_the_removed_plugin_stays(self):
+        """Its container may still read the input of the earlier POST."""
+        os.makedirs(self.key_dir)
+        data_file = io.BytesIO()
+        with zipfile.ZipFile(data_file, "w") as job_zip:
+            job_zip.writestr("a.txt", "new")
+        data_file.seek(0)
+        self._cluster_with(self._removed_v1job(self.JOB_ID, active=1), looks=10**9)
+        settings = {"PFCON_INNETWORK": False, "STORAGE_ENV": "zipfile"}
+        data = {
+            **TestKubernetesJobsByKind.PLUGIN,
+            "jid": self.JOB_ID,
+            "data_file": (data_file, "in.zip"),
+        }
+        with (
+            mock.patch.dict(self.app.config, settings),
+            mock.patch("pfcon.compute.kubernetesmgr.REMOVAL_TIMEOUT", 0),
+        ):
+            response = self._post("api.pluginjoblist", data)
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(os.listdir(self.key_dir), [])
+
+    def test_a_refusal_is_logged_with_the_job(self):
+        """An operator then sees which container does not end."""
+        logging.disable(logging.NOTSET)
+        self._cluster_with(
+            self._removed_v1job(self.JOB_ID + "-copy", active=1), looks=10**9
+        )
+        with (
+            mock.patch("pfcon.compute.kubernetesmgr.REMOVAL_TIMEOUT", 0),
+            self.assertLogs("pfcon", "WARNING") as logs,
+        ):
+            self._post("api.copyjoblist", self.COPY)
+        (line,) = logs.output
+        self.assertIn(f"The job {self.JOB_ID}-copy was removed, but its", line)
+
+    def test_a_post_leaves_the_folder_of_a_job_that_another_one_has_started(self):
+        """Both waited for the removed job, and the other one has made the new job."""
+        removed = self._removed_v1job(self.JOB_ID + "-copy", active=1)
+        new = self._v1job(self.JOB_ID + "-copy", active=1)
+        removed.metadata.uid, new.metadata.uid = "old", "new"
+        batch_client = self._setup_batch_api([removed, removed, new])
+        os.makedirs(self.key_dir)
+        params_file = os.path.join(self.key_dir, "job_params.json")
+        with open(params_file, "w") as f:
+            f.write("those of the new job")
+
+        response = self._post("api.copyjoblist", self.COPY)
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertIn("Another request", response.json["message"])
+        batch_client.create_namespaced_job.assert_not_called()
+        with open(params_file) as f:
+            self.assertEqual(f.read(), "those of the new job")
 
 
 class TestKubernetesJobsByKind(KubernetesResourcesTestBase):

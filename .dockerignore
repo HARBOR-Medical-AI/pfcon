@@ -1,6 +1,6 @@
 # The images need only pfcon's code and its dependency files. Both Dockerfiles bind-mount
-# pyproject.toml and uv.lock; Dockerfile copies pfcon/, and opjob.Dockerfile the workers and
-# pfcon/storage.
+# pyproject.toml and uv.lock; Dockerfile copies pfcon/, and opjob.Dockerfile the workers, the
+# module they share and pfcon/storage.
 *
 !pfcon/
 !pyproject.toml

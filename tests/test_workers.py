@@ -1,11 +1,16 @@
-"""Unit tests of the copy and upload workers, and of the storage their environment sets.
+"""Unit tests of the copy, upload and delete workers, and of the storage they use.
 
-They run the workers' code in this process, on a temporary key dir and storeBase, and
-on an object store in memory. The integration suites run them as jobs.
+Most run the workers' code in this process, on a temporary key dir and storeBase, and on
+an object store in memory. Those of how a worker ends run it in a process of its own.
+The integration suites run the workers as jobs.
 """
 
+import contextlib
 import json
 import os
+import subprocess
+import sys
+import time
 import tracemalloc
 from unittest import TestCase, mock
 
@@ -17,6 +22,7 @@ import pfcon.upload_worker as uw
 from pfcon.storage.s3_storage import S3Storage
 from pfcon.storage.swift_storage import SwiftStorage
 from pfcon.storage.worker_storage import SWIFT_TIMEOUT, object_storage_from_env
+from pfcon.worker import TERMINATED
 
 from storage.memory_storage import MemoryStorage
 
@@ -32,6 +38,13 @@ S3_ENV = {
     "S3_SECRET_KEY": "minioadmin",
     "S3_BUCKET_NAME": "users",
 }
+
+
+@pytest.fixture(autouse=True)
+def no_end_on_sigterm():
+    """Keep a worker that runs in this process from ending it on a SIGTERM."""
+    with mock.patch("pfcon.worker._end_on_sigterm"):
+        yield
 
 
 class TestCopyWorkerExitOnFailure(TestCase):
@@ -74,13 +87,15 @@ class TestCopyWorkerExitOnFailure(TestCase):
 
 @pytest.mark.parametrize(
     ("worker", "operation", "name"),
-    [(uw, "do_upload", "Upload"), (dw, "do_delete", "Delete")],
-    ids=["upload", "delete"],
+    [
+        (cw, "do_copy", "Copy"),
+        (uw, "do_upload", "Upload"),
+        (dw, "do_delete", "Delete"),
+    ],
+    ids=["copy", "upload", "delete"],
 )
-def test_an_upload_or_delete_that_fails_exits_1_and_logs_why(
-    worker, operation, name, caplog
-):
-    # as a failed copy does: the job's logs then show which worker failed, and why
+def test_a_worker_that_fails_exits_1_and_logs_why(worker, operation, name, caplog):
+    # the job's logs then show which worker failed, and why
     with (
         mock.patch.object(worker, operation, side_effect=RuntimeError("boom")),
         mock.patch("sys.argv", ["worker", "/tmp/nonexistent"]),
@@ -91,6 +106,75 @@ def test_an_upload_or_delete_that_fails_exits_1_and_logs_why(
     assert exited.value.code == 1
     assert f"{name} worker failed for /tmp/nonexistent" in caplog.text
     assert "RuntimeError: boom" in caplog.text
+
+
+# a worker whose work is 8 transfers of a minute each, as many as a real one has at once
+BUSY_WORKER = """
+import os, sys, time
+import pfcon.{step}_worker as worker
+from pfcon.storage.storagemanager import each_at_once
+
+def transfer(number):
+    os.write(1, b"transfer\\n")
+    time.sleep(60)
+
+worker.do_{step} = lambda key_dir: each_at_once(transfer, ((n,) for n in range(8)), 8)
+sys.argv = ["{step}_worker", "/share/outgoing"]
+worker.main()
+"""
+
+
+@contextlib.contextmanager
+def busy_worker(step):
+    """Run a worker in a process of its own, until its 8 transfers are under way."""
+    worker = subprocess.Popen(
+        [sys.executable, "-c", BUSY_WORKER.format(step=step)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for _ in range(8):
+            assert worker.stdout.readline() == "transfer\n"
+        yield worker
+    finally:
+        worker.kill()
+
+
+@pytest.mark.parametrize("step", ["copy", "upload", "delete"])
+def test_a_worker_ends_on_a_sigterm_without_waiting_for_its_transfers(step):
+    with busy_worker(step) as worker:
+        start = time.monotonic()
+        worker.terminate()
+        _, errors = worker.communicate(timeout=10)
+
+    # a process that does nothing about the signal ends with -15, or not at all when it
+    # is process 1 of a container
+    assert worker.returncode == TERMINATED == 143
+    assert time.monotonic() - start < 2
+    assert errors.endswith("Ended by a SIGTERM\n")
+
+
+def test_a_worker_whose_log_nobody_reads_ends_on_a_sigterm():
+    with busy_worker("copy") as worker:
+        worker.stderr.close()
+        worker.terminate()
+        assert worker.wait(timeout=10) == TERMINATED
+
+
+@pytest.mark.parametrize("step", ["copy", "upload", "delete"])
+def test_a_worker_ends_by_itself_and_logs(tmp_path, step):
+    # its thread that waits for a SIGTERM must not keep the process
+    done = subprocess.run(
+        [sys.executable, "-m", f"pfcon.{step}_worker", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    # in an empty folder nothing is left to delete, and the others miss their parameters
+    code, log = (0, "[INFO] Nothing") if step == "delete" else (1, "[ERROR]")
+    assert (done.returncode, log in done.stderr) == (code, True), done.stderr
 
 
 def write_params(key_dir, name, **params):

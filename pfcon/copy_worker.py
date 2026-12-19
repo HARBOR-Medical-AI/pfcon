@@ -11,24 +11,21 @@ Inside the container:
 
 The script reads the job parameters from /share/outgoing/job_params.json, and fetches
 the input files into /share/outgoing/incoming/. It first empties that folder if an
-earlier copy failed or was cut short. It exits with 0 on success, and with 1 on any
-failure.
+earlier copy failed or was cut short. It exits with 0 on success, with 1 on any
+failure, and with 143 on a SIGTERM.
 """
 
 import json
 import os
-import sys
 import logging
 
 from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.storage.managed_storage import ManagedStorage
 from pfcon.storage.plain_fs import remove_tree
 from pfcon.storage.worker_storage import object_storage_from_env
+from pfcon.worker import run_worker
 
 
-logging.basicConfig(
-    level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
-)
 logger = logging.getLogger(__name__)
 
 #: where an fslink copy job mounts the storeBase, read-only
@@ -79,16 +76,7 @@ def do_copy(key_dir):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <key_dir>", file=sys.stderr)
-        sys.exit(1)
-
-    key_dir = sys.argv[1]  # /share/outgoing
-    try:
-        do_copy(key_dir)
-    except Exception:
-        logger.exception(f"Copy worker failed for {key_dir}")
-        sys.exit(1)
+    run_worker("Copy", do_copy)
 
 
 if __name__ == "__main__":

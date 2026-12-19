@@ -4,6 +4,7 @@ It schedules jobs and manages their state in the cluster.
 """
 
 import json
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -52,6 +53,13 @@ TRY_AGAIN = Retry(
 LOG_TIMEOUT = 5
 #: what a client gets in place of a log that the API server does not give
 NO_LOG = "Error: check pfcon logs."
+
+#: how many seconds pfcon waits for a removed job to be gone. One that has ended takes
+#: 0.2, and a running op job 1 to 3. A plugin can take 30: a POST, which holds one of
+#: pfcon's server processes meanwhile, gives up before that
+REMOVAL_TIMEOUT = 10
+#: how many seconds pass between two looks at a removed job
+REMOVAL_POLL = 0.25
 
 #: how many pods of a restartable job Kubernetes replaces because they were deleted or
 #: killed, for their memory for example
@@ -231,17 +239,17 @@ class KubernetesManager(AbstractManager[V1Job]):
             ),
             message=message,
             status=status,
+            removing=_is_removed(job),
         )
 
     @override
     def remove_job(self, job: V1Job) -> None:
         """Remove a previously scheduled job, unless it is gone already."""
-        # by its UID: another request may have put a new job of this name in its place
         body = k_client.V1DeleteOptions(
-            propagation_policy="Background",
-            preconditions=k_client.V1Preconditions(
-                uid=job.metadata.uid if job.metadata else None
-            ),
+            # Kubernetes keeps the job until its pods have ended: they may still write
+            propagation_policy="Foreground",
+            # its UID: another request may have put a new job of this name in its place
+            preconditions=k_client.V1Preconditions(uid=_uid_of(job)),
         )
         try:
             with api_server_errors():
@@ -251,6 +259,35 @@ class KubernetesManager(AbstractManager[V1Job]):
         except ManagerException as e:
             if e.status_code != 404:
                 raise
+
+    @override
+    def wait_until_removed(self, job: V1Job) -> None:
+        """Return once a removed job is gone.
+
+        Raise a 409 when it is still there after REMOVAL_TIMEOUT seconds. Raise one too
+        when another request has put a new job in its place.
+        """
+        name = JobName(name_of(job))
+        deadline = time.monotonic() + REMOVAL_TIMEOUT
+        while True:
+            try:
+                found = self.get_job(name)
+            except ManagerException as e:
+                if e.status_code != 404:
+                    raise
+                return
+            if _uid_of(found) != _uid_of(job):
+                # its folder holds the input and the parameters of the new job already
+                raise ManagerException(
+                    f"Another request has posted the job {name} again", status_code=409
+                )
+            if time.monotonic() > deadline:
+                raise ManagerException(
+                    f"The job {name} was removed, but its containers have not ended "
+                    f"yet. Post it again later.",
+                    status_code=409,
+                )
+            time.sleep(REMOVAL_POLL)
 
     def create_job(
         self,
@@ -457,16 +494,29 @@ class KubernetesManager(AbstractManager[V1Job]):
         return status
 
 
+def _uid_of(job: V1Job) -> str | None:
+    """Return what tells a job from another one of its name."""
+    return job.metadata.uid if job.metadata else None
+
+
+def _is_removed(job: V1Job) -> bool:
+    """Return whether a job is there only until its pods have ended."""
+    return bool(job.metadata and job.metadata.deletion_timestamp)
+
+
 def _get_status_from(job: V1Job) -> tuple[JobStatus, str]:
     """Return a job's status, with the message that explains it.
 
     A job is started until Kubernetes gives it a terminal condition. Before that, one of
-    its containers may still run, or Kubernetes may still start one.
+    its containers may still run, or Kubernetes may still start one. A removed job that
+    failed is started until it is gone: before 1.31, its containers may still run.
     """
     found = job.status.conditions if job.status else None
     conditions = {c.type: c for c in found or [] if c.status == "True"}
 
     if failed := conditions.get("Failed"):
+        if _is_removed(job):
+            return JobStatus.started, "removed, waiting for its pods to end"
         return JobStatus.finishedWithError, failed.message or ""
     if "Complete" in conditions:
         return JobStatus.finishedSuccessfully, "finished"

@@ -135,6 +135,15 @@ def test_a_container_is_removed_even_while_it_runs_or_when_it_is_gone():
         mgr.remove_job(job)
 
 
+def test_a_removed_container_is_not_waited_for():
+    """A forced removal returns once the container has ended."""
+    client = mock.MagicMock()
+    job = client.containers.get("jid-1")
+    client.reset_mock()
+    DockerManager(CONFIG, docker_client=client).wait_until_removed(job)
+    assert client.mock_calls == []
+
+
 def test_job_logs_are_text_even_when_not_utf8():
     mgr = DockerManager(CONFIG, docker_client=mock.MagicMock())
     job = mock.MagicMock()

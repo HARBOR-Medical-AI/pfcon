@@ -23,6 +23,7 @@ from unittest import TestCase, mock
 
 import pytest
 from flask import url_for
+from kubernetes.watch import Watch
 from werkzeug.exceptions import NotFound
 
 from pfcon.app import create_app
@@ -30,8 +31,9 @@ from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
 from pfcon.base_resources import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
+from pfcon.worker import TERMINATED
 
-from linked_copy_jobs import INPUT, ROOT, LinkedFolderCopyJobs
+from linked_copy_jobs import INPUT, ROOT, CopyJobs, LinkedFolderCopyJobs
 from plugin_limits import TINY_PLUGIN
 
 # `just test-unit` leaves this suite out: it runs in the stack (`just test-integration`)
@@ -62,6 +64,7 @@ class NewResourcesFsLinkTests(TestCase):
             self.storebase = self.app.config.get("STOREBASE")
             self.container_env = self.app.config.get("CONTAINER_ENV")
             self.user = ContainerUser.parse(self.app.config.get("CONTAINER_USER"))
+            self.compute_mgr = get_compute_mgr(self.container_env)
 
             self.user_dir = os.path.join(self.storebase_mount, "home/foo")
             self.fs_input_path = os.path.join(self.user_dir, "feed/input")
@@ -82,13 +85,13 @@ class NewResourcesFsLinkTests(TestCase):
         logging.disable(logging.NOTSET)
 
     def _remove_container(self, name):
-        with self.app.test_request_context():
-            compute_mgr = get_compute_mgr(self.container_env)
-            try:
-                job = compute_mgr.get_job(name)
-                compute_mgr.remove_job(job)
-            except ManagerException:
-                pass
+        try:
+            job = self.compute_mgr.get_job(name)
+            self.compute_mgr.remove_job(job)
+            # its container could write to a folder that the test then removes
+            self.compute_mgr.wait_until_removed(job)
+        except ManagerException:
+            pass
 
     def assertJobSucceeded(self, response):
         """Assert that a job finished successfully, showing its logs if not."""
@@ -288,8 +291,8 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
                 shutil.rmtree(link_parent)
 
 
-class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
-    """Copy jobs whose input links folders named alike, in fslink mode."""
+class FsLinkCopyJobs(CopyJobs, NewResourcesFsLinkTests):
+    """Base class of the tests of copy jobs whose input is in the storeBase."""
 
     def put_file(self, path, content):
         """Write a file of the given text at a path of the storeBase."""
@@ -301,6 +304,10 @@ class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
     def remove_tree(self, path):
         """Delete a folder of the storeBase."""
         shutil.rmtree(os.path.join(self.storebase_mount, path), ignore_errors=True)
+
+
+class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, FsLinkCopyJobs):
+    """Copy jobs whose input links folders named alike, in fslink mode."""
 
     def symlink(self, path, target):
         """Make a symbolic link at a path of the storeBase, to a relative target."""
@@ -354,11 +361,6 @@ print("try", tries)
 sys.exit(int(sys.argv[tries]))
 """
 
-    def setUp(self):
-        super().setUp()
-        with self.app.test_request_context():
-            self.compute_mgr = get_compute_mgr(self.container_env)
-
     def _start(self, job_id, *exit_codes):
         """Start a restartable job whose tries end with these exit codes."""
         key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
@@ -410,6 +412,100 @@ sys.exit(int(sys.argv[tries]))
         )
         self.assertEqual(os.path.getsize(killed_tries), 2)
         self.assertEqual(os.path.getsize(failed_tries), 1)
+
+
+class TestInterruptedCopyJobs(FsLinkCopyJobs):
+    """A copy job that is ended while it runs, and made again (#196)."""
+
+    #: enough for a copy of some seconds, since each file waits for the disk
+    FILES = {f"{i}.txt": f"{i}\n" * 100 for i in range(10000)}
+
+    def _start_copy(self, name):
+        """Start a copy job of these files, and return its id once it copies."""
+        job_id = self.new_job(name)
+        for file, content in self.FILES.items():
+            self.put_file(f"{INPUT}/{file}", content)
+        self.assertEqual(self.post_copy(job_id, INPUT).status_code, 201)
+
+        incoming = self._key_path(job_id, "incoming")
+        deadline = time.monotonic() + 90
+        while not os.listdir(incoming):
+            self.assertLess(time.monotonic(), deadline, "the copy has written no file")
+            time.sleep(0.02)
+        return job_id
+
+    def _key_path(self, job_id, name):
+        return os.path.join(self.storebase_mount, f"key-{job_id}", name)
+
+    def _pods(self, job_id):
+        """Return the names of the pods of a copy job, or none on Docker and Podman."""
+        if self.container_env != "kubernetes":
+            return set()
+        pods = self.compute_mgr.get_job_pods(job_id + "-copy").items
+        return {pod.metadata.name for pod in pods}
+
+    def _end_worker(self, job_id):
+        """End the job's container as a node does, and return its exit code."""
+        if self.container_env != "kubernetes":
+            job = self.compute_mgr.get_job(job_id + "-copy")
+            job.kill(signal="SIGTERM")
+            return job.wait(timeout=60)["StatusCode"]
+
+        kube_client = self.compute_mgr.kube_client
+        namespace = self.compute_mgr.job_namespace
+        (pod,) = self._pods(job_id)
+        kube_client.delete_namespaced_pod(pod, namespace)
+        watch = Watch()
+        for event in watch.stream(
+            kube_client.list_namespaced_pod,
+            namespace,
+            field_selector=f"metadata.name={pod}",
+            timeout_seconds=60,
+        ):
+            for container in event["object"].status.container_statuses or []:
+                if container.state.terminated:
+                    watch.stop()
+                    return container.state.terminated.exit_code
+        self.fail(f"the end of the pod {pod} was not seen")
+
+    def assertCopyIsWhole(self, job_id):
+        """Assert that the copy job succeeds, with every file of the input."""
+        self.assertJobSucceeded(self.wait_for_copy(job_id))
+        self.assertEqual(self.staged(job_id), sorted(self.FILES))
+        for name, content in self.FILES.items():
+            with open(self._key_path(job_id, f"incoming/{name}")) as f:
+                self.assertEqual(f.read(), content, name)
+
+    def test_a_copy_ended_by_a_sigterm_is_made_again(self):
+        job_id = self._start_copy("sigterm")
+
+        start = time.monotonic()
+        exit_code = self._end_worker(job_id)
+        self.assertEqual(exit_code, TERMINATED, "with 0, the copy ended too early")
+        # one that ignores the signal goes on for 30 seconds, or to the end of its copy
+        self.assertLess(time.monotonic() - start, 15)
+
+        # Kubernetes starts the job again by itself. On Docker and Podman, a client does
+        if self.container_env != "kubernetes":
+            status = self.wait_for_copy(job_id).json["compute"]["status"]
+            self.assertEqual(status, "finishedWithError")
+            self.assertEqual(self.post_copy(job_id, INPUT).status_code, 201)
+        self.assertCopyIsWhole(job_id)
+
+    def test_a_copy_deleted_while_it_runs_and_posted_again(self):
+        job_id = self._start_copy("deleted")
+        first_pods = self._pods(job_id)
+        unfinished = self._key_path(job_id, "copy_unfinished")
+        self.assertTrue(os.path.exists(unfinished), "the copy ended too early")
+
+        self.assertEqual(self.request_copy("DELETE", job_id).status_code, 204)
+        self.assertEqual(self.request_copy("GET", job_id).status_code, 404)
+
+        # its worker ends in a few seconds, for which the POST waits
+        response = self.post_copy(job_id, INPUT)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertFalse(first_pods & self._pods(job_id), "two tries at once")
+        self.assertCopyIsWhole(job_id)
 
 
 class TestCopyJobListFsLink(NewResourcesFsLinkTests):
