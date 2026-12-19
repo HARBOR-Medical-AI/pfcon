@@ -363,6 +363,11 @@ Where the volume is only writable by a specific UNIX user, such as a volume back
 
 ### Kubernetes options
 
+pfcon needs Kubernetes 1.28 or later. Before 1.28, a copy job that is started again would run
+beside the one that Kubernetes still ends. Version 1.31 or later is better. Before it, the
+container of a failed job may still write for some seconds after pfcon reports the job as
+finished.
+
 Applicable when `CONTAINER_ENV=kubernetes`:
 
 | Variable | Description |

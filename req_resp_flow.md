@@ -36,6 +36,16 @@ All subsequent requests include `Authorization: Bearer <JWT>`.
 
 ---
 
+## Job statuses
+
+Every job has one of these statuses: `notStarted`, `started`, `finishedSuccessfully`, `finishedWithError` or `undefined`. On Kubernetes, a job is never `undefined`.
+
+- **A finished job writes no more files.** There are two exceptions, both on Kubernetes. Before version 1.31, the container of a failed job may run on for its grace period, 30 seconds by default. On any version, a container may run on after its pod was deleted by force.
+- **A job that waits for another one is refused with a `409`.** A plugin job waits for the copy job to succeed. With Swift and S3, an upload job waits for the plugin job to finish. A delete job waits for all of them.
+- **When Kubernetes ends a job, it stays `started` until its container has stopped.** That can take a little over 30 seconds. When the job's node is cut off from the cluster, it lasts until the node is back or is removed.
+- **Kubernetes starts a copy, upload or delete job again** when its pod was evicted, as often as it takes. It does so up to 3 times when the pod was deleted or killed. The job stays `started` meanwhile. When the worker itself fails, the job ends as `finishedWithError` at once.
+- **A plugin job is never started again.** When its pod is evicted, deleted or killed, the job ends as `finishedWithError`.
+
 ## Flow for `fslink` storage
 
 In fslink mode, data lives on a shared POSIX filesystem. Copy pulls files (resolving `.chrislink` files) into the storeBase. Upload is a no-op because the output is already on the shared filesystem.
@@ -96,13 +106,7 @@ Authorization: Bearer <JWT>
 }
 ```
 
-Possible `status` values: `notStarted`, `started`, `finishedSuccessfully`, `finishedWithError`, `undefined`.
-
-A finished job writes no more files: none of its containers runs any more. (Before Kubernetes 1.31, the container of a failed job may still run for some seconds.) When Kubernetes ends a job, its container can take a little over 30 seconds to stop. Until then the job is `started`, and an upload or delete job of the same `jid` is refused with a `409`. When the job's node is cut off from the cluster, that lasts until the node is back or is removed.
-
-When Kubernetes evicts the pod of a copy, upload or delete job, for example to drain a node, it starts the job again by itself. The job stays `started` meanwhile. An evicted plugin job ends as `finishedWithError`.
-
-Poll until `status` is `finishedSuccessfully` or `finishedWithError`.
+Poll until `status` is `finishedSuccessfully` or `finishedWithError` (see [Job statuses](#job-statuses)).
 
 ### 3. Schedule plugin job
 
