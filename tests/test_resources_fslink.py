@@ -332,6 +332,83 @@ class TestLinkedFolderCopyFsLink(LinkedFolderCopyJobs, NewResourcesFsLinkTests):
         self.assertEqual(staged, ["own.txt"])
 
 
+class TestRestartedJobs(NewResourcesFsLinkTests):
+    """Kubernetes starts a job again whose pod was killed, and not one that failed.
+
+    The jobs are restartable, as copy, upload and delete jobs are.
+    """
+
+    # counts the tries in the job's folder, and ends with the exit code of this one
+    TRY = """
+import sys
+with open("/share/outgoing/tries", "a+") as f:
+    f.write("x")
+    f.seek(0)
+    tries = len(f.read())
+print("try", tries)
+sys.exit(int(sys.argv[tries]))
+"""
+
+    def setUp(self):
+        super().setUp()
+        if self.container_env != "kubernetes":
+            self.skipTest("only Kubernetes starts a job again")
+        with self.app.test_request_context():
+            self.compute_mgr = get_compute_mgr(self.container_env)
+
+    def _start(self, job_id, *exit_codes):
+        """Start a restartable job whose tries end with these exit codes."""
+        key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+        os.makedirs(key_dir, exist_ok=True)
+        self.addCleanup(shutil.rmtree, key_dir)
+        self.addCleanup(self._remove_container, job_id)
+        self.compute_mgr.schedule_job(
+            self.app.config["PFCON_OP_IMAGE"],
+            ["python", "-c", self.TRY, *map(str, exit_codes)],
+            job_id,
+            {
+                "number_of_workers": 1,
+                "cpu_limit": 1000,
+                "memory_limit": 256,
+                "gpu_limit": 0,
+            },
+            [],
+            os.getuid(),
+            os.getgid(),
+            {
+                "inputdir_source": None,
+                "inputdir_target": "/share/incoming",
+                "outputdir_source": "key-" + job_id,
+                "outputdir_target": "/share/outgoing",
+            },
+            restartable=True,
+        )
+        return os.path.join(key_dir, "tries")
+
+    def _wait(self, job_id):
+        """Wait until a job has finished, and return its status and its log."""
+        deadline = time.monotonic() + 90
+        while True:
+            job = self.compute_mgr.get_job(job_id)
+            status = self.compute_mgr.get_job_info(job).status.value
+            if status.startswith("finished") or time.monotonic() > deadline:
+                return status, self.compute_mgr.get_job_logs(job, 100)
+            time.sleep(1)
+
+    def test_a_killed_job_is_started_again_and_a_failed_one_is_not(self):
+        killed_tries = self._start("restart-killed", 137, 0)
+        failed_tries = self._start("restart-failed", 1, 0)
+
+        self.assertEqual(
+            self._wait("restart-killed"), ("finishedSuccessfully", "try 2\n")
+        )
+        self.assertEqual(
+            self._wait("restart-failed"), ("finishedWithError", "try 1\n\nError")
+        )
+        self.assertEqual(os.path.getsize(killed_tries), 2)
+        self.assertEqual(os.path.getsize(failed_tries), 1)
+
+
 class TestCopyJobListFsLink(NewResourcesFsLinkTests):
     """Test CopyJobList resource specifically."""
 

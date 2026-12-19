@@ -16,6 +16,7 @@ from kubernetes.client.exceptions import ApiException
 from kubernetes.client.models.v1_job import V1Job
 from kubernetes.client.models.v1_local_object_reference import V1LocalObjectReference
 from urllib3.exceptions import HTTPError
+from urllib3.util import Retry
 
 from .abstractmgr import (
     AbstractManager,
@@ -32,16 +33,27 @@ from .abstractmgr import (
 
 logger = logging.getLogger(__name__)
 
-#: how many seconds a pod's log may keep pfcon waiting for more of it. The API server
-#: reads the log from the pod's node
+#: how a lookup or a removal is tried again, when the API server fails to answer it: 3
+#: times, within 3 seconds. A creation is not: the first one may have made the job
+TRY_AGAIN = Retry(
+    total=3,
+    backoff_factor=0.5,
+    status_forcelist=(500, 502, 503, 504),
+    allowed_methods=("GET", "DELETE"),
+    raise_on_status=False,
+)
+
+#: how many seconds pfcon waits for a pod's log, and then for each next part of it. The
+#: API server reads the log from the pod's node, which may be down
 LOG_TIMEOUT = 5
 #: what a client gets in place of a log that the API server does not give
 NO_LOG = "Error: check pfcon logs."
 
-#: how often Kubernetes starts a job again that can start from its beginning
+#: how many times Kubernetes replaces a pod of a restartable job that was deleted or
+#: killed, for its memory for example
 RESTARTS = 3
-#: the ends of its pods that do not count for this. An evicted pod is always replaced. A
-#: worker that fails, with exit code 1, ends the job. The rest counts, such as a SIGKILL
+#: the two ends of a pod that do not count as one of these times. An evicted pod is
+#: always replaced. A worker that failed, with exit code 1, ends the job at once
 RESTART_POLICY = k_client.V1PodFailurePolicy(
     rules=[
         k_client.V1PodFailurePolicyRule(
@@ -89,14 +101,19 @@ class KubernetesManager(AbstractManager[V1Job]):
         # Config's own default, for a manager made from a dict without it
         self.job_namespace: str = config_dict.get("JOB_NAMESPACE") or "default"
         k_config.load_incluster_config()
-        self.kube_client = k_client.CoreV1Api()
-        self.kube_v1_batch_client = k_client.BatchV1Api()
+        api_client = self.__api_client(TRY_AGAIN)
+        self.kube_client = k_client.CoreV1Api(api_client)
+        self.kube_v1_batch_client = k_client.BatchV1Api(api_client)
+        # A node that is down sends no log, and a status request waits for the log: so
+        # this client asks once
+        self.kube_log_client = k_client.CoreV1Api(self.__api_client(0))
 
-        # A node that is down sends no log, and a status request waits for the log. So
-        # this client asks once: by default, a client asks four times.
-        once = k_client.Configuration.get_default_copy()
-        once.retries = 0
-        self.kube_log_client = k_client.CoreV1Api(k_client.ApiClient(once))
+    @staticmethod
+    def __api_client(retries: Retry | int) -> k_client.ApiClient:
+        """Return a client of the cluster that tries a request again by these rules."""
+        config = k_client.Configuration.get_default_copy()
+        config.retries = retries
+        return k_client.ApiClient(config)
 
     @override
     def schedule_job(
@@ -165,7 +182,7 @@ class KubernetesManager(AbstractManager[V1Job]):
                     if term_reason != "Completed":
                         logs += f"\n{term_reason}"
                     return logs
-        except (ApiException, HTTPError) as e:
+        except (ApiException, HTTPError, ManagerException) as e:
             # no list of pods, or a node that does not answer: the other pods are not
             # asked, so that a status request waits only once
             logger.error('Exception getting logs for job="%s": %s', name_of(job), e)
@@ -205,11 +222,21 @@ class KubernetesManager(AbstractManager[V1Job]):
 
     @override
     def remove_job(self, job: V1Job) -> None:
-        """Remove a previously scheduled job."""
-        body = k_client.V1DeleteOptions(propagation_policy="Background")
-        self.kube_v1_batch_client.delete_namespaced_job(
-            name_of(job), body=body, namespace=self.job_namespace
+        """Remove a previously scheduled job, unless it is gone already."""
+        # by its UID: another request may have put a new job of this name in its place
+        body = k_client.V1DeleteOptions(
+            propagation_policy="Background",
+            preconditions=k_client.V1Preconditions(
+                uid=job.metadata.uid if job.metadata else None
+            ),
         )
+        try:
+            self.kube_v1_batch_client.delete_namespaced_job(
+                name_of(job), body=body, namespace=self.job_namespace
+            )
+        except ApiException as e:
+            if e.status != 404:
+                raise ManagerException.from_status(str(e), e.status)
 
     def create_job(
         self,

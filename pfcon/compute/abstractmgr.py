@@ -157,7 +157,8 @@ class AbstractManager(ABC, Generic[J]):
                          Swarm, which is unsupported, ignores them.
         :param restartable: whether the job can start again from its beginning at any
                             time. Kubernetes then replaces a pod that was evicted,
-                            deleted or killed, once it has ended. Others ignore it.
+                            deleted or killed, once it has ended. Docker, Podman and
+                            Swarm ignore it.
         """
         ...
 
@@ -182,5 +183,5 @@ class AbstractManager(ABC, Generic[J]):
 
     @abstractmethod
     def remove_job(self, job: J) -> None:
-        """Remove a previously scheduled job."""
+        """Remove a previously scheduled job. One that is gone already is no error."""
         ...

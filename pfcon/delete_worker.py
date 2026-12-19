@@ -10,7 +10,7 @@ Inside the container:
 
 The script reads its parameters from /share/outgoing/delete_params.json. It removes
 the incoming/ and outgoing/ subdirectories and any leftover param files. It exits with
-0 on success, and with 1 on any failure.
+0 on success, also when nothing was left, and with 1 on any failure.
 """
 
 import json
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 def do_delete(key_dir):
     """Delete job data from the storebase key directory."""
-    # a worker that is killed once it had ended its work is started again
+    # Kubernetes starts a killed worker again, even one that had just emptied the folder
     if not os.listdir(key_dir):
         logger.info(f"Nothing is left in {key_dir}: an earlier try deleted it")
         return

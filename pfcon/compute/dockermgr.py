@@ -179,7 +179,11 @@ class DockerManager(AbstractManager[Container]):
 
     @override
     def remove_job(self, job: Container) -> None:
-        job.remove(force=True)
+        """Remove a container, unless it is gone already."""
+        try:
+            job.remove(force=True)
+        except docker.errors.NotFound:
+            pass
 
 
 def _get_timestamp_from(c: Container) -> TimeStamp:

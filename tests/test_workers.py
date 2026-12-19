@@ -216,7 +216,7 @@ def test_an_upload_cut_short_is_started_again_without_what_is_stored(tmp_path):
 
 
 @pytest.mark.parametrize("removals", range(7))
-def test_a_delete_job_killed_at_any_removal_is_started_again(tmp_path, removals):
+def test_a_delete_job_killed_at_any_step_is_started_again(tmp_path, removals):
     key_dir = tmp_path / "key-jid-1"
     for step in ("job", "upload", "delete"):
         write_params(key_dir, f"{step}_params.json", jid="jid-1")
@@ -246,6 +246,13 @@ def test_a_delete_job_killed_at_any_removal_is_started_again(tmp_path, removals)
 
     dw.do_delete(str(key_dir))
     assert list(key_dir.iterdir()) == []
+
+
+def test_a_delete_job_fails_on_data_without_its_parameters(tmp_path):
+    (tmp_path / "incoming").mkdir()  # not a folder that an earlier try emptied
+    with pytest.raises(FileNotFoundError):
+        dw.do_delete(str(tmp_path))
+    assert (tmp_path / "incoming").exists()
 
 
 def test_a_delete_job_fails_on_a_file_that_it_cannot_remove(tmp_path):

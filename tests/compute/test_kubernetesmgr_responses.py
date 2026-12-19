@@ -5,9 +5,9 @@ real client responses through a fake HTTP layer, so they need no cluster. The re
 are written by hand, in the API server's JSON shape.
 """
 
+import http.server
 import io
 import json
-import os
 import socket
 import threading
 import unittest
@@ -19,7 +19,7 @@ from kubernetes import client as k_client
 from urllib3.exceptions import ProtocolError
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
-from pfcon.compute.kubernetesmgr import LOG_TIMEOUT
+from pfcon.compute.kubernetesmgr import LOG_TIMEOUT, TRY_AGAIN
 
 JOB_PATH = "/apis/batch/v1/namespaces/default/jobs/jid-1"
 RESOURCES = {
@@ -56,7 +56,12 @@ def job(status, workers=1):
     return {
         "kind": "Job",
         "apiVersion": "batch/v1",
-        "metadata": {"name": "jid-1", "namespace": "default", "futureField": {}},
+        "metadata": {
+            "name": "jid-1",
+            "namespace": "default",
+            "uid": "a5b1c2d3",
+            "futureField": {},
+        },
         "spec": {
             "parallelism": workers,
             "template": {
@@ -306,6 +311,10 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         self.assertIn("exceeded quota", str(raised.exception))
         self.assertNotIn("s3cr3t", str(raised.exception))
 
+    def test_a_job_is_not_started_again_by_default(self):
+        self.server.route("POST", "/namespaces/default/jobs", 201, None)
+        self.assertEqual(schedule(self.mgr).spec.backoff_limit, 0)
+
     def test_log_of_a_pod_without_a_node(self):
         """The API server answers 204 for it, and the client None."""
         self.server.route("GET", "/pods?", 200, pod("Pending", None))
@@ -339,10 +348,42 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         self.server.route("GET", "/jid-1-abcde/log", 200, b"two\n", "text/plain")
         self.assertEqual(self.logs(workers=2), "one\ntwo\n")
 
-    def test_logs_when_the_api_server_cannot_list_the_pods(self):
-        self.server.route("GET", "/pods?", 500, {"kind": "Status", "code": 500})
+    def assertNoLog(self):
+        """Assert that a client gets a note in place of the log, and pfcon logs why."""
         with self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
             self.assertEqual(self.logs(), "Error: check pfcon logs.")
+
+    def test_logs_when_the_api_server_cannot_list_the_pods(self):
+        self.server.route("GET", "/pods?", 500, {"kind": "Status", "code": 500})
+        self.assertNoLog()
+
+    def test_logs_when_the_list_of_pods_does_not_come(self):
+        cut = ProtocolError("cut short")
+        with mock.patch.object(self.mgr, "get_job_pods", side_effect=cut):
+            self.assertNoLog()
+
+    def test_logs_of_a_pod_without_its_creation_time(self):
+        undated = pod("Running", {"running": {}}, created=None)
+        self.server.route("GET", "/pods?", 200, undated)
+        self.assertNoLog()
+
+    def test_log_of_a_job_that_succeeded(self):
+        ended = {"terminated": {"exitCode": 0, "reason": "Completed"}}
+        self.server.route("GET", "/pods?", 200, pod("Succeeded", ended))
+        self.server.route("GET", "/log", 200, b"done\n", "text/plain")
+        self.assertEqual(self.logs(), "done\n")
+
+    def test_the_logs_read_before_a_silent_one_are_kept(self):
+        pods = pod("Running", {"running": {}}, "jid-1-aaaaa")
+        pods["items"] += pod("Running", {"running": {}})["items"]
+        self.server.route("GET", "/pods?", 200, pods)
+        answers = mock.patch.object(
+            self.mgr.kube_log_client,
+            "read_namespaced_pod_log",
+            side_effect=["one\n", ProtocolError("cut short")],
+        )
+        with answers, self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
+            self.assertEqual(self.logs(workers=2), "one\nError: check pfcon logs.")
 
     def test_log_that_stops_half_way(self):
         self.server.route("GET", "/pods?", 200, pod("Running", {"running": {}}))
@@ -351,8 +392,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
             "read_namespaced_pod_log",
             side_effect=ProtocolError("cut short"),
         )
-        with cut, self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
-            self.assertEqual(self.logs(), "Error: check pfcon logs.")
+        with cut:
+            self.assertNoLog()
 
     def test_running_job(self):
         info = self.info({"active": 1})
@@ -485,7 +526,106 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         self.mgr.remove_job(self.mgr.get_job("jid-1"))
         method, _, body = self.server.requests[-1]
         self.assertEqual(method, "DELETE")
-        self.assertEqual(json.loads(body)["propagationPolicy"], "Background")
+        options = json.loads(body)
+        self.assertEqual(options["propagationPolicy"], "Background")
+        # not a new job of this name, which another request may have made meanwhile
+        self.assertEqual(options["preconditions"], {"uid": "a5b1c2d3"})
+
+    def test_remove_job_errors(self):
+        """A job that is gone is removed. Another job of its name gives a conflict."""
+        self.server.route("GET", JOB_PATH, 200, job({}))
+        there = self.mgr.get_job("jid-1")
+        for status, expected in ((404, None), (409, 409), (500, 503)):
+            with self.subTest(status):
+                self.server.routes.clear()
+                self.server.route("DELETE", JOB_PATH, status, {"kind": "Status"})
+                if expected is None:
+                    self.mgr.remove_job(there)
+                    continue
+                with self.assertRaises(ManagerException) as raised:
+                    self.mgr.remove_job(there)
+                self.assertEqual(raised.exception.status_code, expected)
+
+
+def local_config(port):
+    """Return the configuration of a client of a server on this machine."""
+    config = k_client.Configuration()
+    config.host = f"http://127.0.0.1:{port}"
+    config.proxy = None  # whatever the environment says
+    return config
+
+
+class BusyApiServer(http.server.ThreadingHTTPServer):
+    """An API server that answers its first requests with errors, then with a Job."""
+
+    def __init__(self, errors):
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        self.errors = list(errors)
+        self.requests = []
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.requests.append(self.command)
+            errors = self.server.errors
+            status = errors.pop(0) if errors else 200
+            body = json.dumps(job({}) if status == 200 else {"kind": "Status"}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = do_DELETE = answer
+
+        def log_message(self, *args):
+            """Log nothing."""
+
+
+class TestBusyApiServer(unittest.TestCase):
+    """What pfcon does when the API server answers with an error of its own."""
+
+    def manager(self, errors):
+        server = BusyApiServer(errors)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        at_once = TRY_AGAIN.new(backoff_factor=0)
+        with (
+            mock.patch.object(
+                k_client.Configuration, "_default", local_config(server.server_port)
+            ),
+            mock.patch("pfcon.compute.kubernetesmgr.TRY_AGAIN", at_once),
+        ):
+            mgr = TestKubernetesManagerResponses.manager({"VOLUME_NAME": "pvc"})
+        return mgr, server
+
+    def test_a_lookup_is_tried_again(self):
+        mgr, server = self.manager([503, 500, 504])
+        self.assertEqual(mgr.get_job("jid-1").metadata.name, "jid-1")
+        self.assertEqual(server.requests, ["GET"] * 4)
+
+    def test_a_lookup_that_fails_4_times_has_failed(self):
+        mgr, server = self.manager([503] * 9)
+        with self.assertRaises(ManagerException) as raised:
+            mgr.get_job("jid-1")
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(server.requests, ["GET"] * 4)
+
+    def test_a_missing_job_is_looked_up_once(self):
+        mgr, server = self.manager([404])
+        with self.assertRaises(ManagerException) as raised:
+            mgr.get_job("jid-1")
+        self.assertEqual((raised.exception.status_code, len(server.requests)), (404, 1))
+
+    def test_a_removal_is_tried_again_and_a_creation_is_not(self):
+        """The first try of a creation may have made the job."""
+        mgr, server = self.manager([200, 503, 200, 503])
+        mgr.remove_job(mgr.get_job("jid-1"))
+        self.assertEqual(server.requests, ["GET", "DELETE", "DELETE"])
+        with self.assertRaises(ManagerException):
+            schedule(mgr)
+        self.assertEqual(server.requests[3:], ["POST"])
 
 
 class TestPodLogOfANodeThatIsDown(unittest.TestCase):
@@ -500,9 +640,7 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
         watchdog.start()
         self.addCleanup(watchdog.cancel)
 
-        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}):
-            config = k_client.Configuration()
-        config.host = "http://127.0.0.1:%d" % silent.getsockname()[1]
+        config = local_config(silent.getsockname()[1])
         created = k_client.V1ObjectMeta(
             name="jid-1-abcde", creation_timestamp=datetime.now()
         )
@@ -526,9 +664,7 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
         silent.accept()[0].close()
         with self.assertRaises(BlockingIOError):  # no second connection
             silent.accept()
-        # the other requests are still tried again
-        self.assertIsNone(config.retries)
-        self.assertIsNone(mgr.kube_client.api_client.configuration.retries)
+        self.assertIsNone(config.retries)  # the default is left as it was
 
     def test_the_wait_is_short(self):
         """Each status request waits for the log, and pfcon has 8 workers."""

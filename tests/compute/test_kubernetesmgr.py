@@ -203,8 +203,8 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
     def test_a_restartable_job_serializes(self):
         """The API server gets the whole policy of a copy, upload or delete job.
 
-        An evicted pod is replaced without end. A pod that was deleted or killed is, 3
-        times. The job of a worker that fails, with exit code 1, has failed.
+        An evicted pod is always replaced. A deleted or killed one is replaced 3 times
+        at most. A worker that exits with 1 ends the job.
         """
         from kubernetes.client import ApiClient
 
@@ -234,7 +234,7 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
         )
         self.assertEqual(spec["backoffLimit"], 3)
         self.assertEqual(spec["template"]["spec"]["restartPolicy"], "Never")
-        # the default: a pod is replaced once it has ended, never while it runs
+        # with a podFailurePolicy, the default is to replace a pod once it has ended
         self.assertNotIn("podReplacementPolicy", spec)
 
     def test_every_option_serializes(self):
