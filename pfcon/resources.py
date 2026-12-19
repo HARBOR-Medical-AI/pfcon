@@ -2,7 +2,7 @@ import io
 import os
 import logging
 import zipfile
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal, override
@@ -69,8 +69,8 @@ class Auth(Resource):
         )
 
     @staticmethod
-    def check_token(request: Request, config: Settings) -> None:
-        """Refuse a request that carries no valid token: a dependency of the routes."""
+    def check_token(request: Request, config: Mapping[str, Any]) -> None:
+        """Refuse a request that carries no valid token, with a 401."""
         bearer_token = request.headers.get("Authorization", "")
 
         if not bearer_token:

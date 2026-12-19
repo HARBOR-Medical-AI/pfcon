@@ -139,7 +139,7 @@ pfcon is a FastAPI application. `pfcon.asgi:application` is what a server runs, 
   - A request that does not validate is a 400 that names its fields, not FastAPI's 422.
 - **No limit on a form's fields.** FastAPI's own are 1,000 fields of 1 MiB each. A copy job can name thousands of folders, and one argument can list the paths of a large feed. So `create_app` lifts both (`form_limits`).
 - **The answers keep their bytes.** `JSON` (`pfcon/base_resources.py`) writes ASCII with a final newline, as pfcon always has. `abort` ends a request with a status and a message.
-- **A request's body is read before its token is checked.** So a client with an old token gets its 401 after a large upload too. Under Flask it got a closed connection, which CUBE works around.
+- **The token is checked before the request's body is read** (`TokenRoute` in `pfcon/app.py`). FastAPI reads a body before it runs a route's dependencies, and pfcon limits no form. So as a dependency, the check would let a client without a token make pfcon read a body of any size. A large upload with an old token thus gets a closed connection in place of its 401, as it always has: CUBE asks for a new token on such an error.
 - **`HEAD` gets what `GET` does,** and a URL without its last slash a 307 to the one with it. An unknown URL is a 404 and a wrong method a 405, both without a token check.
 
 ### Op-job image constraint
@@ -189,5 +189,5 @@ pfcon itself sees the storeBase at `STOREBASE_MOUNT` (default `/var/local/storeB
 - `DevConfig` hardcodes the credentials `pfcon` / `pfcon1234` and the dev Swift/MinIO credentials, and creates the Swift container or S3 bucket at startup.
 - `ProdConfig` reads `SECRET_KEY`, `PFCON_USER`, `PFCON_PASSWORD` and the storage credentials from the environment. It refuses an empty `SECRET_KEY` at startup: PyJWT 2.15 refuses an empty key on every request.
 - `create_app(config_dict)` applies overrides after the env-based config, and keeps the settings in `app.state.config`. Tests use this to switch `STORAGE_ENV` / `PFCON_INNETWORK`.
-- Every route except `/auth-token/` and `/health/` requires a JWT `Bearer` token (`Auth.check_token`, a dependency of the job routes).
+- Every route except `/auth-token/` and `/health/` requires a JWT `Bearer` token (`Auth.check_token`, which `TokenRoute` runs for the job routes).
 - In development mode (`DEBUG`), pfcon describes its API at `/docs` and `/openapi.json`, indents its JSON, and answers an unexpected error with its traceback. Production does none of the three.

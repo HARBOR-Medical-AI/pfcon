@@ -115,6 +115,20 @@ class TestRoutes(HttpEdgeTestBase):
         response = self.client.post(url, data={}, headers={"Authorization": "Bearer x"})
         self.assertEqual(response.status_code, 401)
 
+    def test_a_request_without_a_token_is_refused_before_its_body_is_read(self):
+        """A stranger's body could have any size, since pfcon limits no form."""
+        url = self._url("pluginjoblist")
+        # a body that is not the form its header says: to read it is a 400
+        broken = {"Content-Type": "multipart/form-data"}
+        for name, token in (("none", {}), ("bad", {"Authorization": "Bearer x"})):
+            with self.subTest(token=name):
+                headers = {**broken, **token}
+                response = self.client.post(url, content=b"junk", headers=headers)
+                self.assertEqual(response.status_code, 401)
+        headers = {**broken, **self.headers}
+        response = self.client.post(url, content=b"junk", headers=headers)
+        self.assertEqual(response.status_code, 400)
+
 
 class TestTokenRequest(HttpEdgeTestBase):
     def _ask(self, **kwargs):

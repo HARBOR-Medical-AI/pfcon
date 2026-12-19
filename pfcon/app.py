@@ -1,11 +1,11 @@
-import logging
 import os
 import sys
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Coroutine, Mapping
+from typing import Any, override
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPBearer
 from starlette.exceptions import HTTPException
 
@@ -28,10 +28,26 @@ from pfcon.resources import (
 )
 
 
-logger = logging.getLogger(__name__)
-
-#: where a request carries its token, for the API's description: Auth checks it
+#: where a request carries its token, for the API's description: TokenRoute checks it
 bearer_token = HTTPBearer(auto_error=False, description="A token of /auth-token/")
+
+
+class TokenRoute(APIRoute):
+    """A route that takes a token, and checks it before it reads the request's body.
+
+    FastAPI reads a body before it runs a route's dependencies. A client without a
+    token could then make pfcon read a body of any size, since pfcon limits no form.
+    """
+
+    @override
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def checked(request: Request) -> Response:
+            Auth.check_token(request, request.app.state.config)
+            return await handler(request)
+
+        return checked
 
 
 async def http_error(request: Request, error: Exception) -> JSON:
@@ -105,8 +121,7 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
 
     # Client-managed job routes, which take a token
     jobs = APIRouter(
-        prefix="/api/v1",
-        dependencies=[Depends(bearer_token), Depends(Auth.check_token)],
+        prefix="/api/v1", route_class=TokenRoute, dependencies=[Depends(bearer_token)]
     )
     PluginJobList.add_to(jobs, "/pluginjobs/", "api.pluginjoblist")
     PluginJob.add_to(jobs, "/pluginjobs/{job_id}/", "api.pluginjob")
