@@ -20,7 +20,13 @@ from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
 from .compute.abstractmgr import JobStatus, MountsDict
-from .base_resources import BaseJob, BaseJobList, JobStep, skipped_job_response
+from .base_resources import (
+    BaseJob,
+    BaseJobList,
+    JobStep,
+    StorageResource,
+    skipped_job_response,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -191,9 +197,6 @@ class CopyJobList(BaseJobList):
 
     step = JobStep.COPY
 
-    def get(self):
-        return self._get_server_info()
-
     def post(self):
         args = parser_copy.parse_args()
         job_id = args.jid.lstrip("/")
@@ -201,14 +204,14 @@ class CopyJobList(BaseJobList):
         logger.info(f"Received copy job request for {job_id}")
 
         # No-op for storage modes that don't need async copy
-        if not (self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3")):
+        if not self.requires_copy_job:
             return {"compute": skipped_job_response(job_id, self.step)}, 201
 
         d_compute = self._existing_job(job_id)
         if d_compute is not None:
             return {"compute": d_compute}, 201
 
-        key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+        key_dir = self._local_path(self._key_folder(job_id))
         incoming_dir = os.path.join(key_dir, "incoming")
         os.makedirs(incoming_dir, exist_ok=True)
 
@@ -286,9 +289,6 @@ class PluginJobList(BaseJobList):
 
     step = JobStep.PLUGIN
 
-    def get(self):
-        return self._get_server_info()
-
     def post(self):
         args = parser_plugin.parse_args()
         self._validate_data(args)
@@ -300,53 +300,58 @@ class PluginJobList(BaseJobList):
         if d_compute is not None:
             return {"data": {}, "compute": d_compute}, 201
 
-        # For fslink/swift/s3 in-network: copy already done by client via
-        # CopyJobList. Schedule the plugin container directly.
-        if self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3"):
-            copy_info = self._find_job_info(JobStep.COPY, job_id)
-            if copy_info is None:
-                abort(
-                    409,
-                    message="No copy job found. A copy job must "
-                    "complete successfully before scheduling "
-                    "a plugin job.",
-                )
-            elif copy_info.status != JobStatus.finishedSuccessfully:
-                abort(
-                    409,
-                    message=f"Copy job has not completed "
-                    f"successfully (status: "
-                    f"{copy_info.status.value}). Run the "
-                    f"copy job first.",
-                )
+        if self.requires_copy_job:
+            self._check_copy_job(job_id)
+            d_info: dict[str, Any] = {}  # the copy job has staged the input
+            input_dir = self._key_folder(job_id, "incoming")
+            output_dir = self._make_output_dir(args, job_id)
+        else:
+            input_dir, output_dir, d_info = self._process_data(args, job_id)
 
-            input_dir = "key-" + job_id + "/incoming"
-
-            if self.storage_env in ("swift", "s3"):
-                output_dir = "key-" + job_id + "/outgoing"
-                outgoing_dir = os.path.join(self.storebase_mount, output_dir)
-                os.makedirs(outgoing_dir, exist_ok=True)
-                # the plugin runs as CONTAINER_USER, which can be any UID of a range
-                os.chmod(outgoing_dir, 0o777)  # nosec B103 - the plugin writes its output here
-            else:
-                output_dir = args.output_dir.strip("/")
-
-            d_compute = self._process_compute(args, job_id, input_dir, output_dir)
-            return {"data": {}, "compute": d_compute}, 201
-
-        # For zipfile/filesystem: process data synchronously then compute
-        input_dir, output_dir, d_info = self._process_data(args, job_id)
         d_compute = self._process_compute(args, job_id, input_dir, output_dir)
         return {"data": d_info, "compute": d_compute}, 201
 
+    def _check_copy_job(self, job_id: str) -> None:
+        """Abort with a 409 unless the job's copy job has succeeded."""
+        copy_info = self._find_job_info(JobStep.COPY, job_id)
+        if copy_info is None:
+            abort(
+                409,
+                message="No copy job found. A copy job must "
+                "complete successfully before scheduling "
+                "a plugin job.",
+            )
+        elif copy_info.status != JobStatus.finishedSuccessfully:
+            abort(
+                409,
+                message=f"Copy job has not completed "
+                f"successfully (status: "
+                f"{copy_info.status.value}). Run the "
+                f"copy job first.",
+            )
+
+    def _make_output_dir(self, args: Any, job_id: str) -> str:
+        """Return the storeBase folder in which a plugin writes its output."""
+        if self.output_is_shared:  # the client has made it
+            shared_dir: str = args.output_dir.strip("/")
+            return shared_dir
+
+        output_dir = self._key_folder(job_id, "outgoing")
+        outgoing_dir = self._local_path(output_dir)
+        os.makedirs(outgoing_dir, exist_ok=True)
+        # the plugin runs as CONTAINER_USER, which can be any UID of a range
+        os.chmod(outgoing_dir, 0o777)  # nosec B103 - the plugin writes its output here
+        return output_dir
+
     def _process_data(self, args, job_id):
-        input_dir = "key-" + job_id + "/incoming"
-        output_dir = "key-" + job_id + "/outgoing"
+        """Stage the input of a job while its client waits: filesystem and zipfile."""
+        input_dir = self._key_folder(job_id, "incoming")
+        output_dir = self._key_folder(job_id, "outgoing")
 
         if self.pfcon_innetwork and self.storage_env == "filesystem":
             input_dir = args.input_dirs[0].strip("/")
             output_dir = args.output_dir.strip("/")
-            incoming_dir = os.path.join(self.storebase_mount, input_dir)
+            incoming_dir = self._local_path(input_dir)
             storage: BaseStorage = FileSystemStorage(app.config)
 
             try:
@@ -362,11 +367,11 @@ class PluginJobList(BaseJobList):
                 )
             return input_dir, output_dir, d_info
 
-        incoming_dir = os.path.join(self.storebase_mount, input_dir)
+        incoming_dir = self._local_path(input_dir)
         os.makedirs(incoming_dir, exist_ok=True)
 
         if not self.pfcon_innetwork and self.storage_env == "zipfile":
-            outgoing_dir = os.path.join(self.storebase_mount, output_dir)
+            outgoing_dir = self._local_path(output_dir)
             os.makedirs(outgoing_dir, exist_ok=True)
             storage = ZipFileStorage(app.config)
             data_file = request.files["data_file"]
@@ -442,9 +447,8 @@ class PluginJobList(BaseJobList):
         args.input_dirs[0] directly, so it must be there and not empty.
         """
         if self.pfcon_innetwork:
-            if self.storage_env not in ("fslink", "swift", "s3"):
-                if not args.input_dirs:
-                    abort(400, message="input_dirs: field is required")
+            if not self.requires_copy_job and not args.input_dirs:
+                abort(400, message="input_dirs: field is required")
             if args.output_dir is None:
                 abort(400, message="output_dir: field is required")
         else:
@@ -465,18 +469,11 @@ class PluginJob(BaseJob):
     step = JobStep.PLUGIN
 
 
-class PluginJobFile(Resource):
+class PluginJobFile(StorageResource):
     """Resource for retrieving plugin job output data.
 
     It does NOT schedule upload containers: the client schedules them.
     """
-
-    def __init__(self):
-        super().__init__()
-
-        self.storage_env: str = app.config["STORAGE_ENV"]
-        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
-        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
 
     def get(self, job_id):
         # the default is never sent: an out-of-network pfcon has zipfile storage only
@@ -484,14 +481,14 @@ class PluginJobFile(Resource):
         download_name = f"{job_id}.zip"
         mimetype = "application/zip"
 
-        if self.pfcon_innetwork and self.storage_env in ("filesystem", "fslink"):
+        if self.output_is_shared:
             job_output_path = request.args.get("job_output_path", "")
 
             if not job_output_path:
                 abort(400, message="job_output_path: query parameter is required")
 
             job_output_path = job_output_path.strip("/")
-            outgoing_dir = os.path.join(self.storebase_mount, job_output_path)
+            outgoing_dir = self._local_path(job_output_path)
 
             if not os.path.isdir(outgoing_dir):
                 abort(404)
@@ -514,12 +511,12 @@ class PluginJobFile(Resource):
             download_name = f"{job_id}.json"
             mimetype = "application/json"
 
-        elif self.pfcon_innetwork and self.storage_env in ("swift", "s3"):
+        elif self.requires_upload_job:
             job_output_path = request.args.get("job_output_path", "")
 
             if job_output_path:
                 job_output_path = job_output_path.lstrip("/")
-                job_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+                job_dir = self._local_path(self._key_folder(job_id))
                 outgoing_dir = os.path.join(job_dir, "outgoing")
 
                 if not os.path.exists(outgoing_dir):
@@ -543,7 +540,7 @@ class PluginJobFile(Resource):
                 download_name = f"{job_id}.json"
                 mimetype = "application/json"
             else:
-                job_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+                job_dir = self._local_path(self._key_folder(job_id))
                 if not os.path.isdir(job_dir):
                     abort(404)
 
@@ -560,7 +557,7 @@ class PluginJobFile(Resource):
                     logger.exception(f"Error fetching job {job_id} output data")
                     abort(500, message=str(e))
         else:
-            job_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+            job_dir = self._local_path(self._key_folder(job_id))
             if not os.path.isdir(job_dir):
                 abort(404)
 
@@ -599,9 +596,6 @@ class UploadJobList(BaseJobList):
 
     step = JobStep.UPLOAD
 
-    def get(self):
-        return self._get_server_info()
-
     def post(self):
         args = parser_upload.parse_args()
         job_id = args.jid.lstrip("/")
@@ -610,7 +604,7 @@ class UploadJobList(BaseJobList):
         logger.info(f"Received upload job request for {job_id}")
 
         # No-op for storage modes that don't need async upload
-        if not (self.pfcon_innetwork and self.storage_env in ("swift", "s3")):
+        if not self.requires_upload_job:
             return {"compute": skipped_job_response(job_id, self.step)}, 201
 
         plugin_info = self._find_job_info(JobStep.PLUGIN, job_id)
@@ -636,7 +630,7 @@ class UploadJobList(BaseJobList):
             return {"compute": d_compute}, 201
 
         # Write upload parameters to disk
-        key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+        key_dir = self._local_path(self._key_folder(job_id))
         params = {
             "jid": job_id,
             "job_output_path": job_output_path,
@@ -693,16 +687,13 @@ class DeleteJobList(BaseJobList):
 
     step = JobStep.DELETE
 
-    def get(self):
-        return self._get_server_info()
-
     def post(self):
         args = parser_delete.parse_args()
         job_id = args.jid.lstrip("/")
 
         logger.info(f"Received delete job request for {job_id}")
 
-        key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+        key_dir = self._local_path(self._key_folder(job_id))
 
         if not os.path.isdir(key_dir):
             # Nothing to delete — return success immediately
@@ -768,7 +759,7 @@ class DeleteJob(BaseJob):
         """Return the job's status. Its success removes the emptied key folder."""
         response = super().get(job_id)
         if response["compute"]["status"] == JobStatus.finishedSuccessfully.value:
-            key_dir = os.path.join(self.storebase_mount, "key-" + job_id)
+            key_dir = self._local_path(self._key_folder(job_id))
             try:
                 os.rmdir(key_dir)
             except FileNotFoundError:

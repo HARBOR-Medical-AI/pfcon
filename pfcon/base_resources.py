@@ -85,7 +85,45 @@ def skipped_job_response(job_id: str, step: JobStep) -> dict[str, str]:
     return job_response(job_id, info)
 
 
-class JobResource(Resource):
+class StorageResource(Resource):
+    """Base class of the resources that work on the storeBase.
+
+    It says what the storage mode asks of a client, and where a job's folder is.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.storage_env: str = app.config["STORAGE_ENV"]
+        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
+        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
+
+    @property
+    def requires_copy_job(self) -> bool:
+        """Whether a copy job must stage a plugin's input."""
+        return self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3")
+
+    @property
+    def requires_upload_job(self) -> bool:
+        """Whether an upload job must send a plugin's output to Swift or S3."""
+        return self.pfcon_innetwork and self.storage_env in ("swift", "s3")
+
+    @property
+    def output_is_shared(self) -> bool:
+        """Whether a plugin writes its output right into the client's filesystem."""
+        return self.pfcon_innetwork and self.storage_env in ("filesystem", "fslink")
+
+    @staticmethod
+    def _key_folder(job_id: str, *names: str) -> str:
+        """Return a job's folder, or one in it, relative to the storeBase."""
+        return os.path.join("key-" + job_id, *names)
+
+    def _local_path(self, folder: str) -> str:
+        """Return the path at which pfcon itself sees a folder of the storeBase."""
+        return os.path.join(self.storebase_mount, folder)
+
+
+class JobResource(StorageResource):
     """Base class of the resources that look jobs up in the compute environment.
 
     A subclass names the ``step`` whose jobs it handles.
@@ -93,12 +131,9 @@ class JobResource(Resource):
 
     step: ClassVar[JobStep]
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
 
-        self.storage_env: str = app.config["STORAGE_ENV"]
-        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
-        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
         self.container_env: str = app.config["CONTAINER_ENV"]
         self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
 
@@ -158,30 +193,24 @@ class BaseJobList(JobResource):
         self.str_app_container_inputdir = "/share/incoming"
         self.str_app_container_outputdir = "/share/outgoing"
 
-    def _get_server_info(self):
-        """Return server metadata dict (reused by GET on all list resources)."""
+    def get(self) -> dict[str, Any]:
+        """Return the server's info, from which a client learns the steps it needs."""
         response = {
             "server_version": app.config.get("SERVER_VERSION"),
             "pfcon_innetwork": self.pfcon_innetwork,
             "storage_env": self.storage_env,
-            "requires_copy_job": False,
-            "requires_upload_job": False,
+            "requires_copy_job": self.requires_copy_job,
+            "requires_upload_job": self.requires_upload_job,
             "container_env": self.container_env,
             "compute_volume_type": self.compute_volume_type,
         }
-        if self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3"):
-            response["requires_copy_job"] = True
-
-        if self.pfcon_innetwork and self.storage_env in ("swift", "s3"):
-            response["requires_upload_job"] = True
+        if self.requires_upload_job:
             if self.storage_env == "swift":
-                response["swift_auth_url"] = app.config["SWIFT_CONNECTION_PARAMS"][
-                    "authurl"
-                ]
+                swift_params = app.config["SWIFT_CONNECTION_PARAMS"]
+                response["swift_auth_url"] = swift_params["authurl"]
             else:
-                response["s3_endpoint_url"] = app.config["S3_CONNECTION_PARAMS"][
-                    "endpoint_url"
-                ]
+                s3_params = app.config["S3_CONNECTION_PARAMS"]
+                response["s3_endpoint_url"] = s3_params["endpoint_url"]
         return response
 
     def _build_key_mounts(
@@ -199,7 +228,7 @@ class BaseJobList(JobResource):
             "outputdir_source": "",
             "outputdir_target": self.str_app_container_outputdir,
         }
-        key_subpath = "key-" + job_id
+        key_subpath = self._key_folder(job_id)
 
         if self.compute_volume_type in ("host", "docker_local_volume"):
             storebase: str = app.config["STOREBASE"]
@@ -305,7 +334,7 @@ class BaseJobList(JobResource):
         """Return pfcon's networks for a Swift or S3 copy or upload job."""
         # The job reaches its storage service on them, on Docker and Podman only. Other
         # storage needs no service, and a Kubernetes pod shares the cluster's network.
-        if self.storage_env in ("swift", "s3") and self.container_env == "docker":
+        if self.requires_upload_job and self.container_env == "docker":
             return get_pfcon_networks(app.config["PFCON_SELECTOR"])
         return None
 
