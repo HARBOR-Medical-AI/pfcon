@@ -15,6 +15,9 @@ Tests cover:
 - DeleteJob GET/DELETE: returns/removes delete container
 - No-op behavior for storage modes that don't need copy/upload
 - End-to-end kubernetes_pvc volume mount sub_path (regression #162)
+- The routes while Kubernetes ends a job's pod, and the jobs that it starts again (#185)
+- The routes when the cluster cannot tell whether a job is there
+- The log: no token, and no secret of a job
 - CONTAINER_ENV <-> COMPUTE_VOLUME_TYPE config validation
 """
 
@@ -23,8 +26,10 @@ import logging
 import os
 import shutil
 import tempfile
+from datetime import UTC, datetime, timedelta
 from unittest import TestCase, mock
 
+import jwt
 from flask import url_for
 
 from pfcon.__version__ import __version__
@@ -1818,21 +1823,12 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
 
 
 # ---------------------------------------------------------------------------
-# End-to-end kubernetes_pvc volume mount tests
+# Tests of the routes on a KubernetesManager
 # ---------------------------------------------------------------------------
 
 
-class TestKubernetesPvcSubPathE2E(TestCase):
-    """End-to-end regression tests for FNNDSC/pfcon#162.
-
-    They exercise the full path: REST POST -> resources.py -> base_resources.py ->
-    KubernetesManager.create_job. The V1Job submitted to the cluster must have
-    V1VolumeMount.sub_path = 'key-<jid>' on the output mount.
-
-    The unit tests in tests/compute/test_kubernetesmgr.py cover the manager alone, with
-    a hand-built mounts_dict. They miss a regression where the API layer does not fill
-    in outputdir_source.
-    """
+class KubernetesResourcesTestBase(TestCase):
+    """Base class for tests of the routes on Kubernetes, with a mocked API client."""
 
     def setUp(self):
         from datetime import datetime
@@ -1894,7 +1890,17 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         logging.disable(logging.NOTSET)
 
     def _finished_v1job(self, name):
-        """Build a real V1Job, finished successfully.
+        """Build a real V1Job, finished successfully."""
+        return self._v1job(
+            name, "Complete", succeeded=1, completion_time=self._datetime.now()
+        )
+
+    def _ending_v1job(self, name):
+        """Build a plugin's V1Job: its pod was deleted, its container still runs."""
+        return self._v1job(name, "FailureTarget", failed=1, terminating=1)
+
+    def _v1job(self, name, condition=None, **status):
+        """Build a real V1Job with one condition and the given fields of its status.
 
         get_job_info() then reads its status with no further mocking.
         """
@@ -1913,8 +1919,9 @@ class TestKubernetesPvcSubPathE2E(TestCase):
                 ),
             ),
             status=self._k_client.V1JobStatus(
-                succeeded=1,
-                completion_time=self._datetime.now(),
+                conditions=condition
+                and [self._k_client.V1JobCondition(type=condition, status="True")],
+                **status,
             ),
         )
 
@@ -1945,6 +1952,17 @@ class TestKubernetesPvcSubPathE2E(TestCase):
 
         return batch_client
 
+    def _cluster_with(self, *jobs):
+        """Make the API server hold these jobs alone, each under its own name."""
+        by_name = {job.metadata.name: job for job in jobs}
+
+        def read(name, namespace):
+            if name not in by_name:
+                raise self._ApiException(status=404, reason="Not Found")
+            return by_name[name]
+
+        return self._setup_batch_api(read)
+
     def _captured_v1job(self, batch_client):
         return batch_client.create_namespaced_job.call_args.kwargs["body"]
 
@@ -1953,6 +1971,24 @@ class TestKubernetesPvcSubPathE2E(TestCase):
             if m.mount_path == path:
                 return m
         return None
+
+    def _post(self, endpoint, data):
+        with self.app.test_request_context():
+            url = url_for(endpoint)
+        return self.client.post(url, data=data, headers=self.headers)
+
+
+class TestKubernetesPvcSubPathE2E(KubernetesResourcesTestBase):
+    """End-to-end regression tests for FNNDSC/pfcon#162.
+
+    They exercise the full path: REST POST -> resources.py -> base_resources.py ->
+    KubernetesManager.create_job. The V1Job submitted to the cluster must have
+    V1VolumeMount.sub_path = 'key-<jid>' on the output mount.
+
+    The unit tests in tests/compute/test_kubernetesmgr.py cover the manager alone, with
+    a hand-built mounts_dict. They miss a regression where the API layer does not fill
+    in outputdir_source.
+    """
 
     def test_copy_job_kubernetes_pvc_sub_path(self):
         """Fslink + kubernetes_pvc copy job: the output mount's sub_path is key-<jid>.
@@ -2109,6 +2145,348 @@ class TestKubernetesPvcSubPathE2E(TestCase):
         out = self._mount_by_path(v1job, "/share/outgoing")
         self.assertIsNotNone(out)
         self.assertEqual(out.sub_path, "home/foo/feed/output")
+
+
+class TestKubernetesEndingJob(KubernetesResourcesTestBase):
+    """Tests of the routes while Kubernetes ends a job's pod (#185)."""
+
+    def test_a_job_posted_again_while_it_ends_is_not_replaced(self):
+        """A second container would write to the folder of the first one."""
+        data = {
+            "jid": "k8s-end-1",
+            "input_dirs": ["home/foo/feed/input"],
+            "output_dir": "home/foo/feed/output",
+        }
+        # a restartable job has no condition while its pod ends, nor between two pods
+        cases = {
+            "its evicted pod is ending": {"terminating": 1},
+            "its pod was killed, and the next one waits": {"failed": 1},
+            "its deadline has passed": {"condition": "FailureTarget", "failed": 1},
+        }
+        for name, status in cases.items():
+            with self.subTest(name):
+                batch_client = self._cluster_with(
+                    self._v1job("k8s-end-1-copy", **status)
+                )
+                response = self._post("api.copyjoblist", data)
+
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(response.json["compute"]["status"], "started")
+                batch_client.delete_namespaced_job.assert_not_called()
+                batch_client.create_namespaced_job.assert_not_called()
+
+    def test_no_upload_or_delete_job_starts_while_the_plugin_job_ends(self):
+        """The plugin's container may still write to the job's folder."""
+        job_id = "k8s-end-2"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + job_id))
+        cases = (
+            ("api.deletejoblist", {}),
+            ("api.uploadjoblist", {"job_output_path": "foo/output"}),
+        )
+        for endpoint, data in cases:
+            with (
+                self.subTest(endpoint),
+                mock.patch.dict(self.app.config, {"STORAGE_ENV": "swift"}),
+            ):
+                batch_client = self._cluster_with(self._ending_v1job(job_id))
+                response = self._post(endpoint, {"jid": job_id, **data})
+
+                self.assertEqual(response.status_code, 409, response.json)
+                self.assertIn("plugin job", response.json["message"].lower())
+                self.assertIn("status: started", response.json["message"])
+                batch_client.create_namespaced_job.assert_not_called()
+
+
+class TestKubernetesJobsByKind(KubernetesResourcesTestBase):
+    """Tests of what tells a copy, upload or delete job from a plugin job (#185)."""
+
+    PLUGIN = {
+        "entrypoint": ["python3"],
+        "args": ["--password", "s3cr3t"],
+        "auid": "cube",
+        "number_of_workers": "1",
+        "cpu_limit": "1000",
+        "memory_limit": "200",
+        "gpu_limit": "0",
+        "image": "fnndsc/pl-simplefsapp",
+        "type": "fs",
+        "input_dirs": ["home/foo/in"],
+        "output_dir": "home/foo/out",
+        "env": ["CHRIS_USER_TOKEN=s3cr3t"],
+    }
+    S3 = {
+        "STORAGE_ENV": "s3",
+        "S3_BUCKET_NAME": "users",
+        "S3_CONNECTION_PARAMS": {
+            "endpoint_url": "http://s3:9000",
+            "access_key": "a",
+            "secret_key": "s3cr3t",
+            "region_name": "us-east-1",
+        },
+    }
+
+    def setUp(self):
+        super().setUp()
+        settings = {**self.S3, "CONTAINER_USER": "1234:5678"}
+        patcher = mock.patch.dict(self.app.config, settings)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.job_id = "k8s-kind-1"
+        os.makedirs(os.path.join(self.tmpdir, "key-" + self.job_id))
+
+    def _schedule(self, kind):
+        """Post a job of the given kind, and return the V1Job that pfcon submits."""
+        return self._captured_v1job(self._post_kind(kind))
+
+    def _post_kind(self, kind, *there):
+        """Post a job of the given kind to a cluster that has these jobs already."""
+        folders = {"input_dirs": ["home/foo/in"], "output_dir": "home/foo/out"}
+        data, siblings = {
+            "copy": (folders, []),
+            "plugin": (self.PLUGIN, [self._finished_v1job(self.job_id + "-copy")]),
+            "upload": (
+                {"job_output_path": "home/foo/out"},
+                [self._finished_v1job(self.job_id)],
+            ),
+            "delete": ({}, [self._finished_v1job(self.job_id)]),
+        }[kind]
+        batch_client = self._cluster_with(*siblings, *there)
+        response = self._post(f"api.{kind}joblist", {"jid": self.job_id, **data})
+        self.assertEqual(response.status_code, 201, response.data)
+        return batch_client
+
+    def test_which_jobs_kubernetes_starts_again_and_their_user(self):
+        """A plugin may not be able to run twice on the same output folder."""
+        pfcon, plugin = (os.getuid(), os.getgid()), (1234, 5678)
+        cases = (
+            ("copy", 3, pfcon),
+            ("upload", 3, pfcon),
+            ("delete", 3, pfcon),
+            ("plugin", 0, plugin),
+        )
+        for kind, restarts, user in cases:
+            with self.subTest(kind):
+                spec = self._schedule(kind).spec
+                (container,) = spec.template.spec.containers
+                context = container.security_context
+                self.assertEqual(spec.backoff_limit, restarts)
+                self.assertEqual(spec.pod_failure_policy is not None, restarts > 0)
+                self.assertEqual((context.run_as_user, context.run_as_group), user)
+
+    def test_no_secret_of_a_job_is_logged(self):
+        """Neither its environment nor a plugin's arguments, at any request."""
+        logging.disable(logging.NOTSET)
+        for kind in ("copy", "plugin", "upload"):
+            with self.subTest(kind), self.assertLogs("pfcon", "DEBUG") as logs:
+                job = self._schedule(kind)
+                self.assertIn("s3cr3t", str(job.spec.template.spec.containers[0]))
+                self._cluster_with(job)
+                with self.app.test_request_context():
+                    url = url_for(f"api.{kind}job", job_id=self.job_id)
+                response = self.client.get(url, headers=self.headers)
+                self.assertEqual(response.json["compute"]["status"], "started")
+                self._post_kind(kind, job)
+                # the same job, once it has failed: it is replaced, then removed
+                job.status = self._v1job("", "Failed", failed=1).status
+                self._post_kind(kind, job)
+                response = self.client.delete(url, headers=self.headers)
+                self.assertEqual(response.status_code, 204)
+                output = "\n".join(logs.output)
+                self.assertNotIn("s3cr3t", output)
+                for line in (
+                    "started (waiting for its pods",
+                    "Removed failed job",
+                    "Successfully removed job",
+                ):
+                    self.assertIn(line, output)
+
+
+class TestJobLookup(NewResourcesTestBase):
+    """Tests of what the routes do with a job that is there, or may be."""
+
+    FOLDERS = {"input_dirs": ["home/foo/in"], "output_dir": "home/foo/out"}
+    KINDS = ("copy", "plugin", "upload", "delete")
+
+    def setUp(self):
+        super().setUp()
+        self._use_storage_service("swift")
+        os.makedirs(os.path.join(self.tmpdir, "key-jid-1"))
+        patcher = mock.patch("pfcon.base_resources.DockerManager")
+        self.mgr = patcher.start().return_value
+        self.addCleanup(patcher.stop)
+
+    def _post(self, kind):
+        data = {
+            "copy": self.FOLDERS,
+            "plugin": TestPluginJobCopyGuard._plugin_data,
+            "upload": {"job_output_path": "home/foo/out"},
+            "delete": {},
+        }[kind]
+        with self.app.test_request_context():
+            url = url_for(f"api.{kind}joblist")
+        return self.client.post(
+            url, data={"jid": "jid-1", **data}, headers=self.headers
+        )
+
+    def _url(self, kind):
+        with self.app.test_request_context():
+            return url_for(f"api.{kind}job", job_id="jid-1")
+
+    def _get(self, kind):
+        return self.client.get(self._url(kind), headers=self.headers)
+
+    def _delete(self, kind):
+        return self.client.delete(self._url(kind), headers=self.headers)
+
+    def test_a_job_that_may_run_is_not_taken_for_a_missing_one(self):
+        """Only a 404 says that a job is not there."""
+        for status in (401, 403, 429, 503):
+            self.mgr.get_job.side_effect = ManagerException("why", status_code=status)
+            for request in (self._post, self._get, self._delete):
+                for kind in self.KINDS:
+                    with self.subTest(request.__name__, kind=kind, status=status):
+                        response = request(kind)
+                        self.assertEqual(response.status_code, status, response.data)
+                        self.assertEqual(response.json["message"], "why")
+        self.mgr.schedule_job.assert_not_called()
+        self.mgr.remove_job.assert_not_called()
+
+    def test_a_missing_job(self):
+        logging.disable(logging.NOTSET)
+        self.mgr.get_job.side_effect = ManagerException("no such job", status_code=404)
+        for kind in self.KINDS:
+            # clients often ask for one: the log would fill with them
+            with self.subTest(kind), self.assertNoLogs("pfcon", "WARNING"):
+                self.assertEqual(self._get(kind).status_code, 404)
+                self.assertEqual(self._delete(kind).status_code, 204)
+        self.mgr.remove_job.assert_not_called()
+
+    def test_jobs_are_kept_when_the_settings_say_so(self):
+        with mock.patch.dict(self.app.config, {"REMOVE_JOBS": False}):
+            self.assertEqual(self._delete("plugin").status_code, 204)
+        self.mgr.remove_job.assert_not_called()
+
+    def test_an_error_of_the_cluster_is_logged_once(self):
+        """An operator learns from it, for example, that pfcon lacks a right."""
+        logging.disable(logging.NOTSET)
+        for status in (403, 503):
+            failure = ManagerException("forbidden", status_code=status)
+            self.mgr.remove_job.side_effect = failure
+            with self.subTest(status), self.assertLogs("pfcon", "WARNING") as logs:
+                self.assertEqual(self._delete("copy").status_code, status)
+                (line,) = logs.output
+                self.assertIn("DELETE /api/v1/copyjobs/jid-1/ failed: forbidden", line)
+
+    def test_a_job_whose_info_cannot_be_read_is_not_missing(self):
+        def only_the_plugin_job(name):
+            if name != "jid-1":
+                raise ManagerException("no such job", status_code=404)
+            return "the plugin job"
+
+        self.mgr.get_job.side_effect = only_the_plugin_job
+        self.mgr.get_job_info.side_effect = ManagerException("no pod spec")
+        self.assertEqual(self._post("delete").status_code, 500)
+        self.mgr.schedule_job.assert_not_called()
+
+    def test_a_failed_job_that_cannot_be_removed_is_not_replaced(self):
+        self.mgr.get_job_info.return_value = _make_job_info(JobStatus.finishedWithError)
+        self.mgr.remove_job.side_effect = ManagerException("not it", status_code=409)
+        response = self._post("copy")
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.json["message"], "not it")
+        self.mgr.schedule_job.assert_not_called()
+
+    def test_a_job_that_the_cluster_refuses(self):
+        self.mgr.get_job.side_effect = ManagerException("no such job", status_code=404)
+        self.mgr.schedule_job.side_effect = ManagerException("quota", status_code=403)
+        with mock.patch("pfcon.base_resources.get_pfcon_networks", return_value=[]):
+            response = self._post("copy")
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.json["message"], "quota")
+
+    def test_every_job_posted_again_answers_with_the_clients_jid(self):
+        self.mgr.get_job_info.return_value = _make_job_info(
+            JobStatus.finishedSuccessfully
+        )
+        self.mgr.get_job_logs.return_value = ""
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.assertEqual(self._post(kind).json["compute"]["jid"], "jid-1")
+
+    def test_a_job_posted_again_answers_with_the_one_that_is_there(self):
+        self.mgr.get_job_logs.return_value = "its \x00 log"
+        for status in (
+            JobStatus.notStarted,
+            JobStatus.started,
+            JobStatus.finishedSuccessfully,
+        ):
+            with self.subTest(status):
+                self.mgr.get_job_info.return_value = _make_job_info(
+                    status, "why", "img", "cmd", "2026-12-18"
+                )
+                there = {
+                    "jid": "jid-1",
+                    "image": "img",
+                    "cmd": "cmd",
+                    "status": status.value,
+                    "message": "why",
+                    "timestamp": "2026-12-18",
+                    # PostgreSQL would refuse the NUL
+                    "logs": "its \ufffd log",
+                }
+                self.assertEqual(self._post("copy").json, {"compute": there})
+                self.assertEqual(self._get("copy").json, {"compute": there})
+                self.mgr.get_job_logs.assert_called_with(
+                    self.mgr.get_job.return_value, self.app.config["JOB_LOGS_TAIL"]
+                )
+        self.mgr.remove_job.assert_not_called()
+        self.mgr.schedule_job.assert_not_called()
+
+    def test_an_upload_follows_a_failed_plugin_job_too(self):
+        missing = ManagerException("no such job", status_code=404)
+        self.mgr.get_job.side_effect = ["the plugin job", missing]
+        self.mgr.get_job_info.side_effect = [
+            _make_job_info(JobStatus.finishedWithError),
+            _make_job_info(JobStatus.notStarted),
+        ]
+        with mock.patch("pfcon.base_resources.get_pfcon_networks", return_value=[]):
+            self.assertEqual(self._post("upload").status_code, 201)
+        self.mgr.schedule_job.assert_called_once()
+
+    def test_a_request_makes_one_manager(self):
+        """Each asks the engine for its version, and opens connections of its own."""
+        with mock.patch("pfcon.base_resources.DockerManager") as made:
+            made.return_value.get_job_info.return_value = _make_job_info(
+                JobStatus.finishedSuccessfully
+            )
+            made.return_value.get_job_logs.return_value = ""
+            self._post("delete")
+            made.assert_called_once()
+
+
+class TestRefusedToken(NewResourcesTestBase):
+    """Tests of the log of a request whose token pfcon refuses."""
+
+    def test_the_token_is_not_logged(self):
+        logging.disable(logging.NOTSET)
+        past = datetime.now(UTC) - timedelta(days=1)
+        key = self.app.config["SECRET_KEY"]
+        cases = {
+            "Expired": jwt.encode({"exp": past}, key, algorithm="HS256"),
+            "Invalid": jwt.encode({}, "another key" * 4, algorithm="HS256"),
+        }
+        with self.app.test_request_context():
+            url = url_for("api.copyjoblist")
+        with self.assertNoLogs("pfcon", "DEBUG"):
+            headers = {"Authorization": "a token without Bearer"}
+            self.assertEqual(self.client.get(url, headers=headers).status_code, 401)
+        for reason, token in cases.items():
+            with self.subTest(reason), self.assertLogs("pfcon", "DEBUG") as logs:
+                headers = {"Authorization": "Bearer " + token}
+                response = self.client.get(url, headers=headers)
+                self.assertEqual(response.status_code, 401)
+                self.assertIn(reason, response.json["message"])
+                self.assertNotIn(token, "\n".join(logs.output))
 
 
 class TestConfigValidation(TestCase):

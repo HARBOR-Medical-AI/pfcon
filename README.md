@@ -331,9 +331,10 @@ node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 
 On Kubernetes, each copy, upload and delete job also reserves both limits: it starts only
 on a node with that much CPU and memory free. Kubernetes kills a job that goes over its
-memory limit, but Docker and Podman do not. The default memory suits jobs of any size:
-with less, a copy of many small files may be killed. On a small cluster you can lower the
-CPU limit. But at 500 millicores, many small files can take 3 times as long.
+memory limit, and tries it again up to 3 times. Docker and Podman do not kill it. The
+default memory suits jobs of any size: with less, a copy of many small files may be
+killed. On a small cluster you can lower the CPU limit. But at 500 millicores, many small
+files can take 3 times as long.
 
 In production, pfcon reads the credentials of its object storage:
 
@@ -362,6 +363,14 @@ Where the volume is only writable by a specific UNIX user, such as a volume back
 `CONTAINER_USER` can be used as a workaround.
 
 ### Kubernetes options
+
+pfcon needs Kubernetes 1.28 or later, and 1.31 or later is better:
+
+- Kubernetes starts a copy, upload or delete job again when its pod was evicted, deleted or
+  killed. Before 1.28, the new pod would start while the old one still writes to the same
+  folder.
+- Before 1.31, the container of a failed plugin can still write for up to 30 seconds after
+  pfcon reports the job as finished.
 
 Applicable when `CONTAINER_ENV=kubernetes`:
 

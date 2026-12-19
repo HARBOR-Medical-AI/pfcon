@@ -19,6 +19,13 @@ class ManagerException(Exception):
 
 
 class JobStatus(Enum):
+    """The status of a job. Once it is finished, no container of it writes any more.
+
+    There are two exceptions, both on Kubernetes. Before 1.31, a failed job's pod may
+    still be ending. On any version, a pod deleted by force may still run, as when its
+    node is cut off and then removed.
+    """
+
     notStarted = "notStarted"
     started = "started"
     finishedSuccessfully = "finishedSuccessfully"
@@ -140,6 +147,7 @@ class AbstractManager(ABC, Generic[J]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
+        restartable: bool = False,
     ) -> J:
         """Schedule a new job and return the job object.
 
@@ -147,6 +155,10 @@ class AbstractManager(ABC, Generic[J]):
                          its first request can reach the services on them. Docker and
                          Podman use them. Kubernetes pods share the cluster's network.
                          Swarm, which is unsupported, ignores them.
+        :param restartable: whether the job can start again from its beginning at any
+                            time. Kubernetes then replaces a pod that was evicted,
+                            deleted or killed, once it has ended. Docker, Podman and
+                            Swarm ignore it.
         """
         ...
 
@@ -171,5 +183,5 @@ class AbstractManager(ABC, Generic[J]):
 
     @abstractmethod
     def remove_job(self, job: J) -> None:
-        """Remove a previously scheduled job."""
+        """Remove a previously scheduled job. One that is gone already is no error."""
         ...

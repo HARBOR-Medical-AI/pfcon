@@ -18,8 +18,8 @@ from .storage.swift_storage import SwiftStorage
 from .storage.s3_storage import S3Storage
 from .storage.filesystem_storage import FileSystemStorage
 from .storage.fslink_storage import FSLinkStorage
-from .compute.abstractmgr import JobStatus, ManagerException, MountsDict
-from .base_resources import BaseJobList, BaseJob, get_compute_mgr
+from .compute.abstractmgr import JobStatus, MountsDict
+from .base_resources import BaseJobList, BaseJob
 
 
 logger = logging.getLogger(__name__)
@@ -72,10 +72,10 @@ class Auth(Resource):
         try:
             jwt.decode(token, app.config.get("SECRET_KEY"), algorithms=["HS256"])
         except jwt.ExpiredSignatureError:
-            logger.info(f"Authorization Token {token} expired")
+            logger.info("Expired authorization token")
             abort(401, message="Expired authorization token.")
         except jwt.InvalidTokenError:
-            logger.info(f"Invalid authorization token {token}")
+            logger.info("Invalid authorization token")
             abort(401, message="Invalid authorization token.")
 
 
@@ -268,7 +268,7 @@ class CopyJobList(BaseJobList):
             copy_env,
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="copy",
             networks=self._storage_service_networks(),
         )
@@ -317,25 +317,21 @@ class PluginJobList(BaseJobList):
         # For fslink/swift/s3 in-network: copy already done by client via
         # CopyJobList. Schedule the plugin container directly.
         if self.pfcon_innetwork and self.storage_env in ("fslink", "swift", "s3"):
-            copy_name = job_id + "-copy"
-            compute_mgr = get_compute_mgr(self.container_env)
-            try:
-                copy_job = compute_mgr.get_job(copy_name)
-                copy_info = compute_mgr.get_job_info(copy_job)
-                if copy_info.status != JobStatus.finishedSuccessfully:
-                    abort(
-                        409,
-                        message=f"Copy job has not completed "
-                        f"successfully (status: "
-                        f"{copy_info.status.value}). Run the "
-                        f"copy job first.",
-                    )
-            except ManagerException:
+            copy_info = self._find_job_info(job_id + "-copy")
+            if copy_info is None:
                 abort(
                     409,
                     message="No copy job found. A copy job must "
                     "complete successfully before scheduling "
                     "a plugin job.",
+                )
+            elif copy_info.status != JobStatus.finishedSuccessfully:
+                abort(
+                    409,
+                    message=f"Copy job has not completed "
+                    f"successfully (status: "
+                    f"{copy_info.status.value}). Run the "
+                    f"copy job first.",
                 )
 
             input_dir = "key-" + job_id + "/incoming"
@@ -645,25 +641,22 @@ class UploadJobList(BaseJobList):
                 }
             }, 201
 
-        compute_mgr = get_compute_mgr(self.container_env)
-        try:
-            plugin_job = compute_mgr.get_job(job_id)
-            plugin_info = compute_mgr.get_job_info(plugin_job)
-            if plugin_info.status not in (
-                JobStatus.finishedSuccessfully,
-                JobStatus.finishedWithError,
-            ):
-                abort(
-                    409,
-                    message=f"Plugin job has not completed yet (status: "
-                    f"{plugin_info.status.value}). The plugin "
-                    f"job must finish before uploading.",
-                )
-        except ManagerException:
+        plugin_info = self._find_job_info(job_id)
+        if plugin_info is None:
             abort(
                 409,
                 message="No plugin job found. A plugin job must "
                 "complete before scheduling an upload job.",
+            )
+        elif plugin_info.status not in (
+            JobStatus.finishedSuccessfully,
+            JobStatus.finishedWithError,
+        ):
+            abort(
+                409,
+                message=f"Plugin job has not completed yet (status: "
+                f"{plugin_info.status.value}). The plugin "
+                f"job must finish before uploading.",
             )
 
         upload_name = job_id + "-upload"
@@ -705,7 +698,7 @@ class UploadJobList(BaseJobList):
             upload_env,
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="upload",
             networks=self._storage_service_networks(),
         )
@@ -764,23 +757,17 @@ class DeleteJobList(BaseJobList):
 
         # Ensure no sibling jobs are still running
         non_terminal = (JobStatus.started, JobStatus.notStarted)
-        compute_mgr = get_compute_mgr(self.container_env)
 
         for suffix, label in (("-copy", "copy"), ("", "plugin"), ("-upload", "upload")):
-            job_name = job_id + suffix
-            try:
-                sibling = compute_mgr.get_job(job_name)
-                sibling_info = compute_mgr.get_job_info(sibling)
-                if sibling_info.status in non_terminal:
-                    abort(
-                        409,
-                        message=f"The {label} job is still active "
-                        f"(status: {sibling_info.status.value}). "
-                        f"All jobs must finish before scheduling "
-                        f"a delete job.",
-                    )
-            except ManagerException:
-                pass  # job doesn't exist, safe to proceed
+            sibling_info = self._find_job_info(job_id + suffix)
+            if sibling_info is not None and sibling_info.status in non_terminal:
+                abort(
+                    409,
+                    message=f"The {label} job is still active "
+                    f"(status: {sibling_info.status.value}). "
+                    f"All jobs must finish before scheduling "
+                    f"a delete job.",
+                )
 
         delete_name = job_id + "-delete"
 
@@ -817,7 +804,7 @@ class DeleteJobList(BaseJobList):
             [],
             mounts_dict,
             jid_for_response=job_id,
-            pfcon_user=True,
+            op_job=True,
             job_type="delete",
         )
 

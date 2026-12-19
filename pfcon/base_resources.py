@@ -6,15 +6,19 @@ status queries and container removal.
 
 import os
 import logging
-from typing import Any
+from functools import cached_property
+from typing import Any, override
 
 from flask import current_app as app
+from flask import request
 from flask_restful import abort, Resource
 
 from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
     AbstractManager,
     ManagerException,
+    JobInfo,
+    JobName,
     JobStatus,
     MountsDict,
     ResourcesDict,
@@ -39,7 +43,59 @@ def get_compute_mgr(container_env: str) -> AbstractManager[Any]:
     raise ValueError(f"Unsupported CONTAINER_ENV {container_env!r}")
 
 
-class BaseJobList(Resource):
+class JobResource(Resource):
+    """Base class of the resources that look jobs up in the compute environment."""
+
+    def __init__(self):
+        super().__init__()
+
+        self.storage_env: str = app.config["STORAGE_ENV"]
+        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
+        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
+        self.container_env: str = app.config["CONTAINER_ENV"]
+        self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
+
+    @cached_property
+    def compute_mgr(self) -> AbstractManager[Any]:
+        """The manager of the compute environment, made at its first use."""
+        return get_compute_mgr(self.container_env)
+
+    @override
+    def dispatch_request(self, *args: Any, **kwargs: Any) -> Any:
+        """Answer a request, or the error of the compute environment that stopped it."""
+        try:
+            return super().dispatch_request(*args, **kwargs)
+        except ManagerException as e:
+            if e.status_code != 404:  # clients often ask for a job that is not there
+                logger.warning(f"{request.method} {request.path} failed: {e}")
+            # not abort: flask-restful would log a 5xx again, with a long traceback
+            return {"message": str(e)}, e.status_code
+
+    def _find_job(self, job_name: str) -> Any | None:
+        """Return a job of the cluster, or None when the cluster does not have it.
+
+        Any other error ends the request with its status: the job may be there, and run.
+        """
+        try:
+            return self.compute_mgr.get_job(JobName(job_name))
+        except ManagerException as e:
+            if e.status_code != 404:
+                raise
+            return None
+
+    def _find_job_info(self, job_name: str) -> JobInfo | None:
+        """Return the info of a job, or None when the cluster does not have the job."""
+        job = self._find_job(job_name)
+        return None if job is None else self.compute_mgr.get_job_info(job)
+
+    def _get_job_logs(self, job: Any) -> str:
+        """Return the end of a job's log, as text that a client can store."""
+        logs = self.compute_mgr.get_job_logs(job, self.job_logs_tail)
+        # PostgreSQL refuses a NUL: CUBE could not save the status that comes with it
+        return logs.replace("\x00", "\ufffd")
+
+
+class BaseJobList(JobResource):
     """Base class for job-list resources that schedule containers.
 
     It holds what they share: __init__, a job's mounts and storage environment, and the
@@ -49,14 +105,9 @@ class BaseJobList(Resource):
     def __init__(self):
         super().__init__()
 
-        self.storage_env: str = app.config["STORAGE_ENV"]
-        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
-        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
-        self.container_env: str = app.config["CONTAINER_ENV"]
         self.compute_volume_type: str = app.config["COMPUTE_VOLUME_TYPE"]
         self.user = ContainerUser.parse(app.config.get("CONTAINER_USER"))
 
-        self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
         self.str_app_container_inputdir = "/share/incoming"
         self.str_app_container_outputdir = "/share/outgoing"
 
@@ -151,14 +202,15 @@ class BaseJobList(Resource):
         env_vars,
         mounts_dict,
         jid_for_response=None,
-        pfcon_user=False,
+        op_job=False,
         job_type=None,
         networks=None,
     ):
         """Schedule a container on the cluster and return the standard response.
 
-        With pfcon_user, the container runs as pfcon's own uid and gid. The delete
-        worker then has the filesystem permissions of the process that created the data.
+        An op_job is one of pfcon's copy, upload and delete jobs. It runs as pfcon's own
+        uid and gid, the owner of the job's folder. It can start again from its
+        beginning at any time.
 
         The container joins the given networks before it starts.
         """
@@ -168,7 +220,7 @@ class BaseJobList(Resource):
 
         uid: int | None
         gid: int | None
-        if pfcon_user:
+        if op_job:
             uid = os.getuid()
             gid = os.getgid()
         else:
@@ -179,9 +231,8 @@ class BaseJobList(Resource):
         if job_type:
             extra_labels["job_type"] = job_type
 
-        compute_mgr = get_compute_mgr(self.container_env)
         try:
-            job = compute_mgr.schedule_job(
+            job = self.compute_mgr.schedule_job(
                 image,
                 cmd,
                 job_name,
@@ -192,6 +243,7 @@ class BaseJobList(Resource):
                 mounts_dict,
                 extra_labels=extra_labels,
                 networks=networks,
+                restartable=op_job,
             )
         except ManagerException as e:
             logger.error(
@@ -200,11 +252,11 @@ class BaseJobList(Resource):
             )
             abort(e.status_code, message=str(e))
 
-        job_info = compute_mgr.get_job_info(job)
+        job_info = self.compute_mgr.get_job_info(job)
 
         logger.info(
             f"Successful job {job_name} schedule response from "
-            f"{self.container_env}: {job_info}"
+            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
 
         return job, {
@@ -251,50 +303,32 @@ class BaseJobList(Resource):
         A failed or undefined job is removed, and gives (False, None) as a missing one
         does. Any other job gives (True, its response), whether it started or not.
         """
-        jid = jid_for_response or job_name
-        compute_mgr = get_compute_mgr(self.container_env)
-
-        try:
-            job = compute_mgr.get_job(job_name)
-            job_info = compute_mgr.get_job_info(job)
-
-            if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
-                compute_mgr.remove_job(job)
-                logger.info(f"Removed failed job {job_name}, will re-schedule")
-                return False, None
-
-            logger.info(
-                f"Job {job_name} already exists (status: {job_info.status.value})"
-            )
-            job_logs = compute_mgr.get_job_logs(job, self.job_logs_tail)
-
-            return True, {
-                "compute": {
-                    "jid": jid,
-                    "image": job_info.image,
-                    "cmd": job_info.cmd,
-                    "status": job_info.status.value,
-                    "message": job_info.message,
-                    "timestamp": job_info.timestamp,
-                    "logs": job_logs,
-                }
-            }
-        except ManagerException:
+        job = self._find_job(job_name)
+        if job is None:
             return False, None
 
+        job_info = self.compute_mgr.get_job_info(job)
+        if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
+            self.compute_mgr.remove_job(job)
+            logger.info(f"Removed failed job {job_name}, will re-schedule")
+            return False, None
 
-class BaseJob(Resource):
+        logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
+        return True, {
+            "compute": {
+                "jid": jid_for_response or job_name,
+                "image": job_info.image,
+                "cmd": job_info.cmd,
+                "status": job_info.status.value,
+                "message": job_info.message,
+                "timestamp": job_info.timestamp,
+                "logs": self._get_job_logs(job),
+            }
+        }
+
+
+class BaseJob(JobResource):
     """Base class for single-job resources: status checks and container removal."""
-
-    def __init__(self):
-        super().__init__()
-
-        self.storage_env: str = app.config["STORAGE_ENV"]
-        self.pfcon_innetwork: bool = app.config["PFCON_INNETWORK"]
-        self.storebase_mount: str = app.config["STOREBASE_MOUNT"]
-        self.container_env: str = app.config["CONTAINER_ENV"]
-        self.compute_mgr = get_compute_mgr(self.container_env)
-        self.job_logs_tail: int = app.config["JOB_LOGS_TAIL"]
 
     def _get_job_status(self, job_name, jid_for_response=None):
         """Query the compute manager for a container's status.
@@ -306,19 +340,13 @@ class BaseJob(Resource):
         logger.info(
             f"Getting job {job_name} status from the {self.container_env} cluster"
         )
-        try:
-            job = self.compute_mgr.get_job(job_name)
-        except ManagerException as e:
-            abort(e.status_code, message=str(e))
-
+        job = self.compute_mgr.get_job(job_name)
         job_info = self.compute_mgr.get_job_info(job)
 
         logger.info(
             f"Successful job {job_name} status response from "
-            f"{self.container_env}: {job_info}"
+            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
-
-        job_logs = self.compute_mgr.get_job_logs(job, self.job_logs_tail)
 
         return {
             "compute": {
@@ -328,27 +356,21 @@ class BaseJob(Resource):
                 "status": job_info.status.value,
                 "message": job_info.message,
                 "timestamp": job_info.timestamp,
-                "logs": job_logs,
+                "logs": self._get_job_logs(job),
             }
         }
 
     def _remove_job(self, job_name):
-        """Remove a container by name from the compute cluster.
-
-        A missing container is ignored. Return True if it was removed, False if not.
-        """
+        """Remove a container by name from the compute cluster, if it is there."""
         if not app.config.get("REMOVE_JOBS"):
             logger.info(
                 f"Not deleting job {job_name} from "
                 f"{self.container_env} because "
                 f"config.REMOVE_JOBS=no"
             )
-            return False
+            return
 
-        try:
-            job = self.compute_mgr.get_job(job_name)
+        job = self._find_job(job_name)
+        if job is not None:
             self.compute_mgr.remove_job(job)
             logger.info(f"Successfully removed job {job_name} from remote compute")
-            return True
-        except ManagerException:
-            return False

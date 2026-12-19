@@ -47,6 +47,7 @@ class SwarmManager(AbstractManager[Service]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
+        restartable: bool = False,
     ) -> Service:
         """Schedule a new job and return the job, a Swarm service.
 

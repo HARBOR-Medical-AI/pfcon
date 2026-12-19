@@ -200,8 +200,45 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
             {"limits": {"memory": "300Mi", "cpu": "1000m", "nvidia.com/gpu": "2"}},
         )
 
+    def test_a_restartable_job_serializes(self):
+        """The API server gets the whole policy of a copy, upload or delete job.
+
+        An evicted pod is always replaced. A deleted or killed one is replaced 3 times
+        at most. A worker that exits with 1 ends the job.
+        """
+        from kubernetes.client import ApiClient
+
+        mounts = {
+            "inputdir_source": None,
+            "inputdir_target": "/share/incoming",
+            "outputdir_source": "key-jid-9",
+            "outputdir_target": "/share/outgoing",
+        }
+        job = self._make_manager().create_job(
+            "img", ["python"], "jid-9-copy", self._resources(), [], None, None, mounts,
+            restartable=True,
+        )  # fmt: skip
+        spec = ApiClient().sanitize_for_serialization(job)["spec"]
+        evicted = {"type": "DisruptionTarget", "status": "True"}
+        self.assertEqual(
+            spec["podFailurePolicy"],
+            {
+                "rules": [
+                    {"action": "Ignore", "onPodConditions": [evicted]},
+                    {
+                        "action": "FailJob",
+                        "onExitCodes": {"operator": "In", "values": [1]},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(spec["backoffLimit"], 3)
+        self.assertEqual(spec["template"]["spec"]["restartPolicy"], "Never")
+        # with a podFailurePolicy, the default is to replace a pod once it has ended
+        self.assertNotIn("podReplacementPolicy", spec)
+
     def test_every_option_serializes(self):
-        """A job with every option builds and serializes with every field.
+        """A plugin job with every option builds and serializes with every field.
 
         The typed models of kubernetes 37 refuse a value of the wrong type. pfcon's
         tests would otherwise meet it only in a cluster. A field that the serializer
@@ -260,6 +297,7 @@ class TestKubernetesManagerCreateJob(unittest.TestCase):
                 "activeDeadlineSeconds": 604800,
             },
         )
+        self.assertNotIn("podFailurePolicy", spec)
         pod = spec["template"]["spec"]
         self.assertEqual(pod["restartPolicy"], "Never")
         self.assertEqual(pod["nodeSelector"], {"gpu": "1"})

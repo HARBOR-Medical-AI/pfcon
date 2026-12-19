@@ -196,6 +196,65 @@ def test_a_delete_job_empties_the_key_dir_a_page_of_names_at_a_time(
     assert (kept / "f.txt").read_text() == "not the job's"
 
 
+def test_an_upload_cut_short_is_started_again_without_what_is_stored(tmp_path):
+    key_dir = tmp_path / "key-jid-1"
+    (key_dir / "outgoing").mkdir(parents=True)
+    for name in ("a.txt", "b.txt"):
+        (key_dir / "outgoing" / name).write_text(name)
+    params = {"jid": "jid-1", "job_output_path": "home/u/out", "storage_env": "s3"}
+    write_params(key_dir, "upload_params.json", **params)
+    storage = in_memory("s3", "home/u/out/a.txt")  # the first try sent this one
+
+    with mock.patch.object(uw, "object_storage_from_env", return_value=storage):
+        uw.do_upload(str(key_dir))
+        uw.do_upload(str(key_dir))  # Kubernetes may start it again once it has ended
+
+    assert storage.manager.objects == {
+        "home/u/out/a.txt": b"home/u/out/a.txt",
+        "home/u/out/b.txt": b"b.txt",
+    }
+
+
+@pytest.mark.parametrize("removals", range(7))
+def test_a_delete_job_killed_at_any_step_is_started_again(tmp_path, removals):
+    key_dir = tmp_path / "key-jid-1"
+    for step in ("job", "upload", "delete"):
+        write_params(key_dir, f"{step}_params.json", jid="jid-1")
+    (key_dir / cw.UNFINISHED).touch()
+    (key_dir / "incoming").mkdir()
+    (key_dir / "outgoing").mkdir()
+    done = []
+
+    def killed_after(remove):
+        def wrapper(path):
+            if len(done) == removals:
+                raise KeyboardInterrupt  # no handler of the worker catches it
+            done.append(path)
+            remove(path)
+
+        return wrapper
+
+    with (
+        mock.patch.object(dw, "remove_tree", killed_after(dw.remove_tree)),
+        mock.patch.object(dw.os, "remove", killed_after(os.remove)),
+    ):
+        try:
+            dw.do_delete(str(key_dir))
+        except KeyboardInterrupt:
+            pass
+    assert len(done) == min(removals, 6)
+
+    dw.do_delete(str(key_dir))
+    assert list(key_dir.iterdir()) == []
+
+
+def test_a_delete_job_fails_on_data_without_its_parameters(tmp_path):
+    (tmp_path / "incoming").mkdir()  # not a folder that an earlier try emptied
+    with pytest.raises(FileNotFoundError):
+        dw.do_delete(str(tmp_path))
+    assert (tmp_path / "incoming").exists()
+
+
 def test_a_delete_job_fails_on_a_file_that_it_cannot_remove(tmp_path):
     # the job's data would pass for deleted
     key_dir = tmp_path / "key-jid-1"

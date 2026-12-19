@@ -1,8 +1,8 @@
 """Tests of DockerManager: how a job is created, joins its networks and starts.
 
-The logs are tested too. All but the last test use a fake Docker client and need no
-daemon. The last runs on the engine of `just test-unit`, Docker or Podman, and skips
-without one.
+Its lookup, status, logs and removal are tested too. All but the last test use a fake
+Docker client and need no daemon. The last runs on the engine of `just test-unit`,
+Docker or Podman, and skips without one.
 
 A Swift or S3 copy or upload job must be on pfcon's networks before it starts. Started
 first, its first request could go out before it joined them, and fail.
@@ -34,7 +34,7 @@ MOUNTS = {
 CONFIG = {"JOB_LABELS": {"org.chrisproject.pfcon_dev": "job"}, "IGNORE_LIMITS": False}
 
 
-def schedule(client, networks=None):
+def schedule(client, **options):
     mgr = DockerManager(CONFIG, docker_client=client)
     return mgr.schedule_job(
         IMAGE,
@@ -46,7 +46,7 @@ def schedule(client, networks=None):
         1002,
         MOUNTS,
         extra_labels={"job_type": "copy"},
-        networks=networks,
+        **options,
     )
 
 
@@ -76,6 +76,63 @@ def test_job_is_created_with_its_settings_then_started():
     )
     client.networks.get.assert_not_called()
     job.start.assert_called_once_with()
+
+
+def test_a_job_that_could_start_again_is_not_started_again():
+    """Only Kubernetes does this."""
+    client = mock.MagicMock()
+    schedule(client, restartable=True)
+    policy = client.containers.create.call_args.kwargs["restart_policy"]
+    assert policy["Name"] == "no"
+
+
+@pytest.mark.parametrize(
+    ("name", "fields", "expected"),
+    [
+        ("running", {"Running": True}, "started"),
+        ("paused", {"Paused": True}, "started"),
+        ("created", {}, "notStarted"),
+        ("exited", {"ExitCode": 0}, "finishedSuccessfully"),
+        ("exited", {"ExitCode": 1}, "finishedWithError"),
+        ("exited", {"ExitCode": 0, "OOMKilled": True}, "finishedWithError"),
+        ("dead", {"Dead": True}, "finishedWithError"),
+        ("removing", {}, "undefined"),
+    ],
+)
+def test_the_status_of_a_container(name, fields, expected):
+    state = dict.fromkeys(("Running", "Paused", "OOMKilled", "Dead"), False)
+    state |= {"Status": name, "ExitCode": 0, "StartedAt": "", "FinishedAt": ""}
+    config = {"Image": "img", "Cmd": ["x"]}
+    job = mock.Mock(attrs={"Config": config, "State": state | fields})
+
+    info = DockerManager(CONFIG, docker_client=mock.Mock()).get_job_info(job)
+
+    assert info.status.value == expected
+
+
+def test_only_a_container_that_is_not_found_is_missing():
+    client = mock.Mock()
+    mgr = DockerManager(CONFIG, docker_client=client)
+    client.containers.get.side_effect = docker.errors.NotFound("gone")
+    with pytest.raises(ManagerException) as raised:
+        mgr.get_job("jid-1")
+    assert raised.value.status_code == 404
+
+    client.containers.get.side_effect = docker.errors.APIError("busy")
+    with pytest.raises(docker.errors.APIError):
+        mgr.get_job("jid-1")
+
+
+def test_a_container_is_removed_even_while_it_runs_or_when_it_is_gone():
+    mgr = DockerManager(CONFIG, docker_client=mock.Mock())
+    job = mock.Mock()
+    mgr.remove_job(job)
+    job.remove.assert_called_once_with(force=True)
+    job.remove.side_effect = docker.errors.NotFound("gone")
+    mgr.remove_job(job)
+    job.remove.side_effect = docker.errors.APIError("busy")
+    with pytest.raises(docker.errors.APIError):
+        mgr.remove_job(job)
 
 
 def test_job_logs_are_text_even_when_not_utf8():

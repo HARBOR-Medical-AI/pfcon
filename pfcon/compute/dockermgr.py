@@ -57,6 +57,7 @@ class DockerManager(AbstractManager[Container]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
+        restartable: bool = False,
     ) -> Container:
 
         if resources_dict["number_of_workers"] != 1:
@@ -178,7 +179,11 @@ class DockerManager(AbstractManager[Container]):
 
     @override
     def remove_job(self, job: Container) -> None:
-        job.remove(force=True)
+        """Remove a container, unless it is gone already."""
+        try:
+            job.remove(force=True)
+        except docker.errors.NotFound:
+            pass
 
 
 def _get_timestamp_from(c: Container) -> TimeStamp:
