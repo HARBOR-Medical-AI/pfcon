@@ -34,7 +34,11 @@ from test_resources_mocked import (
 HOST_STOREBASE = "/host/storebase"
 
 #: each volume type, with its compute environment
-VOLUMES = {"host": "docker", "kubernetes_pvc": "kubernetes"}
+VOLUMES = {
+    "host": "docker",
+    "docker_local_volume": "docker",
+    "kubernetes_pvc": "kubernetes",
+}
 
 #: each storage mode: whether it needs a copy job and an upload job
 STORAGES = {
@@ -74,7 +78,7 @@ PLUGIN = {
     "gpu_limit": "1",
     "image": "fnndsc/pl-app",
     "type": "ds",
-    "env": ["A=1"],
+    "env": ["A=1", "B=x=y"],
     "input_dirs": ["/home/foo/in/"],
     "output_dir": "/home/foo/out/",
 }
@@ -133,6 +137,12 @@ class JobStepsTestBase(NewResourcesTestBase):
 
         def schedule_job(*args, **kwargs):
             name = args[2]
+            # what the job finds in its folder, as it can start at once
+            self.staged = {
+                os.path.relpath(os.path.join(root, entry), self.key_dir)
+                for root, dirs, files in os.walk(self.key_dir)
+                for entry in dirs + files
+            }
             infos[name] = _make_job_info(JobStatus.notStarted)
             return name
 
@@ -215,12 +225,13 @@ class TestScheduledJobs(JobStepsTestBase):
 
     DONE = JobStatus.finishedSuccessfully
 
-    def _scheduled(self, step):
+    def _scheduled(self, step, **data):
         """Post a step whose turn it is, and return its job by argument name."""
+        shutil.rmtree(self.key_dir, ignore_errors=True)
         self._write("key-jid-1/x")
         before = {"plugin": ["copy"], "upload": ["copy", "plugin"]}
         self._jobs_there(**dict.fromkeys(before.get(step, []), self.DONE))
-        response = self._post(step)
+        response = self._post(step, **data)
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.json["compute"]["jid"], "jid-1")
         self.mgr.schedule_job.assert_called_once()
@@ -232,11 +243,10 @@ class TestScheduledJobs(JobStepsTestBase):
         """A delete job only empties a folder: it gets no storage key and no network."""
         for storage, volume, step in (
             (storage, volume, step)
-            for storage, (_, uploads) in STORAGES.items()
-            if storage in WORKER_ENV
+            for storage, (copies, uploads) in STORAGES.items()
             for volume in VOLUMES
             for step in ("copy", "upload", "delete")
-            if step != "upload" or uploads
+            if {"copy": copies, "upload": uploads, "delete": True}[step]
         ):
             moves_files = step != "delete"
             on_service = moves_files and storage != "fslink"
@@ -258,12 +268,13 @@ class TestScheduledJobs(JobStepsTestBase):
                         "mounts": _mounts(volume, input_dir, "key-jid-1"),
                         "extra_labels": {"job_type": step},
                         "networks": ["its-net"]
-                        if on_service and volume == "host"
+                        if on_service and VOLUMES[volume] == "docker"
                         else None,
                         "restartable": True,
                     },
                 )
                 filename, params = WORKER_PARAMS[step]
+                self.assertIn(filename, self.staged)
                 if moves_files:
                     params = {**params, "storage_env": storage}
                 with open(os.path.join(self.key_dir, filename)) as f:
@@ -281,6 +292,10 @@ class TestScheduledJobs(JobStepsTestBase):
                 with self.subTest(storage, volume=volume):
                     with self._mode(storage, volume):
                         job = self._scheduled("plugin")
+                    if storage not in folders:
+                        self.assertIn("outgoing", self.staged)
+                    if storage == "zipfile":
+                        self.assertIn("incoming/in.txt", self.staged)
                     self.assertEqual(
                         job,
                         {
@@ -294,7 +309,7 @@ class TestScheduledJobs(JobStepsTestBase):
                                 "memory_limit": 200,
                                 "gpu_limit": 1,
                             },
-                            "env": ["A=1"],
+                            "env": ["A=1", "B=x=y"],
                             "uid": 1234,
                             "gid": 5678,
                             "mounts": _mounts(volume, *folders.get(storage, staged)),
@@ -334,15 +349,15 @@ class TestScheduledJobs(JobStepsTestBase):
 
     def test_home_is_set_when_the_settings_say_so(self):
         with self._mode("fslink", ENABLE_HOME_WORKAROUND=True):
-            self.assertEqual(self._scheduled("plugin")["env"], ["A=1", "HOME=/tmp"])
+            self.assertEqual(
+                self._scheduled("plugin")["env"], ["A=1", "B=x=y", "HOME=/tmp"]
+            )
 
     def test_home_is_set_once_for_each_job_without_an_environment(self):
-        with (
-            self._mode("fslink", ENABLE_HOME_WORKAROUND=True),
-            mock.patch.dict(PLUGIN, {"env": []}),
-        ):
+        with self._mode("fslink", ENABLE_HOME_WORKAROUND=True):
             for _ in range(3):
-                self.assertEqual(self._scheduled("plugin")["env"], ["HOME=/tmp"])
+                job = self._scheduled("plugin", env=[])
+                self.assertEqual(job["env"], ["HOME=/tmp"])
 
 
 class TestServerInfo(JobStepsTestBase):
@@ -354,8 +369,8 @@ class TestServerInfo(JobStepsTestBase):
             "s3": {"s3_endpoint_url": "http://s3:9000"},
         }
         for storage, (copies, uploads) in STORAGES.items():
-            for step in REQUESTS:
-                with self.subTest(storage, step=step), self._mode(storage):
+            for step, volume in zip(REQUESTS, (*VOLUMES, "host"), strict=True):
+                with self.subTest(storage, step=step), self._mode(storage, volume):
                     url = self._url(f"{step}joblist")
                     info = self.client.get(url, headers=self.headers).json
                     self.assertEqual(
@@ -366,8 +381,8 @@ class TestServerInfo(JobStepsTestBase):
                             "storage_env": storage,
                             "requires_copy_job": copies,
                             "requires_upload_job": uploads,
-                            "container_env": "docker",
-                            "compute_volume_type": "host",
+                            "container_env": VOLUMES[volume],
+                            "compute_volume_type": volume,
                             **services.get(storage, {}),
                         },
                     )
@@ -489,6 +504,19 @@ class TestPluginOutput(JobStepsTestBase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(response.json["message"], message)
 
+    def test_an_error_of_the_storage_is_logged_with_its_traceback(self):
+        self._write("key-jid-1/outgoing/a.txt")
+        logging.disable(logging.NOTSET)
+        broken = mock.MagicMock()
+        broken.get_data.side_effect = OSError("no disk")
+        with (
+            self._mode("zipfile"),
+            mock.patch("pfcon.resources.ZipFileStorage", return_value=broken),
+            self.assertLogs("pfcon.resources", "ERROR") as logs,
+        ):
+            self.assertEqual(self._get_output().status_code, 500)
+        self.assertIn("OSError: no disk", logs.output[0])
+
 
 class TestSharedFolders(JobStepsTestBase):
     """Tests of the folders that a client shares with pfcon, in the storeBase itself."""
@@ -526,6 +554,11 @@ class TestSharedFolders(JobStepsTestBase):
                     )
                     self.mgr.schedule_job.assert_not_called()
 
+    def test_a_folder_may_have_dots_in_its_name(self):
+        self._write("home/foo/.out/a..b/c.txt")
+        with self._mode("fslink"):
+            self.assertEqual(self._get_output("home/foo/.out/a..b").status_code, 200)
+
     def test_swift_and_s3_take_any_path(self):
         """It only names objects there: the plugin writes to the job's folder."""
         for storage in ("swift", "s3"):
@@ -539,13 +572,59 @@ class TestSharedFolders(JobStepsTestBase):
                 self.assertEqual(self._get_output("a/../b").status_code, 200)
 
 
+class TestPluginRequest(JobStepsTestBase):
+    """Tests of what the request of a plugin job must hold, and of its data."""
+
+    def test_a_missing_folder_is_refused(self):
+        for storage, field in (
+            ("filesystem", "input_dirs"),
+            ("filesystem", "output_dir"),
+            ("fslink", "output_dir"),
+            ("swift", "output_dir"),
+        ):
+            with self.subTest(storage, field=field), self._mode(storage):
+                response = self._post("plugin", **{field: []})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json["message"], f"{field}: field is required"
+                )
+
+    def test_an_env_without_a_value_is_refused(self):
+        with self._mode("fslink"):
+            self.assertEqual(self._post("plugin", env=["A"]).status_code, 400)
+
+    def test_the_data_tells_the_input_that_pfcon_staged(self):
+        self._write("home/foo/in/a.txt", "home/foo/in/b.txt")
+        for storage, nfiles in (("filesystem", 2), ("zipfile", 1)):
+            with self.subTest(storage), self._mode(storage):
+                self._jobs_there()
+                self.assertEqual(self._post("plugin").json["data"]["nfiles"], nfiles)
+                # the job is there by now, so nothing is staged again
+                self.assertEqual(self._post("plugin").json["data"], {})
+
+
 class TestJobId(JobStepsTestBase):
     """Tests of the id that a client gives a run: it names a folder and the jobs."""
 
     def test_one_that_cannot_name_a_job_is_refused(self):
         """With a slash, pfcon would write to a folder that is not the run's."""
         for step in REQUESTS:
-            for job_id in ("", "/", "..", ".x", "-x", "a/b", "x/../home", "a b", "a\n"):
+            for job_id in (
+                "",
+                "/",
+                "..",
+                ".x",
+                "-x",
+                "a/b",
+                "x/../home",
+                "a b",
+                "a\n",
+                "a/",
+                "_x",
+                "a:b",
+                "é",
+                "aé",
+            ):
                 self._jobs_there()
                 with self.subTest(step, job_id=job_id), self._mode("fslink"):
                     response = self._post(step, jid=job_id)
@@ -554,6 +633,11 @@ class TestJobId(JobStepsTestBase):
                     self.assertEqual(response.json["message"], message)
                     self.assertEqual(os.listdir(self.tmpdir), [])
                     self.assertEqual(self.mgr.mock_calls, [])
+
+    def test_a_request_without_a_jid_is_refused(self):
+        for step in REQUESTS:
+            with self.subTest(step), self._mode("fslink"):
+                self.assertEqual(self._post(step, jid=[]).status_code, 400)
 
     def test_any_other_one_is_taken(self):
         """The slashes before it are dropped."""
@@ -602,6 +686,16 @@ class TestJobFolderRemoval(JobStepsTestBase):
                 there = os.path.exists(self.key_dir)
                 self.assertEqual(there, status != JobStatus.finishedSuccessfully)
 
+    def test_one_that_is_gone_already_is_no_failure(self):
+        """A client can ask for the status again."""
+        logging.disable(logging.NOTSET)
+        self._jobs_there(delete=JobStatus.finishedSuccessfully)
+        url = self._url("deletejob", job_id="jid-1")
+        with self.assertNoLogs("pfcon", "WARNING"):
+            self.assertEqual(
+                self.client.get(url, headers=self.headers).status_code, 200
+            )
+
     def test_one_that_still_holds_files_stays(self):
         """The client still gets the job's status, and pfcon logs a warning."""
         self._write("key-jid-1/a.txt")
@@ -635,17 +729,31 @@ class TestRefusedJob(JobStepsTestBase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(response.json, {"message": "why"})
                     (line,) = logs.output
-                    request = f"POST /api/v1/{step}jobs/ for 'jid-1'"
-                    self.assertIn(f"{request} failed: why", line)
+                    self.assertEqual(
+                        line,
+                        "WARNING:pfcon.base_resources:"
+                        f"POST /api/v1/{step}jobs/ for 'jid-1' failed: why",
+                    )
 
 
-class TestMissingJob(JobStepsTestBase):
-    def test_a_request_for_its_status_is_not_logged(self):
-        """Clients often ask for one: the log would fill with them."""
+class TestFailedStatusRequest(JobStepsTestBase):
+    """Tests of the log of a request for the status of a job."""
+
+    def test_an_error_of_the_cluster_is_logged(self):
+        logging.disable(logging.NOTSET)
+        self.mgr.get_job.side_effect = ManagerException("why", 503)
+        url = self._url("copyjob", job_id="jid-1")
+        with self.assertLogs("pfcon", "WARNING") as logs:
+            self.assertEqual(
+                self.client.get(url, headers=self.headers).status_code, 503
+            )
+        self.assertEqual(len(logs.output), 1)
+
+    def test_a_head_request_for_a_missing_job_is_not_logged(self):
+        """Like a GET: clients often ask for a job that is not there."""
         logging.disable(logging.NOTSET)
         for step in REQUESTS:
             url = self._url(f"{step}job", job_id="jid-1")
-            for request in (self.client.get, self.client.head):
-                with self.subTest(step), self.assertNoLogs("pfcon", "WARNING"):
-                    response = request(url, headers=self.headers)
-                    self.assertEqual(response.status_code, 404)
+            with self.subTest(step), self.assertNoLogs("pfcon", "WARNING"):
+                response = self.client.head(url, headers=self.headers)
+                self.assertEqual(response.status_code, 404)
