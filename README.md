@@ -117,8 +117,8 @@ test fails its recipe.
 
 `pfcon/` and `tests/` are bind-mounted into the running pfcon, so an edit to pfcon's server or
 to the tests needs no rebuild: run `just test <args>` again. The op-job images hold their own
-copy of `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run `just up`, which
-rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
+copy of `pfcon/worker.py`, `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run
+`just up`, which rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
 development image itself. `just test-integration` runs the integration suite of the storage
 mode. `filesystem` has none of its own: it runs fslink's, which tests fslink storage. The
 integration suites carry the pytest mark `integration`, and `just test-unit` runs every other
@@ -370,7 +370,12 @@ pfcon needs Kubernetes 1.28 or later, and 1.31 or later is better:
   killed. Before 1.28, the new pod would start while the old one still writes to the same
   folder.
 - Before 1.31, the container of a failed plugin can still write for up to 30 seconds after
-  pfcon reports the job as finished.
+  pfcon reports the job as finished. pfcon does not start that plugin again before its
+  container has ended. But its output may still change when it is listed or uploaded.
+
+A deleted job stays in Kubernetes until its pods have ended, and the cluster's garbage
+collector then removes it. If pfcon answers every job that is posted again with a `409`, look
+at that collector, a part of `kube-controller-manager`.
 
 Applicable when `CONTAINER_ENV=kubernetes`:
 
