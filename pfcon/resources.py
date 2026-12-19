@@ -355,8 +355,9 @@ class PluginJobList(BaseJobList):
         self, args: Any, job_id: str, input_dir: str, output_dir: str
     ) -> dict[str, str]:
         """Schedule the plugin's job, and return the response for it."""
+        env = list(args.env)  # it can be the parser's default, which requests share
         if app.config.get("ENABLE_HOME_WORKAROUND"):
-            args.env.append("HOME=/tmp")
+            env.append("HOME=/tmp")
 
         cmd = _build_app_cmd(
             args.args,
@@ -374,7 +375,7 @@ class PluginJobList(BaseJobList):
         }
         mounts_dict = self._build_mounts(input_dir, output_dir)
         return self._schedule_job(
-            job_id, args.image, cmd, resources_dict, args.env, mounts_dict
+            job_id, args.image, cmd, resources_dict, env, mounts_dict
         )
 
     def _validate_data(self, args):

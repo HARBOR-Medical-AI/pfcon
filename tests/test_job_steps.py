@@ -335,6 +335,14 @@ class TestScheduledJobs(JobStepsTestBase):
         with self._mode("fslink", ENABLE_HOME_WORKAROUND=True):
             self.assertEqual(self._scheduled("plugin")["env"], ["A=1", "HOME=/tmp"])
 
+    def test_home_is_set_once_for_each_job_without_an_environment(self):
+        with (
+            self._mode("fslink", ENABLE_HOME_WORKAROUND=True),
+            mock.patch.dict(PLUGIN, {"env": []}),
+        ):
+            for _ in range(3):
+                self.assertEqual(self._scheduled("plugin")["env"], ["HOME=/tmp"])
+
 
 class TestServerInfo(JobStepsTestBase):
     """Tests that a client can rely on the server's info to know the steps it needs."""
