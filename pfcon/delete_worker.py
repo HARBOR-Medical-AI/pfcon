@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 
 def do_delete(key_dir):
     """Delete job data from the storebase key directory."""
+    # a worker that is killed once it had ended its work is started again
+    if not os.listdir(key_dir):
+        logger.info(f"Nothing is left in {key_dir}: an earlier try deleted it")
+        return
+
     params_file = os.path.join(key_dir, "delete_params.json")
 
     with open(params_file) as f:

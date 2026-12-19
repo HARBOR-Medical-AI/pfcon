@@ -57,7 +57,7 @@ class DockerManager(AbstractManager[Container]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
-        restart_evicted: bool = False,
+        restartable: bool = False,
     ) -> Container:
 
         if resources_dict["number_of_workers"] != 1:

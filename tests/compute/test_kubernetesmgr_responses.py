@@ -7,14 +7,19 @@ are written by hand, in the API server's JSON shape.
 
 import io
 import json
+import os
 import socket
+import threading
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import urllib3
 from kubernetes import client as k_client
+from urllib3.exceptions import ProtocolError
 
 from pfcon.compute.abstractmgr import JobStatus, ManagerException
+from pfcon.compute.kubernetesmgr import LOG_TIMEOUT
 
 JOB_PATH = "/apis/batch/v1/namespaces/default/jobs/jid-1"
 RESOURCES = {
@@ -46,13 +51,14 @@ def schedule(mgr, env=()):
     )
 
 
-def job(status):
+def job(status, workers=1):
     """Return a Job as the API server sends it, with the given status."""
     return {
         "kind": "Job",
         "apiVersion": "batch/v1",
         "metadata": {"name": "jid-1", "namespace": "default", "futureField": {}},
         "spec": {
+            "parallelism": workers,
             "template": {
                 "spec": {
                     "containers": [
@@ -60,13 +66,13 @@ def job(status):
                     ],
                     "restartPolicy": "Never",
                 }
-            }
+            },
         },
         "status": status,
     }
 
 
-def pod(phase, state):
+def pod(phase, state, name="jid-1-abcde", created="2026-12-15T10:00:00Z"):
     """Return a list of one pod in the given phase, its container in the given state."""
     return {
         "kind": "PodList",
@@ -74,7 +80,7 @@ def pod(phase, state):
         "metadata": {},
         "items": [
             {
-                "metadata": {"name": "jid-1-abcde"},
+                "metadata": {"name": name, "creationTimestamp": created},
                 "spec": {"containers": [{"name": "jid-1", "image": "img"}]},
                 "status": {
                     "phase": phase,
@@ -145,7 +151,13 @@ class TestKubernetesManagerResponses(unittest.TestCase):
         """Return what the manager answers for the job jid-1 with this status alone."""
         self.server.routes.clear()
         self.server.route("GET", JOB_PATH, 200, job(status))
-        return self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+        with self.assertNoLogs("pfcon", "DEBUG"):  # its environment holds secrets
+            return self.mgr.get_job_info(self.mgr.get_job("jid-1"))
+
+    def logs(self, workers=1):
+        """Return what the manager answers for the logs of the job jid-1."""
+        self.server.route("GET", JOB_PATH, 200, job({"active": 1}, workers))
+        return self.mgr.get_job_logs(self.mgr.get_job("jid-1"), 1000)
 
     def test_complete_job(self):
         info = self.info(
@@ -181,8 +193,8 @@ class TestKubernetesManagerResponses(unittest.TestCase):
     def test_ending_job(self):
         """A job is started until its terminal condition: its container may still write.
 
-        These are statuses that the Job controller of Kubernetes 1.37 sent on kind,
-        without their timestamps and their count of ready pods.
+        These are statuses that the Job controller of Kubernetes 1.37 sent on kind, cut
+        to the fields that tell the state of the job.
         """
         failing = {"conditions": [condition("FailureTarget", BACKOFF)]}
         succeeding = {"conditions": [condition("SuccessCriteriaMet", COMPLETED)]}
@@ -220,6 +232,7 @@ class TestKubernetesManagerResponses(unittest.TestCase):
             "no status": None,
             "a quota refuses its second worker": {"succeeded": 1, "terminating": 0},
             "its evicted pod is ending": {"terminating": 1},
+            "its evicted pod has ended": {"terminating": 0},
             "a pod is ending, no condition yet": {"terminating": 1, "failed": 1},
         }
         for name, status in cases.items():
@@ -251,6 +264,11 @@ class TestKubernetesManagerResponses(unittest.TestCase):
                     info = self.info({"conditions": ordered, **counts})
                     self.assertEqual((info.status, info.message), (expected, message))
 
+    def test_a_count_without_the_terminal_condition_is_not_the_end(self):
+        counts = {"completionTime": "2026-12-15T10:02:00Z", "succeeded": 1}
+        interim = {"conditions": [condition("SuccessCriteriaMet", COMPLETED)]}
+        self.assertEqual(self.info(counts | interim).status, JobStatus.started)
+
     def test_failed_job_whose_pod_is_ending(self):
         """Before 1.31, Kubernetes sends Failed first: such a job has still failed."""
         failed = {"conditions": [condition("Failed", BACKOFF)]}
@@ -275,6 +293,66 @@ class TestKubernetesManagerResponses(unittest.TestCase):
             self.mgr.get_job_info(created)
         sent = created.spec.template.spec.containers[0].env[0]
         self.assertEqual((sent.name, sent.value), ("CHRIS_USER_TOKEN", "secret"))
+
+    def test_the_environment_of_a_refused_job_is_not_logged(self):
+        """Nor is it in the error, which pfcon logs and sends to its client."""
+        refused = {"kind": "Status", "message": "exceeded quota", "code": 403}
+        self.server.route("POST", "/namespaces/default/jobs", 403, refused)
+        with (
+            self.assertNoLogs("pfcon", "DEBUG"),
+            self.assertRaises(ManagerException) as raised,
+        ):
+            schedule(self.mgr, ["CHRIS_USER_TOKEN=s3cr3t"])
+        self.assertIn("exceeded quota", str(raised.exception))
+        self.assertNotIn("s3cr3t", str(raised.exception))
+
+    def test_log_of_a_pod_without_a_node(self):
+        """The API server answers 204 for it, and the client None."""
+        self.server.route("GET", "/pods?", 200, pod("Pending", None))
+        self.server.route("GET", "/log", 204, b"", "text/plain")
+        self.assertEqual(self.logs(), "")
+
+    def test_log_that_is_not_utf_8(self):
+        self.server.route("GET", "/pods?", 200, pod("Running", {"running": {}}))
+        self.server.route("GET", "/log", 200, b"caf\xe9 au lait\n", "text/plain")
+        self.assertEqual(self.logs(), "caf\ufffd au lait\n")
+
+    def test_log_of_a_job_whose_pod_was_replaced(self):
+        """It is the new pod's, though the evicted one is still listed, and first."""
+        pods = pod(
+            "Failed",
+            {"terminated": {"exitCode": 137, "reason": "Error"}},
+            "jid-1-aaaaa",
+        )
+        new = pod("Running", {"running": {}}, created="2026-12-15T10:01:00Z")
+        pods["items"] += new["items"]
+        self.server.route("GET", "/pods?", 200, pods)
+        self.server.route("GET", "/jid-1-aaaaa/log", 200, b"old\n", "text/plain")
+        self.server.route("GET", "/jid-1-abcde/log", 200, b"new\n", "text/plain")
+        self.assertEqual(self.logs(), "new\n")
+
+    def test_log_of_several_workers(self):
+        pods = pod("Running", {"running": {}}, "jid-1-aaaaa")
+        pods["items"] += pod("Running", {"running": {}})["items"]
+        self.server.route("GET", "/pods?", 200, pods)
+        self.server.route("GET", "/jid-1-aaaaa/log", 200, b"one\n", "text/plain")
+        self.server.route("GET", "/jid-1-abcde/log", 200, b"two\n", "text/plain")
+        self.assertEqual(self.logs(workers=2), "one\ntwo\n")
+
+    def test_logs_when_the_api_server_cannot_list_the_pods(self):
+        self.server.route("GET", "/pods?", 500, {"kind": "Status", "code": 500})
+        with self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
+            self.assertEqual(self.logs(), "Error: check pfcon logs.")
+
+    def test_log_that_stops_half_way(self):
+        self.server.route("GET", "/pods?", 200, pod("Running", {"running": {}}))
+        cut = mock.patch.object(
+            self.mgr.kube_log_client,
+            "read_namespaced_pod_log",
+            side_effect=ProtocolError("cut short"),
+        )
+        with cut, self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"):
+            self.assertEqual(self.logs(), "Error: check pfcon logs.")
 
     def test_running_job(self):
         info = self.info({"active": 1})
@@ -414,24 +492,47 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
     """The API server reads a pod's log from its node, which may not answer."""
 
     def test_the_log_is_asked_for_once_and_not_waited_for(self):
-        """By default, the client would ask four times, and wait four times as long."""
+        """By default, the client would ask four times for the log of each pod."""
         silent = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(silent.close)
         silent.settimeout(0)
-        config = k_client.Configuration()
+        watchdog = threading.Timer(10, silent.close)  # a lost timeout fails, not hangs
+        watchdog.start()
+        self.addCleanup(watchdog.cancel)
+
+        with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}):
+            config = k_client.Configuration()
         config.host = "http://127.0.0.1:%d" % silent.getsockname()[1]
+        created = k_client.V1ObjectMeta(
+            name="jid-1-abcde", creation_timestamp=datetime.now()
+        )
+        pods = k_client.V1PodList(items=[k_client.V1Pod(metadata=created)] * 3)
+        three_workers = k_client.V1Job(
+            metadata=k_client.V1ObjectMeta(name="jid-1"),
+            spec=k_client.V1JobSpec(
+                parallelism=3, template=k_client.V1PodTemplateSpec()
+            ),
+        )
         with (
             mock.patch.object(k_client.Configuration, "_default", config),
             mock.patch("pfcon.compute.kubernetesmgr.LOG_TIMEOUT", 0.2),
             self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"),
         ):
             mgr = TestKubernetesManagerResponses.manager({"VOLUME_NAME": "pvc"})
-            log = mgr.get_pod_log("jid-1-abcde", 10)
+            with mock.patch.object(mgr, "get_job_pods", return_value=pods):
+                log = mgr.get_job_logs(three_workers, 10)
 
         self.assertEqual(log, "Error: check pfcon logs.")
         silent.accept()[0].close()
         with self.assertRaises(BlockingIOError):  # no second connection
             silent.accept()
+        # the other requests are still tried again
+        self.assertIsNone(config.retries)
+        self.assertIsNone(mgr.kube_client.api_client.configuration.retries)
+
+    def test_the_wait_is_short(self):
+        """Each status request waits for the log, and pfcon has 8 workers."""
+        self.assertEqual(LOG_TIMEOUT, 5)
 
 
 if __name__ == "__main__":

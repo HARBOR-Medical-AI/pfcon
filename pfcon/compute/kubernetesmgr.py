@@ -5,6 +5,7 @@ It schedules jobs and manages their state in the cluster.
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, override
 import logging
 
@@ -31,12 +32,17 @@ from .abstractmgr import (
 
 logger = logging.getLogger(__name__)
 
-#: how many seconds to wait for a pod's log, which the API server reads from its node
+#: how many seconds a pod's log may keep pfcon waiting for more of it. The API server
+#: reads the log from the pod's node
 LOG_TIMEOUT = 5
+#: what a client gets in place of a log that the API server does not give
+NO_LOG = "Error: check pfcon logs."
 
-#: a pod that Kubernetes evicts is no failure of its job: once it has ended, another one
-#: replaces it
-IGNORE_EVICTIONS = k_client.V1PodFailurePolicy(
+#: how often Kubernetes starts a job again that can start from its beginning
+RESTARTS = 3
+#: the ends of its pods that do not count for this. An evicted pod is always replaced. A
+#: worker that fails, with exit code 1, ends the job. The rest counts, such as a SIGKILL
+RESTART_POLICY = k_client.V1PodFailurePolicy(
     rules=[
         k_client.V1PodFailurePolicyRule(
             action="Ignore",
@@ -45,7 +51,13 @@ IGNORE_EVICTIONS = k_client.V1PodFailurePolicy(
                     type="DisruptionTarget", status="True"
                 )
             ],
-        )
+        ),
+        k_client.V1PodFailurePolicyRule(
+            action="FailJob",
+            on_exit_codes=k_client.V1PodFailurePolicyOnExitCodesRequirement(
+                operator="In", values=[1]
+            ),
+        ),
     ]
 )
 
@@ -59,6 +71,13 @@ def name_of(resource: V1Job | V1Pod) -> str:
     if resource.metadata is None or resource.metadata.name is None:
         raise ManagerException("The API server sent a job or pod without a name")
     return resource.metadata.name
+
+
+def creation_of(pod: V1Pod) -> datetime:
+    """Return when a pod that the API server sent was created."""
+    if pod.metadata is None or pod.metadata.creation_timestamp is None:
+        raise ManagerException("The API server sent a pod without its creation time")
+    return pod.metadata.creation_timestamp
 
 
 class KubernetesManager(AbstractManager[V1Job]):
@@ -92,7 +111,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
         networks: Sequence[str] | None = None,
-        restart_evicted: bool = False,
+        restartable: bool = False,
     ) -> V1Job:
         """Schedule a new job and return the job object.
 
@@ -108,7 +127,7 @@ class KubernetesManager(AbstractManager[V1Job]):
             gid,
             mounts_dict,
             extra_labels=extra_labels,
-            restart_evicted=restart_evicted,
+            restartable=restartable,
         )
         job = self.submit_job(job_instance)
         return job
@@ -129,18 +148,28 @@ class KubernetesManager(AbstractManager[V1Job]):
         # TODO: think of a better way to abstract out the logs of pods that run in
         # parallel
 
+        workers = (job.spec.parallelism if job.spec else None) or 1
         logs = ""
-        pods = self.get_job_pods(name_of(job))
-        for pod_item in pods.items:
-            logs += self.get_pod_log(name_of(pod_item), tail)
+        try:
+            # the newest pods: one that was replaced can still be listed
+            pods = sorted(
+                self.get_job_pods(name_of(job)).items, key=creation_of, reverse=True
+            )
+            for pod_item in pods[:workers]:
+                logs += self.get_pod_log(name_of(pod_item), tail)
 
-            # Bad: if job dies to OOMKilled, add the reason of death to the logs,
-            # and return immediately.
-            term_reason = self.__get_termination_reason(pod_item)
-            if term_reason is not None:
-                if term_reason != "Completed":
-                    logs += f"\n{term_reason}"
-                return logs
+                # Bad: if job dies to OOMKilled, add the reason of death to the logs,
+                # and return immediately.
+                term_reason = self.__get_termination_reason(pod_item)
+                if term_reason is not None:
+                    if term_reason != "Completed":
+                        logs += f"\n{term_reason}"
+                    return logs
+        except (ApiException, HTTPError) as e:
+            # no list of pods, or a node that does not answer: the other pods are not
+            # asked, so that a status request waits only once
+            logger.error('Exception getting logs for job="%s": %s', name_of(job), e)
+            logs += NO_LOG
         return logs
 
     @staticmethod
@@ -193,7 +222,7 @@ class KubernetesManager(AbstractManager[V1Job]):
         gid: int | None,
         mounts_dict: MountsDict,
         extra_labels: Mapping[str, str] | None = None,
-        restart_evicted: bool = False,
+        restartable: bool = False,
     ) -> V1Job:
         """Create and return a new job instance.
 
@@ -320,8 +349,8 @@ class KubernetesManager(AbstractManager[V1Job]):
         spec = k_client.V1JobSpec(
             parallelism=number_of_workers,
             completions=number_of_workers,
-            backoff_limit=0,
-            pod_failure_policy=IGNORE_EVICTIONS if restart_evicted else None,
+            backoff_limit=RESTARTS if restartable else 0,
+            pod_failure_policy=RESTART_POLICY if restartable else None,
             ttl_seconds_after_finished=86400,  # 24h
             active_deadline_seconds=604800,  # 1 week
             template=template,
@@ -353,24 +382,24 @@ class KubernetesManager(AbstractManager[V1Job]):
         return pods
 
     def get_pod_log(self, pod_name: str, tail: int) -> str:
-        error: Exception
+        """Return the end of a pod's log. Raise HTTPError when its node is silent."""
         try:
-            log: str = self.kube_log_client.read_namespaced_pod_log(
+            log: str | None = self.kube_log_client.read_namespaced_pod_log(
                 name=pod_name,
                 namespace=self.job_namespace,
                 tail_lines=tail,
                 _request_timeout=LOG_TIMEOUT,
             )
-            return log
+            return log or ""  # None for a pod that has no node yet
+        except UnicodeDecodeError as e:  # a program can write any byte
+            text: str = e.object.decode(errors="replace")
+            return text
         except ApiException as e:
             message = self.__container_creating_message(e)
             if message is not None:
                 return message
-            error = e
-        except HTTPError as e:  # no answer in time
-            error = e
-        logger.error('Exception getting logs for pod="%s": %s', pod_name, error)
-        return "Error: check pfcon logs."
+            logger.error('Exception getting logs for pod="%s": %s', pod_name, str(e))
+            return NO_LOG
 
     @staticmethod
     def __container_creating_message(e: ApiException) -> str | None:
@@ -405,7 +434,8 @@ def _get_status_from(job: V1Job) -> tuple[JobStatus, str]:
     if job.status and job.status.active:
         return JobStatus.started, "running"
 
-    # Kubernetes 1.31 and later set one of these conditions, then end the job's pods
+    # Kubernetes 1.31 and later set one of these first, and the terminal condition only
+    # once the job's pods have ended
     interim = conditions.get("FailureTarget") or conditions.get("SuccessCriteriaMet")
     if interim:
         return JobStatus.started, f"finishing: {interim.message or interim.type}"

@@ -15,6 +15,8 @@ from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
     AbstractManager,
     ManagerException,
+    JobInfo,
+    JobName,
     JobStatus,
     MountsDict,
     ResourcesDict,
@@ -158,8 +160,8 @@ class BaseJobList(Resource):
         """Schedule a container on the cluster and return the standard response.
 
         An op_job is one of pfcon's copy, upload and delete jobs. It runs as pfcon's own
-        uid and gid, and so has the permissions of the process that created the data. It
-        can also start again from its beginning, so that an eviction does not fail it.
+        uid and gid, the owner of the job's folder. It can start again from its
+        beginning at any time.
 
         The container joins the given networks before it starts.
         """
@@ -193,7 +195,7 @@ class BaseJobList(Resource):
                 mounts_dict,
                 extra_labels=extra_labels,
                 networks=networks,
-                restart_evicted=op_job,
+                restartable=op_job,
             )
         except ManagerException as e:
             logger.error(
@@ -206,7 +208,7 @@ class BaseJobList(Resource):
 
         logger.info(
             f"Successful job {job_name} schedule response from "
-            f"{self.container_env}: {job_info}"
+            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
 
         return job, {
@@ -247,42 +249,54 @@ class BaseJobList(Resource):
             )
         return op_image
 
+    def _find_job(self, job_name: str) -> Any | None:
+        """Return a job of the cluster, or None when the cluster does not have it.
+
+        Any other error ends the request with its status: the job may be there, and run.
+        """
+        try:
+            return get_compute_mgr(self.container_env).get_job(JobName(job_name))
+        except ManagerException as e:
+            if e.status_code != 404:
+                abort(e.status_code, message=str(e))
+            return None
+
+    def _find_job_info(self, job_name: str) -> JobInfo | None:
+        """Return the info of a job, or None when the cluster does not have the job."""
+        job = self._find_job(job_name)
+        if job is None:
+            return None
+        return get_compute_mgr(self.container_env).get_job_info(job)
+
     def _check_existing_job(self, job_name, jid_for_response=None):
         """Check whether a job of this name exists, for idempotent POSTs.
 
         A failed or undefined job is removed, and gives (False, None) as a missing one
         does. Any other job gives (True, its response), whether it started or not.
         """
-        jid = jid_for_response or job_name
-        compute_mgr = get_compute_mgr(self.container_env)
-
-        try:
-            job = compute_mgr.get_job(job_name)
-            job_info = compute_mgr.get_job_info(job)
-
-            if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
-                compute_mgr.remove_job(job)
-                logger.info(f"Removed failed job {job_name}, will re-schedule")
-                return False, None
-
-            logger.info(
-                f"Job {job_name} already exists (status: {job_info.status.value})"
-            )
-            job_logs = compute_mgr.get_job_logs(job, self.job_logs_tail)
-
-            return True, {
-                "compute": {
-                    "jid": jid,
-                    "image": job_info.image,
-                    "cmd": job_info.cmd,
-                    "status": job_info.status.value,
-                    "message": job_info.message,
-                    "timestamp": job_info.timestamp,
-                    "logs": job_logs,
-                }
-            }
-        except ManagerException:
+        job = self._find_job(job_name)
+        if job is None:
             return False, None
+
+        compute_mgr = get_compute_mgr(self.container_env)
+        job_info = compute_mgr.get_job_info(job)
+        if job_info.status in (JobStatus.finishedWithError, JobStatus.undefined):
+            compute_mgr.remove_job(job)
+            logger.info(f"Removed failed job {job_name}, will re-schedule")
+            return False, None
+
+        logger.info(f"Job {job_name} already exists (status: {job_info.status.value})")
+        return True, {
+            "compute": {
+                "jid": jid_for_response or job_name,
+                "image": job_info.image,
+                "cmd": job_info.cmd,
+                "status": job_info.status.value,
+                "message": job_info.message,
+                "timestamp": job_info.timestamp,
+                "logs": compute_mgr.get_job_logs(job, self.job_logs_tail),
+            }
+        }
 
 
 class BaseJob(Resource):
@@ -317,7 +331,7 @@ class BaseJob(Resource):
 
         logger.info(
             f"Successful job {job_name} status response from "
-            f"{self.container_env}: {job_info}"
+            f"{self.container_env}: {job_info.status.value} ({job_info.message})"
         )
 
         job_logs = self.compute_mgr.get_job_logs(job, self.job_logs_tail)
