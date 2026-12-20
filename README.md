@@ -6,8 +6,8 @@
 
 _pfcon_ is the "compute resource" service of a _ChRIS_ backend
 ([CUBE](https://github.com/HARBOR-Medical-AI/ChRIS_ultron_backEnd)). It is a
-[Flask](https://flask.palletsprojects.com/) API, built with
-[Flask-RESTful](https://flask-restful.readthedocs.io/). It runs _ChRIS_ plugins as
+[FastAPI](https://fastapi.tiangolo.com/) application, served by
+[gunicorn](https://gunicorn.org/)'s ASGI worker. It runs _ChRIS_ plugins as
 containers on Docker, Podman or Kubernetes, and stages their data.
 
 ## TL;DR
@@ -23,7 +23,8 @@ just
 ```
 
 pfcon's API is now at http://localhost:30006/api/v1/, and `just` follows its logs. In
-another terminal:
+development mode, as here, pfcon describes its API at http://localhost:30006/docs. In another
+terminal:
 
 ```shell
 curl http://localhost:30006/api/v1/health/
@@ -116,7 +117,8 @@ Compute `docker` means the engine, whether Docker or Podman. `just unset-storage
 test fails its recipe.
 
 `pfcon/` and `tests/` are bind-mounted into the running pfcon, so an edit to pfcon's server or
-to the tests needs no rebuild: run `just test <args>` again. The op-job images hold their own
+to the tests needs no rebuild: the server starts again by itself, and `just test <args>` runs
+the tests again. The op-job images hold their own
 copy of `pfcon/worker.py`, `pfcon/*_worker.py` and `pfcon/storage/`: after an edit there, run
 `just up`, which rebuilds the images and, on kind, deploys them again. `just test-unit` rebuilds the
 development image itself. `just test-integration` runs the integration suite of the storage
@@ -285,6 +287,34 @@ Swift or S3 service that only that network resolves, such as the development sta
 
 pfcon is configured by environment variables; `pfcon/config.py` reads them.
 
+### How pfcon is served
+
+pfcon is an ASGI application, `pfcon.asgi:application`. The image serves it with gunicorn's
+own ASGI worker:
+
+```shell
+gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket pfcon.asgi:application
+```
+
+- **A request that waits runs in a thread.** pfcon's calls to Docker, Kubernetes and the
+  storeBase block. So each request runs in a thread, up to 40 of them in each worker: four
+  workers answer 160 requests at once.
+- **`GUNICORN_CMD_ARGS` adds gunicorn's options,** such as `--log-level=debug`. An option of
+  the command wins over it: to change `--workers`, change the command. The image sets the
+  variable to `--no-control-socket`, and a value of your own replaces that: keep the option
+  in it.
+- **A request that takes long has no time limit.** With this worker, `--timeout` ends a
+  worker whose event loop is stuck. It also ends a wait of that length, 30 s by default, for
+  more of a request's body.
+- **A command that names `pfcon.wsgi:application` still works,** as _CUBE_'s does:
+  `gunicorn ... pfcon.wsgi:application`. gunicorn's sync workers then serve the same
+  application, one request at a time in each worker, with `--timeout` as that request's
+  limit. Its adapter reads a body by its `Content-Length`: it takes none that is sent in
+  chunks. Prefer `--worker-class asgi` with `pfcon.asgi:application`.
+- **In development mode, pfcon describes its API** at `/docs` and `/openapi.json`: that is
+  any `APPLICATION_MODE` but `production`, which serves neither.
+- **pfcon logs an error that it did not expect,** with its traceback, and answers a 500.
+
 ### How storage works
 
 pfcon manages data in a folder known as the "storeBase", a storage space visible to every
@@ -303,7 +333,7 @@ node of your compute cluster. pfcon must see it at `STOREBASE_MOUNT`.
 | Variable | Description |
 |---|---|
 | `APPLICATION_MODE` | `production` (the default) reads the secrets below. Any other value selects the development settings, with the fixed credentials `pfcon` / `pfcon1234`. `python -m pfcon` defaults to `dev` |
-| `SECRET_KEY` | [Flask secret key](https://flask.palletsprojects.com/en/stable/config/#SECRET_KEY), which signs pfcon's tokens. pfcon refuses to start with an empty one. Give it 32 bytes or more, as RFC 7518 asks for HS256 |
+| `SECRET_KEY` | the key that signs pfcon's tokens. pfcon refuses to start with an empty one. Give it 32 bytes or more, as RFC 7518 asks for HS256 |
 | `PFCON_USER` | pfcon's auth user |
 | `PFCON_PASSWORD` | pfcon's auth user's password |
 | `PFCON_INNETWORK` | (bool) whether pfcon is deployed "in-network": `true` for every storage mode but `zipfile`, which needs `false` (default: `false`) |

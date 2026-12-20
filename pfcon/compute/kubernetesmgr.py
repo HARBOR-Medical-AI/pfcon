@@ -56,7 +56,7 @@ NO_LOG = "Error: check pfcon logs."
 
 #: how many seconds pfcon waits for a removed job to be gone. One that has ended takes
 #: 0.2, and a running op job 1 to 3. A plugin can take 30: a POST, which holds one of
-#: pfcon's server processes meanwhile, gives up before that
+#: the threads that answer pfcon's requests meanwhile, gives up before that
 REMOVAL_TIMEOUT = 10
 #: how many seconds pass between two looks at a removed job
 REMOVAL_POLL = 0.25

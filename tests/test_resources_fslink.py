@@ -22,9 +22,9 @@ import json
 from unittest import TestCase, mock
 
 import pytest
-from flask import url_for
 from kubernetes.watch import Watch
-from werkzeug.exceptions import NotFound
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
@@ -47,34 +47,31 @@ class NewResourcesFsLinkTests(TestCase):
         logging.disable(logging.WARNING)
 
         self.app = create_app({"PFCON_INNETWORK": True, "STORAGE_ENV": "fslink"})
-        self.client = self.app.test_client()
+        self.client = TestClient(self.app)
 
-        with self.app.test_request_context():
-            url = url_for("api.auth")
-            creds = {
-                "pfcon_user": self.app.config.get("PFCON_USER"),
-                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
-            }
-            response = self.client.post(
-                url, data=json.dumps(creds), content_type="application/json"
-            )
-            self.headers = {"Authorization": "Bearer " + response.json["token"]}
+        url = self.app.url_path_for("api.auth")
+        creds = {
+            "pfcon_user": self.app.state.config.get("PFCON_USER"),
+            "pfcon_password": self.app.state.config.get("PFCON_PASSWORD"),
+        }
+        response = self.client.post(url, json=creds)
+        self.headers = {"Authorization": "Bearer " + response.json()["token"]}
 
-            self.storebase_mount = self.app.config.get("STOREBASE_MOUNT")
-            self.storebase = self.app.config.get("STOREBASE")
-            self.container_env = self.app.config.get("CONTAINER_ENV")
-            self.user = ContainerUser.parse(self.app.config.get("CONTAINER_USER"))
-            self.compute_mgr = get_compute_mgr(self.container_env)
+        self.storebase_mount = self.app.state.config.get("STOREBASE_MOUNT")
+        self.storebase = self.app.state.config.get("STOREBASE")
+        self.container_env = self.app.state.config.get("CONTAINER_ENV")
+        self.user = ContainerUser.parse(self.app.state.config.get("CONTAINER_USER"))
+        self.compute_mgr = get_compute_mgr(self.container_env, self.app.state.config)
 
-            self.user_dir = os.path.join(self.storebase_mount, "home/foo")
-            self.fs_input_path = os.path.join(self.user_dir, "feed/input")
-            self.fs_output_path = os.path.join(self.user_dir, "feed/output")
+        self.user_dir = os.path.join(self.storebase_mount, "home/foo")
+        self.fs_input_path = os.path.join(self.user_dir, "feed/input")
+        self.fs_output_path = os.path.join(self.user_dir, "feed/output")
 
-            os.makedirs(self.fs_input_path, exist_ok=True)
-            os.makedirs(self.fs_output_path, exist_ok=True)
+        os.makedirs(self.fs_input_path, exist_ok=True)
+        os.makedirs(self.fs_output_path, exist_ok=True)
 
-            with open(self.fs_input_path + "/test.txt", "w") as f:
-                f.write("Test file")
+        with open(self.fs_input_path + "/test.txt", "w") as f:
+            f.write("Test file")
 
     def tearDown(self):
         if os.path.isdir(self.user_dir):
@@ -95,7 +92,7 @@ class NewResourcesFsLinkTests(TestCase):
 
     def assertJobSucceeded(self, response):
         """Assert that a job finished successfully, showing its logs if not."""
-        compute = response.json["compute"]
+        compute = response.json()["compute"]
         self.assertEqual(
             compute["status"],
             "finishedSuccessfully",
@@ -113,9 +110,8 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
 
         try:
             # 1. Schedule copy job
-            with self.app.test_request_context():
-                copy_list_url = url_for("api.copyjoblist")
-                copy_url = url_for("api.copyjob", job_id=job_id)
+            copy_list_url = self.app.url_path_for("api.copyjoblist")
+            copy_url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
             copy_data = {
                 "jid": job_id,
@@ -132,19 +128,20 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
 
             # Verify files were copied
             incoming = os.path.join(self.storebase_mount, "key-" + job_id, "incoming")
             self.assertTrue(os.path.isfile(os.path.join(incoming, "test.txt")))
 
             # 3. Schedule plugin job
-            with self.app.test_request_context():
-                plugin_list_url = url_for("api.pluginjoblist")
-                plugin_url = url_for("api.pluginjob", job_id=job_id)
+            plugin_list_url = self.app.url_path_for("api.pluginjoblist")
+            plugin_url = self.app.url_path_for("api.pluginjob", job_id=job_id)
 
             plugin_data = {
                 "jid": job_id,
@@ -164,34 +161,34 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
                 plugin_list_url, data=plugin_data, headers=self.headers
             )
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json["data"], {})
+            self.assertEqual(response.json()["data"], {})
 
             # 4. Poll plugin until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(plugin_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
 
             # 5. Get output file metadata
-            with self.app.test_request_context():
-                file_url = url_for("api.pluginjobfile", job_id=job_id)
+            file_url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
 
             response = self.client.get(
                 file_url,
-                query_string={"job_output_path": output_rel},
+                params={"job_output_path": output_rel},
                 headers=self.headers,
             )
             self.assertEqual(response.status_code, 200)
-            content = json.loads(response.data.decode())
+            content = json.loads(response.content.decode())
             self.assertEqual(content["job_output_path"], output_rel)
 
             # 6. Schedule delete job
-            with self.app.test_request_context():
-                delete_list_url = url_for("api.deletejoblist")
-                delete_url = url_for("api.deletejob", job_id=job_id)
+            delete_list_url = self.app.url_path_for("api.deletejoblist")
+            delete_url = self.app.url_path_for("api.deletejob", job_id=job_id)
 
             delete_data = {"jid": job_id, **TINY_PLUGIN}
             response = self.client.post(
@@ -203,10 +200,12 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(delete_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
 
             # Verify data was deleted
             self.assertFalse(os.path.isdir(incoming))
@@ -250,9 +249,8 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
             f.write("home/bob")
 
         try:
-            with self.app.test_request_context():
-                copy_list_url = url_for("api.copyjoblist")
-                copy_url = url_for("api.copyjob", job_id=job_id)
+            copy_list_url = self.app.url_path_for("api.copyjoblist")
+            copy_url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
             copy_data = {
                 "jid": job_id,
@@ -267,11 +265,13 @@ class TestFullLifecycleFsLink(NewResourcesFsLinkTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
 
-            self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
+            self.assertEqual(
+                response.json()["compute"]["status"], "finishedSuccessfully"
+            )
 
             # Verify ChRIS links were followed
             incoming = os.path.join(self.storebase_mount, "key-" + job_id, "incoming")
@@ -368,7 +368,7 @@ sys.exit(int(sys.argv[tries]))
         self.addCleanup(shutil.rmtree, key_dir)
         self.addCleanup(self._remove_container, job_id)
         self.compute_mgr.schedule_job(
-            self.app.config["PFCON_OP_IMAGE"],
+            self.app.state.config["PFCON_OP_IMAGE"],
             ["python", "-c", self.TRY, *map(str, exit_codes)],
             job_id,
             {
@@ -487,7 +487,7 @@ class TestInterruptedCopyJobs(FsLinkCopyJobs):
 
         # Kubernetes starts the job again by itself. On Docker and Podman, a client does
         if self.container_env != "kubernetes":
-            status = self.wait_for_copy(job_id).json["compute"]["status"]
+            status = self.wait_for_copy(job_id).json()["compute"]["status"]
             self.assertEqual(status, "finishedWithError")
             self.assertEqual(self.post_copy(job_id, INPUT).status_code, 201)
         self.assertCopyIsWhole(job_id)
@@ -503,7 +503,7 @@ class TestInterruptedCopyJobs(FsLinkCopyJobs):
 
         # its worker ends in a few seconds, for which the POST waits
         response = self.post_copy(job_id, INPUT)
-        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.status_code, 201, response.content)
         self.assertFalse(first_pods & self._pods(job_id), "two tries at once")
         self.assertCopyIsWhole(job_id)
 
@@ -512,36 +512,33 @@ class TestCopyJobListFsLink(NewResourcesFsLinkTests):
     """Test CopyJobList resource specifically."""
 
     def test_get_returns_server_info(self):
-        with self.app.test_request_context():
-            url = url_for("api.copyjoblist")
+        url = self.app.url_path_for("api.copyjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json["pfcon_innetwork"])
-        self.assertEqual(response.json["storage_env"], "fslink")
+        self.assertTrue(response.json()["pfcon_innetwork"])
+        self.assertEqual(response.json()["storage_env"], "fslink")
 
 
 class TestPluginJobListFsLink(NewResourcesFsLinkTests):
     """Test PluginJobList resource specifically."""
 
     def test_get_returns_server_info(self):
-        with self.app.test_request_context():
-            url = url_for("api.pluginjoblist")
+        url = self.app.url_path_for("api.pluginjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json["pfcon_innetwork"])
+        self.assertTrue(response.json()["pfcon_innetwork"])
 
 
 class TestDeleteJobNoDataFsLink(NewResourcesFsLinkTests):
     """Test DeleteJob when no data directory exists."""
 
     def test_post_noop_when_no_key_dir(self):
-        with self.app.test_request_context():
-            url = url_for("api.deletejoblist")
+        url = self.app.url_path_for("api.deletejoblist")
         data = {"jid": "nonexistent-job"}
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json["compute"]["status"], "finishedSuccessfully")
-        self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
+        self.assertEqual(response.json()["compute"]["status"], "finishedSuccessfully")
+        self.assertEqual(response.json()["compute"]["message"], "deleteSkipped")
 
 
 class TestFSLinkStorageGetDataSanitization(TestCase):
@@ -798,8 +795,7 @@ class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
         with open(os.path.join(self.fs_output_path, "evil.chrislink"), "w") as f:
             f.write("home/x")
 
-        with self.app.test_request_context():
-            file_url = url_for("api.pluginjobfile", job_id=job_id)
+        file_url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
 
         # Force the .chrislink removal to fail; this exercises the
         # OSError re-raise in get_data and the abort(500) wrapper in
@@ -810,7 +806,7 @@ class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
         ):
             response = self.client.get(
                 file_url,
-                query_string={"job_output_path": output_rel},
+                params={"job_output_path": output_rel},
                 headers=self.headers,
             )
 
@@ -818,29 +814,28 @@ class TestPluginJobFileFsLinkSanitizationFailure(NewResourcesFsLinkTests):
 
 
 class TestPluginJobFileFsLinkHTTPExceptionPassthrough(NewResourcesFsLinkTests):
-    """PluginJobFile.get()'s abort-500 wrappers let werkzeug HTTPExceptions through.
+    """PluginJobFile.get()'s abort-500 wrappers let an HTTPException through.
 
     They need an explicit `except HTTPException: raise` ahead of the broad `except
-    Exception`. Without it, a storage method that calls flask_restful.abort(404) or the
-    like would have its status silently downgraded to 500.
+    Exception`. Without it, a storage method that aborts with a 404 or the like would
+    have its status silently downgraded to 500.
     """
 
     def test_http_exception_from_storage_propagates_unchanged(self):
         job_id = "fslink-httpexc-1"
         output_rel = os.path.relpath(self.fs_output_path, self.storebase_mount)
 
-        with self.app.test_request_context():
-            file_url = url_for("api.pluginjobfile", job_id=job_id)
+        file_url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
 
-        # Storage method raises NotFound (a 404 HTTPException). The
-        # wrapper must let it pass through, not catch and rewrite as 500.
+        # The storage method raises a 404 HTTPException. The wrapper must let it pass
+        # through, not catch and rewrite as 500.
         with mock.patch(
             "pfcon.storage.fslink_storage.FSLinkStorage.get_data",
-            side_effect=NotFound("not found"),
+            side_effect=HTTPException(404, "not found"),
         ):
             response = self.client.get(
                 file_url,
-                query_string={"job_output_path": output_rel},
+                params={"job_output_path": output_rel},
                 headers=self.headers,
             )
 

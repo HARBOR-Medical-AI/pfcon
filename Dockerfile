@@ -75,5 +75,15 @@ COPY pfcon/ ./pfcon/
 
 EXPOSE 5005
 
+# pfcon is an ASGI application, which gunicorn's own ASGI worker serves. A request that waits
+# for Docker, Kubernetes or the storeBase runs in a thread, up to 40 of them in each worker:
+# so 4 workers answer 160 requests at once. A request that takes long has no time limit.
+# --timeout, 30 s by default, ends a worker whose event loop is stuck, and a wait of that
+# length for more of a request's body.
+#
+# pfcon.wsgi:application is the same application for a command that names it, such as
+# CUBE's `gunicorn ... pfcon.wsgi:application`. It runs under gunicorn's sync workers, each
+# with one request at a time and --timeout as that request's limit.
+#
 # --no-control-socket again, for a deployment that sets GUNICORN_CMD_ARGS of its own.
-CMD ["gunicorn", "--bind", "0.0.0.0:5005", "--workers", "8", "--timeout", "3600", "--no-control-socket", "pfcon.wsgi:application"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5005", "--worker-class", "asgi", "--workers", "4", "--no-control-socket", "pfcon.asgi:application"]

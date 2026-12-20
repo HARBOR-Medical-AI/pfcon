@@ -26,7 +26,7 @@ from unittest import TestCase
 
 import docker
 import pytest
-from flask import url_for
+from fastapi.testclient import TestClient
 
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
@@ -68,39 +68,36 @@ class NewResourcesSwiftTests(TestCase):
                 **SWIFT_SETTINGS,
             }
         )
-        self.client = self.app.test_client()
+        self.client = TestClient(self.app)
 
-        with self.app.test_request_context():
-            url = url_for("api.auth")
-            creds = {
-                "pfcon_user": self.app.config.get("PFCON_USER"),
-                "pfcon_password": self.app.config.get("PFCON_PASSWORD"),
-            }
-            response = self.client.post(
-                url, data=json.dumps(creds), content_type="application/json"
+        url = self.app.url_path_for("api.auth")
+        creds = {
+            "pfcon_user": self.app.state.config.get("PFCON_USER"),
+            "pfcon_password": self.app.state.config.get("PFCON_PASSWORD"),
+        }
+        response = self.client.post(url, json=creds)
+        self.headers = {"Authorization": "Bearer " + response.json()["token"]}
+
+        self.storebase_mount = self.app.state.config.get("STOREBASE_MOUNT")
+        self.storebase = self.app.state.config.get("STOREBASE")
+        self.container_env = self.app.state.config.get("CONTAINER_ENV")
+        self.user = ContainerUser.parse(self.app.state.config.get("CONTAINER_USER"))
+
+        self.swift_manager = SwiftManager(
+            self.app.state.config.get("SWIFT_CONTAINER_NAME"),
+            self.app.state.config.get("SWIFT_CONNECTION_PARAMS"),
+        )
+
+        self.swift_input_path = "foo/feed/input"
+        self.swift_output_path = "foo/feed/output"
+
+        # Upload a test file to Swift input path
+        with io.StringIO("Test file") as f:
+            self.swift_manager.upload_obj(
+                self.swift_input_path + "/test.txt",
+                f.read(),
+                content_type="text/plain",
             )
-            self.headers = {"Authorization": "Bearer " + response.json["token"]}
-
-            self.storebase_mount = self.app.config.get("STOREBASE_MOUNT")
-            self.storebase = self.app.config.get("STOREBASE")
-            self.container_env = self.app.config.get("CONTAINER_ENV")
-            self.user = ContainerUser.parse(self.app.config.get("CONTAINER_USER"))
-
-            self.swift_manager = SwiftManager(
-                self.app.config.get("SWIFT_CONTAINER_NAME"),
-                self.app.config.get("SWIFT_CONNECTION_PARAMS"),
-            )
-
-            self.swift_input_path = "foo/feed/input"
-            self.swift_output_path = "foo/feed/output"
-
-            # Upload a test file to Swift input path
-            with io.StringIO("Test file") as f:
-                self.swift_manager.upload_obj(
-                    self.swift_input_path + "/test.txt",
-                    f.read(),
-                    content_type="text/plain",
-                )
 
     def tearDown(self):
         # Clean up Swift objects
@@ -111,17 +108,16 @@ class NewResourcesSwiftTests(TestCase):
         logging.disable(logging.NOTSET)
 
     def _remove_container(self, name):
-        with self.app.test_request_context():
-            compute_mgr = get_compute_mgr(self.container_env)
-            try:
-                job = compute_mgr.get_job(name)
-                compute_mgr.remove_job(job)
-            except ManagerException:
-                pass
+        compute_mgr = get_compute_mgr(self.container_env, self.app.state.config)
+        try:
+            job = compute_mgr.get_job(name)
+            compute_mgr.remove_job(job)
+        except ManagerException:
+            pass
 
     def assertJobSucceeded(self, response):
         """Assert that a job finished successfully, showing its logs if not."""
-        compute = response.json["compute"]
+        compute = response.json()["compute"]
         self.assertEqual(
             compute["status"],
             "finishedSuccessfully",
@@ -137,9 +133,8 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
 
         try:
             # 1. Schedule copy job
-            with self.app.test_request_context():
-                copy_list_url = url_for("api.copyjoblist")
-                copy_url = url_for("api.copyjob", job_id=job_id)
+            copy_list_url = self.app.url_path_for("api.copyjoblist")
+            copy_url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
             copy_data = {
                 "jid": job_id,
@@ -156,7 +151,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
@@ -166,9 +161,8 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             self.assertTrue(os.path.isfile(os.path.join(incoming, "test.txt")))
 
             # 3. Schedule plugin job
-            with self.app.test_request_context():
-                plugin_list_url = url_for("api.pluginjoblist")
-                plugin_url = url_for("api.pluginjob", job_id=job_id)
+            plugin_list_url = self.app.url_path_for("api.pluginjoblist")
+            plugin_url = self.app.url_path_for("api.pluginjob", job_id=job_id)
 
             plugin_data = {
                 "jid": job_id,
@@ -188,36 +182,34 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
                 plugin_list_url, data=plugin_data, headers=self.headers
             )
             self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json["data"], {})
+            self.assertEqual(response.json()["data"], {})
 
             # 4. Poll plugin until finished
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(plugin_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
             # 5. Get output file metadata
-            with self.app.test_request_context():
-                file_url = url_for("api.pluginjobfile", job_id=job_id)
+            file_url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
 
             response = self.client.get(
                 file_url,
-                query_string={"job_output_path": self.swift_output_path},
+                params={"job_output_path": self.swift_output_path},
                 headers=self.headers,
             )
             self.assertEqual(response.status_code, 200)
-            content = json.loads(response.data.decode())
+            content = json.loads(response.content.decode())
             self.assertEqual(content["job_output_path"], self.swift_output_path)
             self.assertIsInstance(content["rel_file_paths"], list)
             self.assertGreater(len(content["rel_file_paths"]), 0)
 
             # 6. Schedule upload job
-            with self.app.test_request_context():
-                upload_list_url = url_for("api.uploadjoblist")
-                upload_url = url_for("api.uploadjob", job_id=job_id)
+            upload_list_url = self.app.url_path_for("api.uploadjoblist")
+            upload_url = self.app.url_path_for("api.uploadjob", job_id=job_id)
 
             upload_data = {
                 "jid": job_id,
@@ -233,7 +225,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(upload_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
@@ -243,9 +235,8 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             self.assertGreater(len(swift_files), 0, "Files should be uploaded to Swift")
 
             # 8. Schedule delete job
-            with self.app.test_request_context():
-                delete_list_url = url_for("api.deletejoblist")
-                delete_url = url_for("api.deletejob", job_id=job_id)
+            delete_list_url = self.app.url_path_for("api.deletejoblist")
+            delete_url = self.app.url_path_for("api.deletejob", job_id=job_id)
 
             delete_data = {"jid": job_id, **TINY_PLUGIN}
             response = self.client.post(
@@ -257,7 +248,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(delete_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
@@ -310,9 +301,8 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             )
 
         try:
-            with self.app.test_request_context():
-                copy_list_url = url_for("api.copyjoblist")
-                copy_url = url_for("api.copyjob", job_id=job_id)
+            copy_list_url = self.app.url_path_for("api.copyjoblist")
+            copy_url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
             copy_data = {
                 "jid": job_id,
@@ -327,7 +317,7 @@ class TestFullLifecycleSwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
 
@@ -365,13 +355,12 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
 
         try:
             # Run copy + plugin first so the plugin guard passes
-            with self.app.test_request_context():
-                copy_list_url = url_for("api.copyjoblist")
-                copy_url = url_for("api.copyjob", job_id=job_id)
-                plugin_list_url = url_for("api.pluginjoblist")
-                plugin_url = url_for("api.pluginjob", job_id=job_id)
-                upload_list_url = url_for("api.uploadjoblist")
-                upload_url = url_for("api.uploadjob", job_id=job_id)
+            copy_list_url = self.app.url_path_for("api.copyjoblist")
+            copy_url = self.app.url_path_for("api.copyjob", job_id=job_id)
+            plugin_list_url = self.app.url_path_for("api.pluginjoblist")
+            plugin_url = self.app.url_path_for("api.pluginjob", job_id=job_id)
+            upload_list_url = self.app.url_path_for("api.uploadjoblist")
+            upload_url = self.app.url_path_for("api.uploadjob", job_id=job_id)
 
             copy_data = {
                 "jid": job_id,
@@ -386,7 +375,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(copy_url, headers=self.headers)
-                if response.json["compute"]["status"] == "finishedSuccessfully":
+                if response.json()["compute"]["status"] == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
@@ -412,7 +401,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(plugin_url, headers=self.headers)
-                if response.json["compute"]["status"] == "finishedSuccessfully":
+                if response.json()["compute"]["status"] == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
 
@@ -438,7 +427,7 @@ class TestUploadIdempotencySwift(NewResourcesSwiftTests):
             for _ in range(30):
                 time.sleep(3)
                 response = self.client.get(upload_url, headers=self.headers)
-                status = response.json["compute"]["status"]
+                status = response.json()["compute"]["status"]
                 if status == "finishedSuccessfully":
                     break
             self.assertJobSucceeded(response)
@@ -471,13 +460,12 @@ class TestCopyJobListSwift(NewResourcesSwiftTests):
     """Test CopyJobList resource with swift."""
 
     def test_get_returns_server_info(self):
-        with self.app.test_request_context():
-            url = url_for("api.copyjoblist")
+        url = self.app.url_path_for("api.copyjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json["pfcon_innetwork"])
-        self.assertEqual(response.json["storage_env"], "swift")
-        self.assertIn("swift_auth_url", response.json)
+        self.assertTrue(response.json()["pfcon_innetwork"])
+        self.assertEqual(response.json()["storage_env"], "swift")
+        self.assertIn("swift_auth_url", response.json())
 
     def test_copy_job_starts_on_pfcon_networks(self):
         """On Docker and Podman, the copy job is created on pfcon's networks only.
@@ -488,8 +476,7 @@ class TestCopyJobListSwift(NewResourcesSwiftTests):
         if self.container_env != "docker":
             self.skipTest("a Kubernetes job's pod shares the cluster's network")
         job_id = "new-swift-net-1"
-        with self.app.test_request_context():
-            copy_list_url = url_for("api.copyjoblist")
+        copy_list_url = self.app.url_path_for("api.copyjoblist")
         copy_data = {
             "jid": job_id,
             "input_dirs": [self.swift_input_path],
@@ -502,8 +489,8 @@ class TestCopyJobListSwift(NewResourcesSwiftTests):
             )
             self.assertEqual(response.status_code, 201)
 
-            with self.app.test_request_context():
-                job = get_compute_mgr(self.container_env).get_job(job_id + "-copy")
+            compute_mgr = get_compute_mgr(self.container_env, self.app.state.config)
+            job = compute_mgr.get_job(job_id + "-copy")
             # pfcon's networks, read from its own container, where these tests run
             pfcon = docker.from_env().containers.get(socket.gethostname())
             pfcon_networks = pfcon.attrs["NetworkSettings"]["Networks"]
@@ -522,25 +509,23 @@ class TestPluginJobListSwift(NewResourcesSwiftTests):
     """Test PluginJobList resource with swift."""
 
     def test_get_returns_server_info(self):
-        with self.app.test_request_context():
-            url = url_for("api.pluginjoblist")
+        url = self.app.url_path_for("api.pluginjoblist")
         response = self.client.get(url, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json["pfcon_innetwork"])
-        self.assertEqual(response.json["storage_env"], "swift")
+        self.assertTrue(response.json()["pfcon_innetwork"])
+        self.assertEqual(response.json()["storage_env"], "swift")
 
 
 class TestDeleteJobNoDataSwift(NewResourcesSwiftTests):
     """Test DeleteJob when no data directory exists."""
 
     def test_post_noop_when_no_key_dir(self):
-        with self.app.test_request_context():
-            url = url_for("api.deletejoblist")
+        url = self.app.url_path_for("api.deletejoblist")
         data = {"jid": "nonexistent-job"}
         response = self.client.post(url, data=data, headers=self.headers)
         self.assertEqual(response.status_code, 201)
         self.assertJobSucceeded(response)
-        self.assertEqual(response.json["compute"]["message"], "deleteSkipped")
+        self.assertEqual(response.json()["compute"]["message"], "deleteSkipped")
 
 
 class TestSwiftManagerPathContract(PathContractTests, TransferContractTests, TestCase):

@@ -3,15 +3,15 @@ import os
 import logging
 import re
 import zipfile
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime, timedelta
-from typing import Any, override
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal, override
+from urllib.parse import quote
 import jwt
 
-from flask import Response, request, send_file, current_app as app
-from flask_restful import reqparse, abort, Resource
-from werkzeug.exceptions import HTTPException
+from fastapi import Form, HTTPException, Request, Response, UploadFile
+from pydantic import BaseModel
 
 from .storage.base_storage import BaseStorage
 from .storage.zip_file_storage import ZipFileStorage
@@ -27,30 +27,34 @@ from .base_resources import (
     BaseJobList,
     JobStep,
     OpJobList,
+    Resource,
+    RunForm,
+    Settings,
     StorageResource,
+    abort,
 )
 
 
 logger = logging.getLogger(__name__)
 
-parser_auth = reqparse.RequestParser(bundle_errors=True)
-parser_auth.add_argument("pfcon_user", dest="pfcon_user", required=True)
-parser_auth.add_argument("pfcon_password", dest="pfcon_password", required=True)
+
+class Credentials(BaseModel):
+    """What a client sends for a token, in JSON."""
+
+    pfcon_user: str
+    pfcon_password: str
 
 
 class Auth(Resource):
     """Authorization resource."""
 
-    def __init__(self):
-        super(Auth, self).__init__()
+    def __init__(self, config: Settings) -> None:
+        self.pfcon_user = config.get("PFCON_USER")
+        self.pfcon_password = config.get("PFCON_PASSWORD")
+        self.secret_key = config.get("SECRET_KEY")
 
-        self.pfcon_user = app.config.get("PFCON_USER")
-        self.pfcon_password = app.config.get("PFCON_PASSWORD")
-        self.secret_key = app.config.get("SECRET_KEY")
-
-    def post(self):
-        args = parser_auth.parse_args()
-
+    def post(self, args: Credentials) -> dict[str, str]:
+        """Give a token to the client that knows pfcon's user and password."""
         if not self.check_credentials(args.pfcon_user, args.pfcon_password):
             abort(400, message="Unable to log in with provided credentials.")
         return {"token": self.create_token()}
@@ -59,7 +63,7 @@ class Auth(Resource):
         return user == self.pfcon_user and password == self.pfcon_password
 
     def create_token(self):
-        dt = datetime.now() + timedelta(days=2)
+        dt = datetime.now(UTC) + timedelta(days=2)
         return jwt.encode(
             {"pfcon_user": self.pfcon_user, "exp": dt},
             self.secret_key,
@@ -67,7 +71,8 @@ class Auth(Resource):
         )
 
     @staticmethod
-    def check_token():
+    def check_token(request: Request, config: Mapping[str, Any]) -> None:
+        """Refuse a request that carries no valid token, with a 401."""
         bearer_token = request.headers.get("Authorization", "")
 
         if not bearer_token:
@@ -79,7 +84,7 @@ class Auth(Resource):
         token = bearer_token.split(" ")[1]
 
         try:
-            jwt.decode(token, app.config.get("SECRET_KEY"), algorithms=["HS256"])
+            jwt.decode(token, config.get("SECRET_KEY"), algorithms=["HS256"])
         except jwt.ExpiredSignatureError:
             logger.info("Expired authorization token")
             abort(401, message="Expired authorization token.")
@@ -91,108 +96,46 @@ class Auth(Resource):
 class HealthCheck(Resource):
     """Health check resource."""
 
-    def get(self):
+    def get(self) -> dict[str, str]:
+        """Tell that pfcon answers its requests."""
         return {"health": "OK"}
 
 
 # ---------------------------------------------------------------------------
-# Parsers for client-managed job resources
+# Forms of the client-managed job resources
 # ---------------------------------------------------------------------------
 
 
-def _job_id(value: str) -> str:
-    """Return the id that a client gives a run, without the slashes before it."""
-    # The id names the run's jobs and its folder. With a slash, that folder could be
-    # another user's. Docker, Podman and Kubernetes take no other name for a job.
-    job_id = value.lstrip("/")
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", job_id):
-        raise ValueError(f"Invalid job id: {value}")
-    return job_id
+class PluginForm(RunForm):
+    """The form of a plugin POST: what to run, with which limits, on which data."""
+
+    args: list[str] = []
+    args_path_flags: list[str] = []
+    auid: str
+    number_of_workers: int
+    cpu_limit: int
+    memory_limit: int
+    gpu_limit: int
+    image: str
+    entrypoint: list[str]
+    type: Literal["ds", "fs", "ts"]
+    env: list[str] = []
+    input_dirs: list[str] | None = None
+    output_dir: str | None = None
+    data_file: UploadFile | None = None
 
 
-#: what every POST takes: the id of the run
-parser_run = reqparse.RequestParser(bundle_errors=True)
-parser_run.add_argument("jid", dest="jid", type=_job_id, required=True, location="form")
+class CopyForm(RunForm):
+    """The form of a copy POST: the folders to copy, and where the output will go."""
 
-parser_plugin = parser_run.copy()
-parser_plugin.add_argument(
-    "args", dest="args", type=str, action="append", location="form", default=[]
-)
-parser_plugin.add_argument(
-    "args_path_flags",
-    dest="args_path_flags",
-    type=str,
-    action="append",
-    location="form",
-    default=[],
-)
-parser_plugin.add_argument("auid", dest="auid", required=True, location="form")
-parser_plugin.add_argument(
-    "number_of_workers",
-    dest="number_of_workers",
-    type=int,
-    required=True,
-    location="form",
-)
-parser_plugin.add_argument(
-    "cpu_limit", dest="cpu_limit", type=int, required=True, location="form"
-)
-parser_plugin.add_argument(
-    "memory_limit", dest="memory_limit", type=int, required=True, location="form"
-)
-parser_plugin.add_argument(
-    "gpu_limit", dest="gpu_limit", type=int, required=True, location="form"
-)
-parser_plugin.add_argument("image", dest="image", required=True, location="form")
-parser_plugin.add_argument(
-    "entrypoint",
-    dest="entrypoint",
-    type=str,
-    required=True,
-    action="append",
-    location="form",
-)
-parser_plugin.add_argument(
-    "type", dest="type", choices=("ds", "fs", "ts"), required=True, location="form"
-)
-parser_plugin.add_argument(
-    "env", dest="env", type=str, action="append", location="form", default=[]
-)
-parser_plugin.add_argument(
-    "input_dirs",
-    dest="input_dirs",
-    required=False,
-    type=str,
-    action="append",
-    location="form",
-)
-parser_plugin.add_argument(
-    "output_dir", dest="output_dir", required=False, location="form"
-)
-parser_plugin.add_argument(
-    "data_file", dest="data_file", required=False, location="files"
-)
+    input_dirs: list[str] = []
+    output_dir: str
 
-parser_copy = parser_run.copy()
-parser_copy.add_argument(
-    "input_dirs",
-    dest="input_dirs",
-    required=False,
-    type=str,
-    action="append",
-    location="form",
-    default=[],
-)
-parser_copy.add_argument(
-    "output_dir", dest="output_dir", required=True, location="form"
-)
 
-parser_upload = parser_run.copy()
-parser_upload.add_argument(
-    "job_output_path", dest="job_output_path", required=True, location="form"
-)
+class UploadForm(RunForm):
+    """The form of an upload POST: the folder of the storage that gets the output."""
 
-parser_delete = parser_run.copy()
+    job_output_path: str
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +143,7 @@ parser_delete = parser_run.copy()
 # ---------------------------------------------------------------------------
 
 
-class CopyJobList(OpJobList):
+class CopyJobList(OpJobList[CopyForm]):
     """Resource for scheduling copy jobs, for fslink, Swift and S3 storage only.
 
     For other storage the copy is a no-op. POST is idempotent: it returns the status of
@@ -209,15 +152,18 @@ class CopyJobList(OpJobList):
     """
 
     step = JobStep.COPY
-    parser = parser_copy
     params_file = "job_params.json"
+
+    def post(self, args: Annotated[CopyForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that copies a plugin's input from the storage."""
+        return self.schedule(args)
 
     @override
     def _is_needed(self, job_id: str) -> bool:
         return self.requires_copy_job
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: CopyForm) -> dict[str, Any]:
         return {
             "jid": job_id,
             "storage_env": self.storage_env,
@@ -259,30 +205,32 @@ class PluginJobList(BaseJobList):
 
     step = JobStep.PLUGIN
 
-    def post(self) -> tuple[dict[str, Any], int]:
-        args = parser_plugin.parse_args()
+    def post(
+        self, args: Annotated[PluginForm, Form(media_type="multipart/form-data")]
+    ) -> dict[str, Any]:
+        """Schedule a plugin's job, once its input is in place."""
         self._validate_data(args)
 
-        job_id: str = args.jid
+        job_id = args.jid
         logger.info(f"Received plugin job {job_id}")
 
         d_compute = self._existing_job(job_id)
         if d_compute is not None:
-            return {"data": {}, "compute": d_compute}, 201
+            return {"data": {}, "compute": d_compute}
 
         input_dir = self._key_folder(job_id, "incoming")
         if self.requires_copy_job:
             self._check_copy_job(job_id)
             d_info: dict[str, Any] = {}  # the copy job has staged the input
-        elif self.output_is_shared:
+        elif self.output_is_shared and args.input_dirs:
             input_dir = args.input_dirs[0]
             d_info = self._count_shared_input(job_id, input_dir)
         else:
-            d_info = self._unzip_input(job_id, input_dir)
+            d_info = self._unzip_input(job_id, input_dir, args.data_file)
         output_dir = self._make_output_dir(args, job_id)
 
         d_compute = self._process_compute(args, job_id, input_dir, output_dir)
-        return {"data": d_info, "compute": d_compute}, 201
+        return {"data": d_info, "compute": d_compute}
 
     def _check_copy_job(self, job_id: str) -> None:
         """Abort with a 409 unless the job's copy job has succeeded."""
@@ -303,11 +251,10 @@ class PluginJobList(BaseJobList):
                 f"copy job first.",
             )
 
-    def _make_output_dir(self, args: Any, job_id: str) -> str:
+    def _make_output_dir(self, args: PluginForm, job_id: str) -> str:
         """Return the folder of a plugin's output, made here unless it is shared."""
         if self.output_is_shared:
-            shared_dir: str = args.output_dir
-            return shared_dir
+            return args.output_dir or ""
 
         output_dir = self._key_folder(job_id, "outgoing")
         outgoing_dir = self._local_path(output_dir)
@@ -319,7 +266,7 @@ class PluginJobList(BaseJobList):
 
     def _count_shared_input(self, job_id: str, input_dir: str) -> dict[str, Any]:
         """Count the files of an input that the plugin reads from its shared folder."""
-        storage = FileSystemStorage(app.config)
+        storage = FileSystemStorage(self.config)
         try:
             d_info = storage.store_data(job_id, self._local_path(input_dir), None)
         except Exception as e:
@@ -333,15 +280,18 @@ class PluginJobList(BaseJobList):
             )
         return d_info
 
-    def _unzip_input(self, job_id: str, input_dir: str) -> dict[str, Any]:
+    def _unzip_input(
+        self, job_id: str, input_dir: str, data_file: UploadFile | None
+    ) -> dict[str, Any]:
         """Unpack the input that came with the request into the job's folder."""
+        if data_file is None:
+            abort(400, message="data_file: field is required")
         incoming_dir = self._local_path(input_dir)
         os.makedirs(incoming_dir, exist_ok=True)
 
-        storage = ZipFileStorage(app.config)
-        data_file = request.files["data_file"]
+        storage = ZipFileStorage(self.config)
         try:
-            d_info = storage.store_data(job_id, incoming_dir, data_file)
+            d_info = storage.store_data(job_id, incoming_dir, data_file.file)
         except zipfile.BadZipFile as e:
             logger.error(
                 f"Error while decompressing and storing "
@@ -359,12 +309,11 @@ class PluginJobList(BaseJobList):
         return d_info
 
     def _process_compute(
-        self, args: Any, job_id: str, input_dir: str, output_dir: str
+        self, args: PluginForm, job_id: str, input_dir: str, output_dir: str
     ) -> dict[str, str]:
         """Schedule the plugin's job, and return the response for it."""
-        # a copy: without an env, args.env is the one default list of all requests
         env = list(args.env)
-        if app.config.get("ENABLE_HOME_WORKAROUND"):
+        if self.config.get("ENABLE_HOME_WORKAROUND"):
             env.append("HOME=/tmp")
 
         cmd = _build_app_cmd(
@@ -386,7 +335,7 @@ class PluginJobList(BaseJobList):
             job_id, args.image, cmd, resources_dict, env, mounts_dict
         )
 
-    def _validate_data(self, args: Any) -> None:
+    def _validate_data(self, args: PluginForm) -> None:
         """Abort with a 400 unless the request has what the storage mode needs.
 
         With fslink, swift or s3, the plugin POST never reads input_dirs: the copy
@@ -402,12 +351,12 @@ class PluginJobList(BaseJobList):
             if args.output_dir is None:
                 abort(400, message="output_dir: field is required")
         else:
-            if request.files["data_file"] is None:
+            if args.data_file is None:
                 abort(400, message="data_file: field is required")
 
         if self.output_is_shared:
-            args.output_dir = _plain_folder("output_dir", args.output_dir)
-            if not self.requires_copy_job:
+            args.output_dir = _plain_folder("output_dir", args.output_dir or "")
+            if not self.requires_copy_job and args.input_dirs:
                 args.input_dirs[0] = _plain_folder("input_dirs", args.input_dirs[0])
 
         if len(args.entrypoint) == 0:
@@ -430,15 +379,13 @@ class PluginJobFile(StorageResource):
     It does NOT schedule upload containers: the client schedules them.
     """
 
-    def get(self, job_id: str) -> Response:
+    def get(self, job_id: str, job_output_path: str = "") -> Response:
         """Send a job's output: the list of its files in JSON, or the files in a zip."""
-        output_path = request.args.get("job_output_path", "")
-
         if self.output_is_shared:
-            content = self._list_shared_output(job_id, output_path)
+            content = self._list_shared_output(job_id, job_output_path)
             extension = "json"
-        elif self.requires_upload_job and output_path:
-            content = self._list_staged_output(job_id, output_path)
+        elif self.requires_upload_job and job_output_path:
+            content = self._list_staged_output(job_id, job_output_path)
             extension = "json"
         else:
             content = self._zip_output(job_id)
@@ -446,11 +393,13 @@ class PluginJobFile(StorageResource):
 
         logger.info(f"Successfully retrieved job {job_id} output data")
 
-        return send_file(
-            content,
-            download_name=f"{job_id}.{extension}",
-            as_attachment=True,
-            mimetype=f"application/{extension}",
+        return Response(
+            content.getvalue(),
+            media_type=f"application/{extension}",
+            headers={
+                "Content-Disposition": _attachment(f"{job_id}.{extension}"),
+                "Cache-Control": "no-cache",
+            },
         )
 
     def _list_shared_output(self, job_id: str, output_path: str) -> io.BytesIO:
@@ -465,9 +414,9 @@ class PluginJobFile(StorageResource):
 
         storage: BaseStorage
         if self.storage_env == "filesystem":
-            storage = FileSystemStorage(app.config)
+            storage = FileSystemStorage(self.config)
         else:
-            storage = FSLinkStorage(app.config)
+            storage = FSLinkStorage(self.config)
 
         with self._storage_errors(job_id):
             content = storage.get_data(job_id, output_dir, job_output_path=output_path)
@@ -479,9 +428,9 @@ class PluginJobFile(StorageResource):
 
         storage: ObjectStorage
         if self.storage_env == "swift":
-            storage = SwiftStorage(app.config)
+            storage = SwiftStorage(self.config)
         else:
-            storage = S3Storage(app.config)
+            storage = S3Storage(self.config)
 
         with self._storage_errors(job_id):
             content = storage.get_output_metadata(
@@ -492,7 +441,7 @@ class PluginJobFile(StorageResource):
     def _zip_output(self, job_id: str) -> io.BytesIO:
         """Zip the files of an output that is still in the job's folder."""
         outgoing_dir = self._make_outgoing_dir(job_id)
-        storage = ZipFileStorage(app.config)
+        storage = ZipFileStorage(self.config)
         with self._storage_errors(job_id):
             content = storage.get_data(job_id, outgoing_dir)
         return content
@@ -525,7 +474,7 @@ class PluginJobFile(StorageResource):
 # ---------------------------------------------------------------------------
 
 
-class UploadJobList(OpJobList):
+class UploadJobList(OpJobList[UploadForm]):
     """Resource for scheduling upload jobs, for Swift and S3 storage only.
 
     For other storage the upload is a no-op. POST is idempotent: it returns the status
@@ -534,8 +483,11 @@ class UploadJobList(OpJobList):
     """
 
     step = JobStep.UPLOAD
-    parser = parser_upload
     params_file = "upload_params.json"
+
+    def post(self, args: Annotated[UploadForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that sends a plugin's output to the storage."""
+        return self.schedule(args)
 
     @override
     def _is_needed(self, job_id: str) -> bool:
@@ -563,7 +515,7 @@ class UploadJobList(OpJobList):
             )
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: UploadForm) -> dict[str, Any]:
         return {
             "jid": job_id,
             "job_output_path": args.job_output_path.lstrip("/"),
@@ -582,7 +534,7 @@ class UploadJob(BaseJob):
 # ---------------------------------------------------------------------------
 
 
-class DeleteJobList(OpJobList):
+class DeleteJobList(OpJobList[RunForm]):
     """Resource for scheduling async data deletion jobs.
 
     POST schedules a container that removes the job's storebase data. POST is
@@ -591,9 +543,12 @@ class DeleteJobList(OpJobList):
     """
 
     step = JobStep.DELETE
-    parser = parser_delete
     params_file = "delete_params.json"
     moves_files = False
+
+    def post(self, args: Annotated[RunForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that removes a run's folder."""
+        return self.schedule(args)
 
     @override
     def _is_needed(self, job_id: str) -> bool:
@@ -614,7 +569,7 @@ class DeleteJobList(OpJobList):
                 )
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: RunForm) -> dict[str, Any]:
         return {"jid": job_id}
 
 
@@ -653,6 +608,14 @@ def _plain_folder(field: str, path: str) -> str:
     if not is_plain_path(folder):
         abort(400, message=f"{field}: Invalid path: {path}")
     return folder
+
+
+def _attachment(name: str) -> str:
+    """Return the Content-Disposition header that makes a download of an answer."""
+    if re.fullmatch(r"[a-zA-Z0-9_.-]+", name):  # what a job id is made of
+        return f"attachment; filename={name}"
+    # the name of a folder that no POST made, in the encoding of RFC 5987
+    return f"attachment; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _build_app_cmd(args, args_path_flags, entrypoint, plugin_type, inputdir, outputdir):

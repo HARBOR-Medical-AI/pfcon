@@ -10,9 +10,13 @@ requires-python = ">=3.13"
 # where pfcon needs newer. uv.lock holds the exact resolved versions, which is where a
 # reviewer sees the effect of a bump.
 dependencies = [
-    "flask>=3.1.3",
-    "flask-restful>=0.3.10",
-    "werkzeug>=3.1.3",  # imported by pfcon/resources.py, besides coming with flask
+    # 0.165 is the first that lifts the limits of a form, as pfcon does. The edge of the API
+    # changes with FastAPI's releases: tests/test_http_edge.py holds what pfcon relies on.
+    "fastapi>=0.168.3",
+    "starlette>=1.11.2",  # imported by pfcon, besides coming with FastAPI
+    "pydantic>=2.14.4",  # imported by pfcon, besides coming with FastAPI
+    "python-multipart>=0.0.37",  # Starlette's parser of the forms that pfcon takes
+    "a2wsgi>=1.10.11",  # lets gunicorn's sync workers serve pfcon.wsgi:application
     "pyjwt>=2.11",
     "environs>=14.6",
     "docker>=7.1",
@@ -21,7 +25,9 @@ dependencies = [
     "urllib3>=2.3",  # imported by pfcon, besides coming with python-swiftclient
     "boto3>=1.42.81",
     "botocore>=1.42.81",  # imported by pfcon/storage, besides coming with boto3
-    "gunicorn>=25.1",  # the first with --no-control-socket, which the image passes
+    # Its ASGI worker serves pfcon, and was tested from this version only. 25.1 is the
+    # first with a stable ASGI worker, and with --no-control-socket, which the image passes.
+    "gunicorn>=27.0.1",
 ]
 
 [dependency-groups]
@@ -32,6 +38,7 @@ swift = ["python-swiftclient>=4.9", "urllib3>=2.3"]
 s3 = ["boto3>=1.42.81", "botocore>=1.42.81"]
 dev = [
     "pytest>=9.0.2",
+    "httpx2>=2.18.1",  # the HTTP client behind FastAPI's TestClient
     "urllib3>=2.3",  # patched by tests/compute/test_kubernetesmgr_responses.py
     "ruff>=0.17.3",  # used by `just lint`, `lint-fix`, `format`, `format-check` and the edit hook
     "mypy>=2.4.1",  # used by `just typecheck`
@@ -105,5 +112,5 @@ enable_error_code = ["ignore-without-code", "explicit-override"]
 
 # installed packages that ship no type hints: their names are Any
 [[tool.mypy.overrides]]
-module = ["boto3.*", "botocore.*", "dodgy.*", "flask_restful.*", "swiftclient.*"]
+module = ["boto3.*", "botocore.*", "dodgy.*", "gunicorn.*", "swiftclient.*"]
 ignore_missing_imports = true
