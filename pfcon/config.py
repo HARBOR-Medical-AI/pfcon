@@ -103,8 +103,8 @@ class Config:
                     "COMPUTE_VOLUME_TYPE=kubernetes_pvc"
                 )
 
-        # Docker's client reads its own environment, for Docker Engine or Podman.
-        # Swarm's manager reads these from this config.
+        # DockerManager's client reads DOCKER_HOST and the like from the environment.
+        # Swarm's manager reads them from this config.
         if self.CONTAINER_ENV == "swarm":
             docker_host = env("DOCKER_HOST", "")
             if docker_host:

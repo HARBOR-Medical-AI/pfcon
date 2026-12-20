@@ -1,10 +1,11 @@
 """Tests of the holder of a worker's compute manager, without the application."""
 
+import contextlib
 import threading
 import unittest
 from unittest import mock
 
-from pfcon.compute.managers import SharedManager
+from pfcon.compute.managers import SharedManager, get_compute_mgr
 
 
 class TestSharedManager(unittest.TestCase):
@@ -43,14 +44,16 @@ class TestSharedManager(unittest.TestCase):
 
         first = threading.Thread(target=get, args=("first",))
         waiter = threading.Thread(target=get, args=("waiter",))
-        first.start()
-        self.assertTrue(entered.wait(10))  # the first holds the lock, in make
-        waiter.start()
-        self.assertTrue(at_lock.acquire(timeout=10))  # the first's own arrival
-        self.assertTrue(at_lock.acquire(timeout=10))  # the waiter's
-        release.set()
-        first.join(10)
-        waiter.join(10)
+        with self.assertLogs("pfcon.compute.managers", "ERROR") as logs:
+            first.start()
+            self.assertTrue(entered.wait(10))  # the first holds the lock, in make
+            waiter.start()
+            self.assertTrue(at_lock.acquire(timeout=10))  # the first's own arrival
+            self.assertTrue(at_lock.acquire(timeout=10))  # the waiter's
+            release.set()
+            first.join(10)
+            waiter.join(10)
+        self.assertEqual(len(logs.records), 1)  # the try's traceback, not the waiter's
         for name in ("first", "waiter"):  # one outage, one answer
             self.assertEqual(errors[name].status_code, 503)
             self.assertIn("the engine did not answer", str(errors[name]))
@@ -58,3 +61,33 @@ class TestSharedManager(unittest.TestCase):
         make.side_effect, make.return_value = None, mock.sentinel.manager
         self.assertIs(shared.get(), mock.sentinel.manager)  # the next one tries again
         self.assertEqual(make.call_count, 2)
+
+
+class TestComputeManagerOfTheSettings(unittest.TestCase):
+    """The manager that ``CONTAINER_ENV`` names, and its aliases."""
+
+    def test_the_settings_choose_the_manager(self):
+        names = ("DockerManager", "SwarmManager", "KubernetesManager")
+        chosen = {
+            "docker": "DockerManager",
+            "podman": "DockerManager",
+            "swarm": "SwarmManager",
+            "kubernetes": "KubernetesManager",
+            "openshift": "KubernetesManager",
+        }
+        with contextlib.ExitStack() as patches:
+            classes = {
+                name: patches.enter_context(
+                    mock.patch(f"pfcon.compute.managers.{name}")
+                )
+                for name in names
+            }
+            for container_env, name in chosen.items():
+                with self.subTest(container_env):
+                    made = get_compute_mgr(container_env, {})
+                    self.assertIs(made, classes[name].return_value)
+
+    def test_another_environment_is_refused(self):
+        """Config refuses it first, at startup."""
+        with self.assertRaises(ValueError):
+            get_compute_mgr("cromwell", {})

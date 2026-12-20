@@ -19,7 +19,8 @@ import pytest
 from docker.transport import UnixHTTPAdapter, unixconn
 
 from pfcon.compute.abstractmgr import MAX_CONNECTIONS, ManagerException
-from pfcon.compute.dockermgr import DockerManager, EngineAdapter
+from pfcon.compute import dockermgr
+from pfcon.compute.dockermgr import DockerManager, EngineAdapter, shared_client
 
 IMAGE = "localhost/fnndsc/pfconopjob-s3:dev"
 COMMAND = ["python", "-m", "pfcon.copy_worker", "/share/outgoing"]
@@ -278,6 +279,36 @@ def test_the_engine_adapter_keeps_one_pool_for_every_url():
     assert first.pool.maxsize == 40
 
 
+def test_a_shared_client_keeps_one_pool_for_the_socket(monkeypatch):
+    """docker-py's own adapter goes, with the connection of the version request."""
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nowhere/docker.sock")
+    from_env = docker.from_env
+
+    def without_a_request(**kwargs):
+        return from_env(version="1.45", **kwargs)  # asks the engine nothing
+
+    monkeypatch.setattr(docker, "from_env", without_a_request)
+    closed = []
+    monkeypatch.setattr(UnixHTTPAdapter, "close", lambda self: closed.append(self))
+
+    client = shared_client()
+
+    adapter = client.api.get_adapter("http+docker://localhost/v1.45/containers/json")
+    assert isinstance(adapter, EngineAdapter)
+    assert adapter.max_pool_size == MAX_CONNECTIONS
+    assert [type(old) for old in closed] == [UnixHTTPAdapter]
+
+
+def test_a_manager_without_a_client_makes_the_shared_one(monkeypatch):
+    made = mock.Mock()
+    monkeypatch.setattr(dockermgr, "shared_client", made)
+
+    DockerManager(CONFIG).close()
+
+    made.assert_called_once_with()
+    made.return_value.close.assert_called_once_with()
+
+
 @pytest.fixture(params=["docker_client", "podman_client"])
 def engine(request, monkeypatch):
     """Return a client of the test's engine, Docker or Podman, which pfcon will use."""
@@ -285,7 +316,7 @@ def engine(request, monkeypatch):
     adapter = client.api.get_adapter(client.api.base_url)
     if not isinstance(adapter, UnixHTTPAdapter):
         pytest.skip("the engine is not behind a socket")
-    # what get_compute_mgr's DockerManager reads, as in pfcon's container
+    # DockerManager's client reads it: so it reaches this engine
     monkeypatch.setenv("DOCKER_HOST", f"unix://{adapter.socket_path}")
     return client
 
@@ -348,7 +379,7 @@ def test_threads_share_one_pool_of_connections(make_jobs, monkeypatch, caplog):
 
 
 def test_a_status_lookup_sends_three_requests(make_jobs, monkeypatch):
-    """A new client would first ask the engine for its version: a fourth request."""
+    """The client asked the engine its version when it was made, and does not again."""
     (job,) = make_jobs(1)
     mgr = DockerManager(CONFIG)
     sent = []

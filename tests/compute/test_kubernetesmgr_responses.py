@@ -700,10 +700,10 @@ def local_cluster(port):
 class BusyApiServer(http.server.ThreadingHTTPServer):
     """An API server that answers its first requests with errors, then with a Job.
 
-    An error is a status, or None for a connection that ends without an answer. A
-    connection serves one request and closes, as the server says. With ``kept``, it
-    stays open. With ``dropped``, it closes after each answer that did not say so. A
-    server does that with an idle connection.
+    An error is a status, or None for a connection that ends without an answer. By
+    default, each answer says that its connection closes. With ``connections="kept"``
+    it stays open. With ``"dropped"`` the server closes it after each answer, as it
+    does with an idle connection.
     """
 
     def __init__(self, errors, connections="closed"):
@@ -761,6 +761,7 @@ class LocalApiServerTestBase(unittest.TestCase):
             mgr = KubernetesManagerTestBase.manager(
                 {"VOLUME_NAME": "pvc"}, local_cluster(server.server_port)
             )
+        self.addCleanup(mgr.close)
         return mgr, server
 
 

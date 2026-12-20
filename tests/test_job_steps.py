@@ -271,7 +271,7 @@ class TestScheduledJobs(JobStepsTestBase):
                         "gid": os.getgid(),
                         "mounts": _mounts(volume, input_dir, "key-jid-1"),
                         "extra_labels": {"job_type": step},
-                        # the manager's own: none on Kubernetes
+                        # whatever the manager answers: Kubernetes' answers None
                         "networks": ["its-net"] if on_service else None,
                         "restartable": True,
                     },

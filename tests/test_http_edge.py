@@ -643,8 +643,8 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         url = self._url("copyjob", job_id="jid-1")
         return (client or self.client).get(url, headers=self.headers)
 
-    def test_the_first_job_request_makes_it(self):
-        """Not create_app: gunicorn's --preload imports the app before the workers."""
+    def test_the_first_lookup_makes_it(self):
+        """Neither /health/ nor the server info makes one."""
         self._jobs_there(copy=JobStatus.started)
         self.client.get(self._url("healthcheck"))
         self.client.get(self._url("copyjoblist"), headers=self.headers)
@@ -659,9 +659,11 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         self.made.side_effect = [RuntimeError("no engine"), self.mgr]
         client = TestClient(self.app, raise_server_exceptions=False)
         with self.assertLogs("pfcon", "ERROR") as logs:
-            self.assertEqual(self._status(client).status_code, 503)
-        # the traceback once, for the one who tried: the waiters only get its message
-        (record,) = logs.records
+            response = self._status(client)
+        self.assertEqual(response.status_code, 503)
+        message = "The compute environment is not available: no engine"
+        self.assertEqual(response.json(), {"message": message})
+        (record,) = logs.records  # the traceback of the try
         self.assertIsInstance(record.exc_info[1], RuntimeError)
         self.assertEqual(self._status(client).status_code, 200)
         self.assertEqual(self.made.call_count, 2)

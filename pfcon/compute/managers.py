@@ -45,8 +45,8 @@ class SharedManager:
     def get(self) -> AbstractManager[Any]:
         """Return the manager, made at its first use.
 
-        A request that finds none gets a 503: the one that failed to make it, and those
-        that waited meanwhile. The next request tries again.
+        When it cannot be made, the request that tried and those that waited meanwhile
+        get a 503. The next request tries again.
         """
         failures = self._failures
         # one manager, even when the worker's first requests come at once
@@ -59,13 +59,13 @@ class SharedManager:
                     self._manager = self._make()
                 except Exception as e:
                     self._failures += 1
-                    self._error = f"The compute environment could not be reached: {e}"
+                    self._error = f"The compute environment is not available: {e}"
                     logger.exception("Could not make the compute manager")
                     raise ManagerException(self._error, status_code=503) from e
             return self._manager
 
     def close(self) -> None:
-        """Close the connections of the manager, if it was made."""
+        """Close the manager, if it was made: the next request makes another one."""
         with self._lock:
             if self._manager is not None:
                 self._manager.close()

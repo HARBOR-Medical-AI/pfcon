@@ -297,7 +297,7 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 ```
 
 - **A request that waits runs in a thread.** pfcon's calls to Docker, Kubernetes and the
-  storeBase block. So each request runs in a thread, up to 40 of them in each worker: four
+  storeBase block. So each job request runs in a thread, up to 40 of them in each worker: four
   workers answer 160 requests at once.
 - **Each worker keeps its clients of Docker, Podman or Kubernetes,** with a connection for
   each of its 40 threads. The worker's first request that looks up or schedules a job makes
