@@ -101,7 +101,7 @@ async def _compute(request: Request) -> SharedManager:
     return compute
 
 
-#: the worker's compute manager, as FastAPI hands it to a resource
+#: what holds the worker's compute manager, as FastAPI hands it to a resource
 Compute = Annotated[SharedManager, Depends(_compute)]
 
 

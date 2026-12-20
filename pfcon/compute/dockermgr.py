@@ -39,15 +39,14 @@ class EngineAdapter(UnixHTTPAdapter):
         return super().get_connection(self.socket_path, proxies)
 
 
-def shared_client(environment: Mapping[str, str] | None = None) -> DockerClient:
-    """Return a client of the engine for the threads of a worker to share.
+def shared_client() -> DockerClient:
+    """Return a client of the engine that the environment names, for a worker's threads.
 
-    It keeps a connection for each thread. The engine is the one that the environment
-    names, or the given variables.
+    Behind a socket, it keeps a connection for each thread, in one pool.
     """
-    client = docker.from_env(max_pool_size=MAX_CONNECTIONS, environment=environment)
+    client = docker.from_env(max_pool_size=MAX_CONNECTIONS)
     adapter = client.api.get_adapter(client.api.base_url)
-    # docker-py keeps a pool of 10 for an engine behind TCP, whatever it is told
+    # behind TCP, requests' default adapter keeps 10, whatever docker-py is told
     if isinstance(adapter, UnixHTTPAdapter):
         socket_url = f"http+unix://{adapter.socket_path}"
         one_pool = EngineAdapter(

@@ -2573,17 +2573,6 @@ class TestJobLookup(NewResourcesTestBase):
         self.assertEqual(self._post("upload").status_code, 201)
         self.mgr.schedule_job.assert_called_once()
 
-    def test_the_requests_of_a_worker_share_one_manager(self):
-        """Each would ask the engine for its version and open its own connections."""
-        with mock.patch("pfcon.base_resources.DockerManager") as made:
-            made.return_value.get_job_info.return_value = _make_job_info(
-                JobStatus.finishedSuccessfully
-            )
-            made.return_value.get_job_logs.return_value = ""
-            self._post("delete")
-            self._post("delete")
-            made.assert_called_once()
-
 
 class TestRefusedToken(NewResourcesTestBase):
     """Tests of the log of a request whose token pfcon refuses."""

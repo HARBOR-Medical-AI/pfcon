@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+import unittest
 from unittest import mock
 from wsgiref.util import setup_testing_defaults
 
@@ -570,10 +571,12 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
         """As a readiness probe needs it to: Kubernetes waits a second for it."""
         inside = threading.Semaphore(0)
         release = threading.Event()
+        ended = []
 
         def held(name):
             inside.release()
             release.wait(10)
+            ended.append(name)
             raise ManagerException(f"no job {name}", status_code=404)
 
         self.mgr.get_job.side_effect = held
@@ -587,15 +590,14 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
             try:
                 for _ in threads:
                     self.assertTrue(inside.acquire(timeout=10))
-                started = time.monotonic()
                 health = client.get(self._url("healthcheck"))
-                waited = time.monotonic() - started
+                answered_while_held = not ended
             finally:
                 release.set()
                 for thread in threads:
                     thread.join(30)
         self.assertEqual(health.status_code, 200)
-        self.assertLess(waited, 5)
+        self.assertTrue(answered_while_held)
 
     def test_a_job_request_takes_one_thread_and_health_none(self):
         """A resource is made on the event loop, and its handler runs in a thread."""
@@ -648,40 +650,6 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         self.assertEqual(self._status(client).status_code, 200)
         self.assertEqual(self.made.call_count, 2)
 
-    def test_requests_that_waited_for_a_failed_try_do_not_try_again(self):
-        """An engine that does not answer would hold them in turn, a minute each."""
-        entered, release = threading.Event(), threading.Event()
-
-        def make():
-            entered.set()
-            release.wait(10)
-            raise RuntimeError("the engine did not answer")
-
-        shared, errors = SharedManager(mock.Mock(side_effect=make)), {}
-
-        def get(name):
-            try:
-                shared.get()
-            except Exception as e:  # noqa: BLE001 - the test looks at every error
-                errors[name] = e
-
-        first = threading.Thread(target=get, args=("first",))
-        first.start()
-        self.assertTrue(entered.wait(10))
-        waiter = threading.Thread(target=get, args=("waiter",))
-        waiter.start()
-        time.sleep(0.3)  # the waiter is at the lock by then
-        release.set()
-        first.join(10)
-        waiter.join(10)
-        self.assertIsInstance(errors["first"], RuntimeError)
-        self.assertEqual(errors["waiter"].status_code, 503)
-        self.assertIn("the engine did not answer", str(errors["waiter"]))
-        shared._make.side_effect = None  # the next request tries again
-        shared._make.return_value = self.mgr
-        self.assertIs(shared.get(), self.mgr)
-        self.assertEqual(shared._make.call_count, 2)
-
     def test_the_end_of_the_worker_closes_it(self):
         """A lifespan runs in gunicorn's ASGI worker, and in a TestClient's with."""
         self._jobs_there(copy=JobStatus.started)
@@ -696,8 +664,75 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         self.made.assert_not_called()
         self.mgr.close.assert_not_called()
 
-    def test_it_keeps_a_connection_for_each_thread(self):
-        """AnyIO runs a worker's handlers in 40 threads by default."""
+    def test_a_request_keeps_its_manager_when_the_worker_closes_it(self):
+        """As when gunicorn's graceful wait ends while a request still runs."""
+        self._jobs_there()
+        find = self.mgr.get_job.side_effect
+
+        def closed_meanwhile(name):
+            self.app.state.compute.close()
+            return find(name)
+
+        self.mgr.get_job.side_effect = closed_meanwhile
+        self.assertEqual(self._post("copy").status_code, 201)
+        self.made.assert_called_once()
+
+
+class TestSharedManager(unittest.TestCase):
+    """The holder of a worker's compute manager, without the application."""
+
+    def test_requests_that_waited_for_a_failed_try_do_not_try_again(self):
+        """An engine that does not answer would hold them in turn, a minute each."""
+        entered, release = threading.Event(), threading.Event()
+        at_lock = threading.Semaphore(0)
+
+        def fail():
+            entered.set()
+            release.wait(10)
+            raise RuntimeError("the engine did not answer")
+
+        class Lock:
+            """The manager's lock, which tells when a request reaches it."""
+
+            def __init__(self, lock):
+                self.lock = lock
+
+            def __enter__(self):
+                at_lock.release()
+                return self.lock.__enter__()
+
+            def __exit__(self, *error):
+                return self.lock.__exit__(*error)
+
+        make = mock.Mock(side_effect=fail)
+        shared, errors = SharedManager(make), {}
+        shared._lock = Lock(shared._lock)
+
+        def get(name):
+            try:
+                shared.get()
+            except Exception as e:  # noqa: BLE001 - the test looks at every error
+                errors[name] = e
+
+        first = threading.Thread(target=get, args=("first",))
+        waiter = threading.Thread(target=get, args=("waiter",))
+        first.start()
+        self.assertTrue(entered.wait(10))  # the first holds the lock, in make
+        waiter.start()
+        self.assertTrue(at_lock.acquire(timeout=10))  # the first's own arrival
+        self.assertTrue(at_lock.acquire(timeout=10))  # the waiter's
+        release.set()
+        first.join(10)
+        waiter.join(10)
+        self.assertIsInstance(errors["first"], RuntimeError)
+        self.assertEqual(errors["waiter"].status_code, 503)
+        self.assertIn("the engine did not answer", str(errors["waiter"]))
+        make.side_effect, make.return_value = None, mock.sentinel.manager
+        self.assertIs(shared.get(), mock.sentinel.manager)  # the next one tries again
+        self.assertEqual(make.call_count, 2)
+
+    def test_max_connections_is_anyios_number_of_threads(self):
+        """AnyIO runs a worker's handlers in 40 threads at most."""
 
         async def threads():
             return anyio.to_thread.current_default_thread_limiter().total_tokens
@@ -733,6 +768,15 @@ class TestBehindTheWsgiAdapter(HttpEdgeTestBase):
         status, content = _wsgi_request(application, "GET", self._url("healthcheck"))
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(content), {"health": "OK"})
+        # gunicorn's --preload imports it before it makes the workers
+        self.made.assert_not_called()
+        self._jobs_there(copy=JobStatus.started)
+        token = self.headers["Authorization"]
+        url = self._url("copyjob", job_id="jid-1")
+        for _ in range(2):
+            status, _ = _wsgi_request(application, "GET", url, HTTP_AUTHORIZATION=token)
+            self.assertEqual(status, 200)
+        self.made.assert_called_once()  # a2wsgi runs no lifespan: the first request
 
     def test_a_form_schedules_its_job(self):
         application = ASGIMiddleware(self.app)

@@ -104,8 +104,8 @@ async def server_error(request: Request, error: Exception) -> Response:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Close the connections of the worker's compute manager when the worker ends."""
-    # The manager is not made here: a2wsgi runs no lifespan. And gunicorn's ASGI
-    # worker stops the server when a lifespan fails to start.
+    # The manager is not made here: a2wsgi runs no lifespan. And gunicorn stops the
+    # whole server when a lifespan fails to start.
     yield
     app.state.compute.close()
 
@@ -140,7 +140,7 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     )
     app.state.config = settings
     app.state.json = json_class
-    # read when the first job request makes the manager: a test may change them first
+    # read when a request first needs the manager: a test may change the settings
     app.state.compute = SharedManager(
         lambda: get_compute_mgr(settings["CONTAINER_ENV"], settings)
     )

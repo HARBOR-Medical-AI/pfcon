@@ -345,9 +345,12 @@ class TestKubernetesManagerResponses(KubernetesManagerTestBase):
         self.assertIsNone(self.mgr.service_networks())
 
     def test_close_empties_the_pools_of_both_clients(self):
-        with mock.patch.object(urllib3.PoolManager, "clear") as clear:
+        with mock.patch.object(urllib3.PoolManager, "clear", autospec=True) as clear:
             self.mgr.close()
-        self.assertEqual(clear.call_count, 2)
+        emptied = {call.args[0] for call in clear.call_args_list}
+        clients = (self.mgr.kube_client, self.mgr.kube_log_client)
+        pools = {api.api_client.rest_client.pool_manager for api in clients}
+        self.assertEqual((emptied, len(pools)), (pools, 2))
 
     def test_a_job_is_not_started_again_by_default(self):
         self.server.route("POST", "/namespaces/default/jobs", 201, None)
@@ -699,7 +702,8 @@ class BusyApiServer(http.server.ThreadingHTTPServer):
 
     An error is a status, or None for a connection that ends without an answer. A
     connection serves one request and closes, as the server says. With ``kept``, it
-    stays open. With ``dropped``, it closes without a word, as an idle one may.
+    stays open. With ``dropped``, it closes after each answer that did not say so. A
+    server does that with an idle connection.
     """
 
     def __init__(self, errors, connections="closed"):

@@ -121,10 +121,7 @@ class JobStepsTestBase(NewResourcesTestBase):
         self.made = mock.Mock(return_value=self.mgr)
         for name in ("DockerManager", "KubernetesManager"):
             self._patch(f"pfcon.base_resources.{name}", self.made)
-        # as the real managers answer: Kubernetes pods share the cluster's network
-        self.mgr.service_networks.side_effect = lambda: (
-            ["its-net"] if self.app.state.config["CONTAINER_ENV"] == "docker" else None
-        )
+        self.mgr.service_networks.return_value = ["its-net"]
 
     def _patch(self, target, *args, **kwargs):
         patcher = mock.patch(target, *args, **kwargs)
@@ -274,12 +271,13 @@ class TestScheduledJobs(JobStepsTestBase):
                         "gid": os.getgid(),
                         "mounts": _mounts(volume, input_dir, "key-jid-1"),
                         "extra_labels": {"job_type": step},
-                        "networks": ["its-net"]
-                        if on_service and VOLUMES[volume] == "docker"
-                        else None,
+                        # the manager's own: none on Kubernetes
+                        "networks": ["its-net"] if on_service else None,
                         "restartable": True,
                     },
                 )
+                # a delete job or an fslink copy reaches no service: no question either
+                self.assertEqual(self.mgr.service_networks.called, on_service)
                 filename, params = WORKER_PARAMS[step]
                 self.assertIn(filename, self.staged)
                 if moves_files:

@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 
 
-#: how many connections a manager keeps: one for each thread of a worker that answers a
-#: request. AnyIO, which runs FastAPI's threads, makes 40 of them
+#: how many connections each client of a manager keeps: one for each thread of a worker
+#: that answers a request. AnyIO, which runs FastAPI's handlers, runs 40 at most
 MAX_CONNECTIONS = 40
 
 
@@ -210,7 +210,7 @@ class AbstractManager(ABC, Generic[J]):
         ...
 
     def service_networks(self) -> list[str] | None:
-        """Return the networks that a job joins to reach pfcon's storage service."""
+        """Return the networks that a job joins to reach Swift or S3, if any."""
         return None
 
     @abstractmethod

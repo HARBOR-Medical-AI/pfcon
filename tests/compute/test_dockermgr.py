@@ -19,7 +19,7 @@ import pytest
 from docker.transport import UnixHTTPAdapter, unixconn
 
 from pfcon.compute.abstractmgr import MAX_CONNECTIONS, ManagerException
-from pfcon.compute.dockermgr import DockerManager, EngineAdapter, shared_client
+from pfcon.compute.dockermgr import DockerManager, EngineAdapter
 
 IMAGE = "localhost/fnndsc/pfconopjob-s3:dev"
 COMMAND = ["python", "-m", "pfcon.copy_worker", "/share/outgoing"]
@@ -278,21 +278,55 @@ def test_the_engine_adapter_keeps_one_pool_for_every_url():
     assert first.pool.maxsize == 40
 
 
-@pytest.mark.parametrize("engine", ["docker_client", "podman_client"])
-def test_threads_share_one_pool_of_connections(engine, request, monkeypatch, caplog):
+@pytest.fixture(params=["docker_client", "podman_client"])
+def engine(request, monkeypatch):
+    """Return a client of the test's engine, Docker or Podman, which pfcon will use."""
+    client = request.getfixturevalue(request.param)
+    adapter = client.api.get_adapter(client.api.base_url)
+    if not isinstance(adapter, UnixHTTPAdapter):
+        pytest.skip("the engine is not behind a socket")
+    # what get_compute_mgr's DockerManager reads, as in pfcon's container
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{adapter.socket_path}")
+    return client
+
+
+@pytest.fixture
+def make_jobs(engine):
+    """Return what makes jobs that never ran on the engine. They go after the test."""
+    jobs, suffix = [], uuid.uuid4().hex[:8]
+
+    def make(count):
+        try:
+            engine.images.get("alpine")
+        except docker.errors.ImageNotFound:
+            engine.images.pull("alpine")
+        for _ in range(count):
+            name = f"pfcon-test-pool-{suffix}-{len(jobs)}"
+            labels = {"org.chrisproject.pfcon_dev": "job"}
+            jobs.append(
+                engine.containers.create("alpine", ["true"], name=name, labels=labels)
+            )
+        return jobs
+
+    yield make
+    for job in jobs:
+        job.remove(force=True)
+
+
+def lookup(mgr, name):
+    """Ask what a status request asks: the job, its info and its log."""
+    job = mgr.get_job(name)
+    mgr.get_job_info(job)
+    mgr.get_job_logs(job, 10)
+
+
+def test_threads_share_one_pool_of_connections(make_jobs, monkeypatch, caplog):
     """40 threads look up 30 jobs over one manager, as the threads of a worker do.
 
     They open 40 connections at most, and never one more than the pool holds.
     """
-    engine_client = request.getfixturevalue(engine)
-    adapter = engine_client.api.get_adapter(engine_client.api.base_url)
-    if not isinstance(adapter, UnixHTTPAdapter):
-        pytest.skip("the engine is not behind a socket")
-    environment = {"DOCKER_HOST": f"unix://{adapter.socket_path}"}
-    mgr = DockerManager(CONFIG, docker_client=shared_client(environment))
-    labels = {"org.chrisproject.pfcon_dev": "job"}
-    suffix = uuid.uuid4().hex[:8]
-    jobs = []
+    jobs = make_jobs(30)
+    mgr = DockerManager(CONFIG)
     connections = itertools.count()
     connect = unixconn.UnixHTTPConnection.connect
 
@@ -300,35 +334,38 @@ def test_threads_share_one_pool_of_connections(engine, request, monkeypatch, cap
         next(connections)
         connect(self)
 
-    def lookup(i):
-        job = mgr.get_job(jobs[i % len(jobs)].name)
-        mgr.get_job_info(job)
-        mgr.get_job_logs(job, 10)
-
     caplog.set_level(logging.WARNING, logger="urllib3.connectionpool")
     try:
-        try:
-            engine_client.images.get("alpine")
-        except docker.errors.ImageNotFound:
-            engine_client.images.pull("alpine")
-        for i in range(30):
-            name = f"pfcon-test-pool-{suffix}-{i}"
-            jobs.append(
-                engine_client.containers.create(
-                    "alpine", ["true"], name=name, labels=labels
-                )
-            )
         with monkeypatch.context() as patched:
             patched.setattr(unixconn.UnixHTTPConnection, "connect", counted)
             with ThreadPoolExecutor(MAX_CONNECTIONS) as pool:
-                list(pool.map(lookup, range(400)))
+                list(pool.map(lambda i: lookup(mgr, jobs[i % 30].name), range(400)))
     finally:
         mgr.close()
-        for job in jobs:
-            job.remove(force=True)
 
     assert 0 < next(connections) <= MAX_CONNECTIONS
     assert "pool is full" not in caplog.text
+
+
+def test_a_status_lookup_sends_three_requests(make_jobs, monkeypatch):
+    """A new client would first ask the engine for its version: a fourth request."""
+    (job,) = make_jobs(1)
+    mgr = DockerManager(CONFIG)
+    sent = []
+    request = unixconn.UnixHTTPConnection.request
+
+    def counted(self, method, url, *args, **kwargs):
+        sent.append(f"{method} {url.partition('?')[0]}")
+        return request(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(unixconn.UnixHTTPConnection, "request", counted)
+    try:
+        for _ in range(2):
+            sent.clear()
+            lookup(mgr, job.name)
+            assert len(sent) == 3, sent
+    finally:
+        mgr.close()
 
 
 def test_job_resolves_a_service_of_its_second_network_from_its_start(docker_client):
