@@ -22,8 +22,9 @@ just code-setup   # once: each push then runs CI's checks first
 just
 ```
 
-pfcon's API is now at http://localhost:30006/api/v1/, and `just` follows its logs. The
-development server describes the API at http://localhost:30006/docs. In another terminal:
+pfcon's API is now at http://localhost:30006/api/v1/, and `just` follows its logs. In
+development mode, as here, pfcon describes its API at http://localhost:30006/docs. In another
+terminal:
 
 ```shell
 curl http://localhost:30006/api/v1/health/
@@ -298,16 +299,21 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 - **A request that waits runs in a thread.** pfcon's calls to Docker, Kubernetes and the
   storeBase block. So each request runs in a thread, up to 40 of them in each worker: four
   workers answer 160 requests at once.
-- **`GUNICORN_CMD_ARGS` sets gunicorn's options,** such as `--workers=2`. The image sets it to
-  `--no-control-socket`, and a value of your own replaces that: keep the option in it.
-- **No request has a time limit.** With this worker, `--timeout` ends a worker whose event
-  loop is stuck, not a request that takes long.
+- **`GUNICORN_CMD_ARGS` adds gunicorn's options,** such as `--log-level=debug`. An option of
+  the command wins over it: to change `--workers`, change the command. The image sets the
+  variable to `--no-control-socket`, and a value of your own replaces that: keep the option
+  in it.
+- **A request that takes long has no time limit.** With this worker, `--timeout` ends a
+  worker whose event loop is stuck. It also ends a wait of that length, 30 s by default, for
+  more of a request's body.
 - **A command that names `pfcon.wsgi:application` still works,** as _CUBE_'s does:
   `gunicorn ... pfcon.wsgi:application`. gunicorn's sync workers then serve the same
   application, one request at a time in each worker, with `--timeout` as that request's
-  limit. Prefer `--worker-class asgi` with `pfcon.asgi:application`.
-- **The development server describes the API** at `/docs` and `/openapi.json`. Production
-  serves neither.
+  limit. Its adapter reads a body by its `Content-Length`: it takes none that is sent in
+  chunks. Prefer `--worker-class asgi` with `pfcon.asgi:application`.
+- **In development mode, pfcon describes its API** at `/docs` and `/openapi.json`: that is
+  any `APPLICATION_MODE` but `production`, which serves neither.
+- **pfcon logs an error that it did not expect,** with its traceback, and answers a 500.
 
 ### How storage works
 
