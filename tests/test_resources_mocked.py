@@ -155,7 +155,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             # First get_job call: idempotency check finds no existing job
             mgr.get_job.side_effect = [
@@ -201,7 +201,7 @@ class TestCopyJobList(NewResourcesTestBase):
         }
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch(f"pfcon.base_resources.{compute_mgr_class}") as MockMgr:
+        with mock.patch(f"pfcon.compute.managers.{compute_mgr_class}") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 ManagerException("not found", status_code=404),
@@ -242,7 +242,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             # Existing copy container found and running
             mgr.get_job.return_value = "existing_copy"
@@ -275,7 +275,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
             mgr.get_job.side_effect = [mock_failed]
@@ -307,7 +307,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
             mgr.get_job.side_effect = [mock_undef]
@@ -331,7 +331,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "existing_copy"
             mgr.get_job_info.return_value = _make_job_info(
@@ -383,7 +383,7 @@ class TestCopyJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.copyjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 ManagerException("not found", status_code=404),
@@ -411,7 +411,7 @@ class TestCopyJob(NewResourcesTestBase):
         job_id = "copy-get-1"
         url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "mock_copy_job"
             mgr.get_job_info.return_value = _make_job_info(
@@ -433,7 +433,7 @@ class TestCopyJob(NewResourcesTestBase):
         url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
@@ -447,7 +447,7 @@ class TestCopyJob(NewResourcesTestBase):
         job_id = "copy-del-2"
         url = self.app.url_path_for("api.copyjob", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = ManagerException("not found", status_code=404)
 
@@ -497,7 +497,7 @@ class TestPluginJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 ManagerException("not found", status_code=404),  # idempotency
@@ -560,7 +560,7 @@ class TestPluginJobList(NewResourcesTestBase):
                 url = self.app.url_path_for("api.pluginjoblist")
 
                 self._new_manager()
-                with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+                with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                     mgr = MockMgr.return_value
                     mgr.service_networks.return_value = ["pfcon_remote"]
                     mgr.get_job.side_effect = [
@@ -603,7 +603,7 @@ class TestPluginJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "existing_plugin"
             mgr.get_job_info.return_value = _make_job_info(
@@ -648,7 +648,7 @@ class TestPluginJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
             mgr.get_job.side_effect = [mock_failed, "mock_copy_job"]
@@ -694,7 +694,7 @@ class TestPluginJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
             mgr.get_job.side_effect = [mock_undef, "mock_copy_job"]
@@ -743,7 +743,7 @@ class TestPluginJobList(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 ManagerException("not found", status_code=404),  # idempotency
@@ -766,7 +766,7 @@ class TestPluginJob(NewResourcesTestBase):
         job_id = "plugin-get-1"
         url = self.app.url_path_for("api.pluginjob", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "mock_job"
             mgr.get_job_info.return_value = _make_job_info(
@@ -788,7 +788,7 @@ class TestPluginJob(NewResourcesTestBase):
         url = self.app.url_path_for("api.pluginjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
@@ -874,7 +874,7 @@ class TestPluginJobFile(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjobfile", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
 
             response = self.client.get(
@@ -926,7 +926,7 @@ class TestUploadJobList(NewResourcesTestBase):
 
             upload_info = _make_job_info(JobStatus.notStarted)
 
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = [
                     "mock_plugin_job",  # plugin guard
@@ -981,7 +981,7 @@ class TestUploadJobList(NewResourcesTestBase):
                 "job_output_path": "foo/output",
             }
 
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = [
                     "mock_plugin_job",  # plugin guard
@@ -1028,7 +1028,7 @@ class TestUploadJobList(NewResourcesTestBase):
             failed_info = _make_job_info(JobStatus.finishedWithError)
             new_info = _make_job_info(JobStatus.notStarted)
 
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mock_failed = mock.MagicMock()
                 mgr.get_job.side_effect = [
@@ -1058,7 +1058,7 @@ class TestUploadJob(NewResourcesTestBase):
         job_id = "upload-get-1"
         url = self.app.url_path_for("api.uploadjob", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "mock_upload"
             mgr.get_job_info.return_value = _make_job_info(
@@ -1079,7 +1079,7 @@ class TestUploadJob(NewResourcesTestBase):
         url = self.app.url_path_for("api.uploadjob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
@@ -1107,7 +1107,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         del_info = _make_job_info(JobStatus.notStarted)
 
         not_found = ManagerException("not found", status_code=404)
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 not_found,  # copy guard
@@ -1163,7 +1163,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         data = {"jid": job_id}
 
         not_found = ManagerException("not found", status_code=404)
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.side_effect = [
                 not_found,  # copy guard
@@ -1196,7 +1196,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         new_info = _make_job_info(JobStatus.notStarted)
 
         not_found = ManagerException("not found", status_code=404)
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_failed = mock.MagicMock()
             mgr.get_job.side_effect = [
@@ -1228,7 +1228,7 @@ class TestDeleteJobList(NewResourcesTestBase):
         new_info = _make_job_info(JobStatus.notStarted)
 
         not_found = ManagerException("not found", status_code=404)
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mock_undef = mock.MagicMock()
             mgr.get_job.side_effect = [
@@ -1256,7 +1256,7 @@ class TestDeleteJobList(NewResourcesTestBase):
 
         data = {"jid": job_id}
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "existing_delete"
             mgr.get_job_info.return_value = _make_job_info(
@@ -1276,7 +1276,7 @@ class TestDeleteJob(NewResourcesTestBase):
         job_id = "del-get-1"
         url = self.app.url_path_for("api.deletejob", job_id=job_id)
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = "mock_del"
             mgr.get_job_info.return_value = _make_job_info(
@@ -1297,7 +1297,7 @@ class TestDeleteJob(NewResourcesTestBase):
         url = self.app.url_path_for("api.deletejob", job_id=job_id)
 
         mock_job = mock.MagicMock()
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr.get_job.return_value = mock_job
 
@@ -1335,7 +1335,7 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.pluginjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
             response = self.client.post(url, data=data, headers=self.headers)
@@ -1439,7 +1439,7 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
 
             url = self.app.url_path_for("api.pluginjoblist")
 
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = ManagerException("not found", status_code=404)
                 mgr.schedule_job.return_value = "mock_plugin"
@@ -1468,7 +1468,7 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
             data = dict(self._plugin_data, jid="bad-zipfile")
             files = {"data_file": ("data.zip", io.BytesIO(b"not a zip file"))}
             url = self.app.url_path_for("api.pluginjoblist")
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = ManagerException("not found", status_code=404)
                 response = self.client.post(
@@ -1496,7 +1496,7 @@ class TestPluginJobCopyGuard(NewResourcesTestBase):
             data = dict(self._plugin_data, jid="dotdot-link")
             files = {"data_file": ("data.zip", zip_buf)}
             url = self.app.url_path_for("api.pluginjoblist")
-            with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+            with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
                 mgr = MockMgr.return_value
                 mgr.get_job.side_effect = ManagerException("not found", status_code=404)
                 response = self.client.post(
@@ -1538,7 +1538,7 @@ class TestUploadJobPluginGuard(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.uploadjoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
             response = self.client.post(url, data=data, headers=self.headers)
@@ -1616,7 +1616,7 @@ class TestDeleteJobSiblingGuard(NewResourcesTestBase):
 
         url = self.app.url_path_for("api.deletejoblist")
 
-        with mock.patch("pfcon.base_resources.DockerManager") as MockMgr:
+        with mock.patch("pfcon.compute.managers.DockerManager") as MockMgr:
             mgr = MockMgr.return_value
             mgr_setup(mgr)
             response = self.client.post(url, data=data, headers=self.headers)
@@ -2432,7 +2432,7 @@ class TestJobLookup(NewResourcesTestBase):
         super().setUp()
         self._use_storage_service("swift")
         os.makedirs(os.path.join(self.tmpdir, "key-jid-1"))
-        patcher = mock.patch("pfcon.base_resources.DockerManager")
+        patcher = mock.patch("pfcon.compute.managers.DockerManager")
         self.mgr = patcher.start().return_value
         self.addCleanup(patcher.stop)
 

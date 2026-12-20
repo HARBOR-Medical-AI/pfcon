@@ -120,7 +120,7 @@ class JobStepsTestBase(NewResourcesTestBase):
         # the class of both managers: the app makes its one manager with it
         self.made = mock.Mock(return_value=self.mgr)
         for name in ("DockerManager", "KubernetesManager"):
-            self._patch(f"pfcon.base_resources.{name}", self.made)
+            self._patch(f"pfcon.compute.managers.{name}", self.made)
         self.mgr.service_networks.return_value = ["its-net"]
 
     def _patch(self, target, *args, **kwargs):

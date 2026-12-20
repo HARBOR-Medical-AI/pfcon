@@ -25,7 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pfcon.app import create_app
-from pfcon.base_resources import get_compute_mgr
+from pfcon.compute.managers import get_compute_mgr
 from pfcon.compute.abstractmgr import ManagerException
 
 from plugin_limits import TINY_PLUGIN

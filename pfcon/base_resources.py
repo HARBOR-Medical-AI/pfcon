@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from enum import StrEnum
@@ -33,9 +32,7 @@ from .compute.abstractmgr import (
     TimeStamp,
 )
 from .compute.container_user import ContainerUser
-from .compute.dockermgr import DockerManager
-from .compute.kubernetesmgr import KubernetesManager
-from .compute.swarmmgr import SwarmManager
+from .compute.managers import SharedManager
 
 
 logger = logging.getLogger(__name__)
@@ -50,49 +47,6 @@ async def _settings(request: Request) -> Mapping[str, Any]:
 
 #: pfcon's settings, as FastAPI hands them to a resource
 Settings = Annotated[Mapping[str, Any], Depends(_settings)]
-
-
-class SharedManager:
-    """The one compute manager of a worker, which all its requests share.
-
-    The first request that needs it makes it, so in the worker's own process. With
-    ``--preload``, gunicorn imports the application before it makes the workers.
-    """
-
-    def __init__(self, make: Callable[[], AbstractManager[Any]]) -> None:
-        self._make = make
-        self._lock = threading.Lock()
-        self._manager: AbstractManager[Any] | None = None
-        self._failures = 0
-        self._error = ""
-
-    def get(self) -> AbstractManager[Any]:
-        """Return the manager, made at its first use.
-
-        A request that waited while another one failed to make it gets a 503. The next
-        request tries again.
-        """
-        failures = self._failures
-        # one manager, even when the worker's first requests come at once
-        with self._lock:
-            if self._manager is None:
-                if self._failures != failures:
-                    # an engine that does not answer would hold each waiter in turn
-                    raise ManagerException(self._error, status_code=503)
-                try:
-                    self._manager = self._make()
-                except Exception as e:
-                    self._failures += 1
-                    self._error = f"The compute environment could not be reached: {e}"
-                    raise
-            return self._manager
-
-    def close(self) -> None:
-        """Close the connections of the manager, if it was made."""
-        with self._lock:
-            if self._manager is not None:
-                self._manager.close()
-                self._manager = None
 
 
 async def _compute(request: Request) -> SharedManager:
@@ -203,28 +157,22 @@ class Resource:
         parameters = [this.replace(default=Depends(cls._maker()), kind=keyword)]
         parameters += [parameter.replace(kind=keyword) for parameter in others]
 
-        @functools.wraps(handler)
-        def endpoint(**arguments: Any) -> Any:
+        async def awaited(**arguments: Any) -> Any:
+            return await handler(**arguments)
+
+        def called(**arguments: Any) -> Any:
             return handler(**arguments)
 
+        # FastAPI awaits an async method on the event loop, and runs a plain one in a
+        # thread. The endpoint is of the same kind as the method.
+        endpoint = functools.wraps(handler)(
+            awaited if inspect.iscoroutinefunction(handler) else called
+        )
         # what FastAPI reads: `self` is the resource that it makes for the request
         endpoint.__signature__ = signature.replace(  # type: ignore[attr-defined]
             parameters=parameters
         )
         return endpoint
-
-
-def get_compute_mgr(
-    container_env: str, config: Mapping[str, Any]
-) -> AbstractManager[Any]:
-    if container_env in ("docker", "podman"):
-        return DockerManager(config)
-    elif container_env == "swarm":
-        return SwarmManager(config)
-    elif container_env in ("kubernetes", "openshift"):
-        return KubernetesManager(config)
-    # Config refuses any other CONTAINER_ENV at startup
-    raise ValueError(f"Unsupported CONTAINER_ENV {container_env!r}")
 
 
 class JobStep(StrEnum):

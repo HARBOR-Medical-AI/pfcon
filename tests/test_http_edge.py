@@ -13,6 +13,7 @@ releases change now and then. A client can meet every rule tested here:
 
 import functools
 import importlib
+import inspect
 import io
 import json
 import logging
@@ -30,8 +31,8 @@ from a2wsgi import ASGIMiddleware
 from fastapi.testclient import TestClient
 
 from pfcon.app import CREDENTIALS_SIZE, create_app
-from pfcon.base_resources import SharedManager
 from pfcon.compute.abstractmgr import MAX_CONNECTIONS, JobStatus, ManagerException
+from pfcon.resources import CopyJob, HealthCheck
 
 from test_job_steps import MISSING, PLUGIN, JobStepsTestBase
 
@@ -599,6 +600,18 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
         self.assertEqual(health.status_code, 200)
         self.assertTrue(answered_while_held)
 
+    def test_an_async_handler_has_an_async_endpoint(self):
+        """FastAPI would else have to look behind functools.wraps to await it."""
+        endpoints = {
+            HealthCheck: HealthCheck._endpoint(HealthCheck.get),
+            CopyJob: CopyJob._endpoint(CopyJob.get),
+        }
+        kinds = {
+            resource: inspect.iscoroutinefunction(endpoint)
+            for resource, endpoint in endpoints.items()
+        }
+        self.assertEqual(kinds, {HealthCheck: True, CopyJob: False})
+
     def test_a_job_request_takes_one_thread_and_health_none(self):
         """A resource is made on the event loop, and its handler runs in a thread."""
         self._jobs_there(copy=JobStatus.started)
@@ -645,8 +658,11 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         self._jobs_there(copy=JobStatus.started)
         self.made.side_effect = [RuntimeError("no engine"), self.mgr]
         client = TestClient(self.app, raise_server_exceptions=False)
-        with self.assertLogs("pfcon", "ERROR"):
-            self.assertEqual(self._status(client).status_code, 500)
+        with self.assertLogs("pfcon", "ERROR") as logs:
+            self.assertEqual(self._status(client).status_code, 503)
+        # the traceback once, for the one who tried: the waiters only get its message
+        (record,) = logs.records
+        self.assertIsInstance(record.exc_info[1], RuntimeError)
         self.assertEqual(self._status(client).status_code, 200)
         self.assertEqual(self.made.call_count, 2)
 
@@ -678,58 +694,8 @@ class TestTheWorkersManager(HttpEdgeTestBase):
         self.made.assert_called_once()
 
 
-class TestSharedManager(unittest.TestCase):
-    """The holder of a worker's compute manager, without the application."""
-
-    def test_requests_that_waited_for_a_failed_try_do_not_try_again(self):
-        """An engine that does not answer would hold them in turn, a minute each."""
-        entered, release = threading.Event(), threading.Event()
-        at_lock = threading.Semaphore(0)
-
-        def fail():
-            entered.set()
-            release.wait(10)
-            raise RuntimeError("the engine did not answer")
-
-        class Lock:
-            """The manager's lock, which tells when a request reaches it."""
-
-            def __init__(self, lock):
-                self.lock = lock
-
-            def __enter__(self):
-                at_lock.release()
-                return self.lock.__enter__()
-
-            def __exit__(self, *error):
-                return self.lock.__exit__(*error)
-
-        make = mock.Mock(side_effect=fail)
-        shared, errors = SharedManager(make), {}
-        shared._lock = Lock(shared._lock)
-
-        def get(name):
-            try:
-                shared.get()
-            except Exception as e:  # noqa: BLE001 - the test looks at every error
-                errors[name] = e
-
-        first = threading.Thread(target=get, args=("first",))
-        waiter = threading.Thread(target=get, args=("waiter",))
-        first.start()
-        self.assertTrue(entered.wait(10))  # the first holds the lock, in make
-        waiter.start()
-        self.assertTrue(at_lock.acquire(timeout=10))  # the first's own arrival
-        self.assertTrue(at_lock.acquire(timeout=10))  # the waiter's
-        release.set()
-        first.join(10)
-        waiter.join(10)
-        self.assertIsInstance(errors["first"], RuntimeError)
-        self.assertEqual(errors["waiter"].status_code, 503)
-        self.assertIn("the engine did not answer", str(errors["waiter"]))
-        make.side_effect, make.return_value = None, mock.sentinel.manager
-        self.assertIs(shared.get(), mock.sentinel.manager)  # the next one tries again
-        self.assertEqual(make.call_count, 2)
+class TestThreadsOfAWorker(unittest.TestCase):
+    """What AnyIO, which runs FastAPI's threads, decides for pfcon."""
 
     def test_max_connections_is_anyios_number_of_threads(self):
         """AnyIO runs a worker's handlers in 40 threads at most."""

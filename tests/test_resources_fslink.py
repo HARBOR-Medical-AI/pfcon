@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
-from pfcon.base_resources import get_compute_mgr
+from pfcon.compute.managers import get_compute_mgr
 from pfcon.storage.fslink_storage import FSLinkStorage
 from pfcon.worker import TERMINATED
 
