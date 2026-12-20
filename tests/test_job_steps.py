@@ -760,6 +760,17 @@ class TestFailedStatusRequest(JobStepsTestBase):
             )
         self.assertEqual(len(logs.output), 1)
 
+    def test_a_body_that_cannot_be_read_does_not_hide_the_error(self):
+        """Only a POST names its job in a form, so pfcon reads no other form."""
+        logging.disable(logging.NOTSET)
+        self.mgr.get_job.side_effect = ManagerException("why", 503)
+        url = self._url("copyjob", job_id="jid-1")
+        headers = {**self.headers, "Content-Type": "multipart/form-data"}
+        with self.assertLogs("pfcon", "WARNING") as logs:
+            response = self.client.get(url, headers=headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(len(logs.output), 1)
+
     def test_a_head_request_for_a_missing_job_is_not_logged(self):
         """Like a GET: clients often ask for a job that is not there."""
         logging.disable(logging.NOTSET)
