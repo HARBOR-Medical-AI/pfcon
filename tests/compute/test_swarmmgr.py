@@ -47,3 +47,8 @@ def test_job_logs_are_text(client):
 
     assert SwarmManager({}).get_job_logs(service, 100) == "one\ntwo �\n"
     service.logs.assert_called_once_with(stdout=True, stderr=True, tail="100")
+
+
+def test_close_closes_its_client(client):
+    SwarmManager({}).close()
+    client.close.assert_called_once_with()

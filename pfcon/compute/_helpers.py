@@ -47,13 +47,12 @@ def get_volume_from_pfcon(
     return mountpoint
 
 
-def get_pfcon_networks(pfcon_selector: str) -> list[str]:
+def get_pfcon_networks(d: DockerClient, pfcon_selector: str) -> list[str]:
     """Get the names of the networks of the running pfcon container.
 
     Copy and upload containers join them to reach services only accessible within
     pfcon's Docker network (e.g. swift_service for Swift storage).
     """
-    d = docker.from_env()
     pfcon_containers = d.containers.list(filters={"label": pfcon_selector})
     if not pfcon_containers:
         logger.warning(

@@ -10,17 +10,16 @@ import json
 import logging
 import os
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from enum import StrEnum
-from functools import cached_property
 from typing import Annotated, Any, ClassVar, NoReturn, override
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel
 
-from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
     AbstractManager,
     Image,
@@ -50,6 +49,44 @@ async def _settings(request: Request) -> Mapping[str, Any]:
 
 #: pfcon's settings, as FastAPI hands them to a resource
 Settings = Annotated[Mapping[str, Any], Depends(_settings)]
+
+
+class SharedManager:
+    """The one compute manager of a worker, which all its requests share.
+
+    The first request that needs it makes it, so in the worker's own process. With
+    ``--preload``, gunicorn imports the application before it makes the workers.
+    """
+
+    def __init__(self, make: Callable[[], AbstractManager[Any]]) -> None:
+        self._make = make
+        self._lock = threading.Lock()
+        self._manager: AbstractManager[Any] | None = None
+
+    def get(self) -> AbstractManager[Any]:
+        """Return the manager. One that could not be made is tried again."""
+        # one manager, even when the worker's first requests come at once
+        with self._lock:
+            if self._manager is None:
+                self._manager = self._make()
+            return self._manager
+
+    def close(self) -> None:
+        """Close the connections of the manager, if it was made."""
+        with self._lock:
+            if self._manager is not None:
+                self._manager.close()
+                self._manager = None
+
+
+async def _compute(request: Request) -> SharedManager:
+    """Return the worker's compute manager, which ``create_app`` keeps too."""
+    compute: SharedManager = request.app.state.compute
+    return compute
+
+
+#: the worker's compute manager, as FastAPI hands it to a resource
+Compute = Annotated[SharedManager, Depends(_compute)]
 
 
 def abort(status_code: int, message: str | None = None) -> NoReturn:
@@ -276,16 +313,18 @@ class JobResource(StorageResource):
 
     step: ClassVar[JobStep]
 
-    def __init__(self, config: Settings) -> None:
+    def __init__(self, config: Settings, compute: Compute) -> None:
         super().__init__(config)
+
+        self._compute = compute
 
         self.container_env: str = config["CONTAINER_ENV"]
         self.job_logs_tail: int = config["JOB_LOGS_TAIL"]
 
-    @cached_property
+    @property
     def compute_mgr(self) -> AbstractManager[Any]:
-        """The manager of the compute environment, made at its first use."""
-        return get_compute_mgr(self.container_env, self.config)
+        """The worker's manager of the compute environment, made at its first use."""
+        return self._compute.get()
 
     def _find_job(self, job_name: JobName) -> Any | None:
         """Return a job of the cluster, or None when the cluster does not have it.
@@ -318,8 +357,8 @@ class BaseJobList(JobResource):
     #: whether a job can start again from its beginning at any time
     restartable: ClassVar[bool] = False
 
-    def __init__(self, config: Settings) -> None:
-        super().__init__(config)
+    def __init__(self, config: Settings, compute: Compute) -> None:
+        super().__init__(config, compute)
 
         self.compute_volume_type: str = config["COMPUTE_VOLUME_TYPE"]
         self.user = ContainerUser.parse(config.get("CONTAINER_USER"))
@@ -445,8 +484,8 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
     #: whether the worker moves files between the storage and the job's folder
     moves_files: ClassVar[bool] = True
 
-    def __init__(self, config: Settings) -> None:
-        super().__init__(config)
+    def __init__(self, config: Settings, compute: Compute) -> None:
+        super().__init__(config, compute)
 
         # an op job runs as pfcon itself, the owner of the job's folder
         self.user = ContainerUser(os.getuid(), os.getgid())
@@ -499,7 +538,7 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
         # the modes that need an upload job are Swift and S3: the worker calls a service
         if self.moves_files and self.requires_upload_job:
             env = self._storage_service_env()
-            networks = self._storage_service_networks()
+            networks = self.compute_mgr.service_networks()
         return self._schedule_job(
             job_id,
             image,
@@ -538,13 +577,6 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
             f"S3_REGION_NAME={s3_params['region_name']}",
             f"S3_BUCKET_NAME={s3_bucket}",
         ]
-
-    def _storage_service_networks(self) -> list[str] | None:
-        """Return pfcon's networks, on which a worker reaches Swift or S3."""
-        # on Docker and Podman only: a Kubernetes pod shares the cluster's network
-        if self.container_env == "docker":
-            return get_pfcon_networks(self.config["PFCON_SELECTOR"])
-        return None
 
     def _op_job_resources(self) -> ResourcesDict:
         """Return the resources of a copy, upload or delete job: pfcon's settings."""

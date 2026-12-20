@@ -117,12 +117,17 @@ class JobStepsTestBase(NewResourcesTestBase):
         self.key_dir = os.path.join(self.tmpdir, "key-jid-1")
         self.mgr = mock.MagicMock()
         self._jobs_there()
+        # the class of both managers: the app makes its one manager with it
+        self.made = mock.Mock(return_value=self.mgr)
         for name in ("DockerManager", "KubernetesManager"):
-            self._patch(f"pfcon.base_resources.{name}", return_value=self.mgr)
-        self._patch("pfcon.base_resources.get_pfcon_networks", return_value=["its-net"])
+            self._patch(f"pfcon.base_resources.{name}", self.made)
+        # as the real managers answer: Kubernetes pods share the cluster's network
+        self.mgr.service_networks.side_effect = lambda: (
+            ["its-net"] if self.app.state.config["CONTAINER_ENV"] == "docker" else None
+        )
 
-    def _patch(self, target, **kwargs):
-        patcher = mock.patch(target, **kwargs)
+    def _patch(self, target, *args, **kwargs):
+        patcher = mock.patch(target, *args, **kwargs)
         patcher.start()
         self.addCleanup(patcher.stop)
 

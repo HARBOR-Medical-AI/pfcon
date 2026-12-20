@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from enum import Enum
 
 
+#: how many connections a manager keeps: one for each thread of a worker that answers a
+#: request. AnyIO, which runs FastAPI's threads, makes 40 of them
+MAX_CONNECTIONS = 40
+
+
 class ManagerException(Exception):
     """An error of the compute environment, with the HTTP status that pfcon answers."""
 
@@ -117,6 +122,9 @@ class AbstractManager(ABC, Generic[J]):
 
     The service keeps what it knows of the plugin instances it scheduled before.
 
+    The requests of a worker share one manager, in up to 40 threads at once. So a
+    manager holds nothing of a request: only its ``__init__`` sets its attributes.
+
     ``LABEL_KEYS`` maps the name of a semantic label, as pfcon's resources emit it, to
     the label key of this backend. Each subclass sets the key format of its engine:
     reverse-DNS for Docker, prefix/name for Kubernetes.
@@ -199,4 +207,13 @@ class AbstractManager(ABC, Generic[J]):
         :raises ManagerException: with a 409 when its containers still run after some
                                   seconds, or when a new job has taken its name.
         """
+        ...
+
+    def service_networks(self) -> list[str] | None:
+        """Return the networks that a job joins to reach pfcon's storage service."""
+        return None
+
+    @abstractmethod
+    def close(self) -> None:
+        """Close the connections to the service."""
         ...
