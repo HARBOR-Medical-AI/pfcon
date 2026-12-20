@@ -634,11 +634,12 @@ def localize_path_args(
 
     https://github.com/FNNDSC/CHRIS_docs/blob/7ac85e9ae1070947e6e2cda62747b427028229b0/SPEC.adoc#path-arguments
     """
-    if len(args) == 0:
-        return args
-
-    if args[0] in path_flags:
-        return [args[0], input_dir] + localize_path_args(
-            args[2:], path_flags, input_dir
-        )
-    return args[0:1] + localize_path_args(args[1:], path_flags, input_dir)
+    flags = frozenset(path_flags)
+    localized = []
+    remaining = iter(args)
+    for arg in remaining:
+        localized.append(arg)
+        if arg in flags:
+            next(remaining, None)  # its value, even one that looks like a flag
+            localized.append(input_dir)
+    return localized

@@ -321,6 +321,16 @@ class TestScheduledJobs(JobStepsTestBase):
                         },
                     )
 
+    def test_a_plugin_job_of_thousands_of_arguments(self):
+        """The form is URL-encoded with fslink, and multipart with zipfile."""
+        flags = [f"--flag{i}" for i in range(4998)]
+        expected = "python3 app --dir /share/incoming".split()
+        expected += [*flags, "/share/incoming", "/share/outgoing"]
+        for storage in ("fslink", "zipfile"):
+            with self.subTest(storage), self._mode(storage):
+                job = self._scheduled("plugin", args=["--dir", "/a/path", *flags])
+                self.assertEqual(job["cmd"], expected)
+
     def test_a_plugin_may_write_its_staged_output(self):
         """It runs as CONTAINER_USER, and pfcon made the folder."""
         for storage in ("swift", "s3"):
