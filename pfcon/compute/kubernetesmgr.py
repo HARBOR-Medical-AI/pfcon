@@ -502,13 +502,6 @@ class KubernetesManager(AbstractManager[V1Job]):
         message: str = json.loads(body)["message"]
         return message
 
-    def get_pod_status(self, name: str) -> V1Pod:
-        """Get a pod's status."""
-        status: V1Pod = self.kube_client.read_namespaced_pod_status(
-            name=name, namespace=self.job_namespace
-        )
-        return status
-
 
 def _uid_of(job: V1Job) -> str | None:
     """Return what tells a job from another one of its name."""

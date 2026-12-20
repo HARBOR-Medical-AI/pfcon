@@ -61,15 +61,3 @@ def get_pfcon_networks(d: DockerClient, pfcon_selector: str) -> list[str]:
         )
         return []
     return list(pfcon_containers[0].attrs["NetworkSettings"]["Networks"])
-
-
-def get_image_from_pfcon(pfcon_selector: str) -> str:
-    """Return the image of the running pfcon container, found by its label selector."""
-    d = docker.from_env()
-    containers = d.containers.list(filters={"label": pfcon_selector})
-    if not containers:
-        raise ValueError(f"No container found with label {pfcon_selector}")
-
-    container = containers[0]
-    image: str = container.attrs["Config"]["Image"]
-    return image
