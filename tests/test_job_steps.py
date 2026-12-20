@@ -329,8 +329,7 @@ class TestScheduledJobs(JobStepsTestBase):
         for storage in ("fslink", "zipfile"):
             with self.subTest(storage), self._mode(storage):
                 job = self._scheduled("plugin", args=["--dir", "/a/path", *flags])
-                # assertEqual would take minutes to show how such lists differ
-                self.assertTrue(job["cmd"] == expected)
+                self.assertEqual(job["cmd"], expected)
 
     def test_a_plugin_may_write_its_staged_output(self):
         """It runs as CONTAINER_USER, and pfcon made the folder."""
