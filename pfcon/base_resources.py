@@ -41,7 +41,8 @@ from .compute.swarmmgr import SwarmManager
 logger = logging.getLogger(__name__)
 
 
-def _settings(request: Request) -> Mapping[str, Any]:
+# not a plain def, which FastAPI would run in a thread of its own
+async def _settings(request: Request) -> Mapping[str, Any]:
     """Return pfcon's settings, which ``create_app`` keeps on the application."""
     settings: Mapping[str, Any] = request.app.state.config
     return settings
@@ -51,7 +52,7 @@ def _settings(request: Request) -> Mapping[str, Any]:
 Settings = Annotated[Mapping[str, Any], Depends(_settings)]
 
 
-def abort(status_code: int, message: Any = None) -> NoReturn:
+def abort(status_code: int, message: str | None = None) -> NoReturn:
     """End the request with an error, which pfcon answers as a JSON message."""
     raise HTTPException(status_code, detail=message)
 
@@ -84,6 +85,16 @@ def answer(
     return json_class(content, status_code, headers)
 
 
+class Message(BaseModel):
+    """The JSON of an error: its text, or the text of each field that pfcon refuses."""
+
+    message: str | dict[str, str]
+
+
+#: what the API's description says of an error, in place of FastAPI's own 422
+ERRORS: dict[int | str, dict[str, Any]] = {"4XX": {"model": Message}}
+
+
 class Resource:
     """Base class of pfcon's API resources.
 
@@ -92,7 +103,7 @@ class Resource:
     method from the request, as their annotations say.
     """
 
-    #: the status of a method's answer, when it is not 200
+    #: the status of a method's answer, when it is not 200: a subclass's replaces this
     status_codes: ClassVar[Mapping[str, int]] = {}
 
     @classmethod
@@ -102,15 +113,19 @@ class Resource:
             handler = getattr(cls, method, None)
             if handler is None:
                 continue
-            endpoint = cls._endpoint(handler)
-            status = cls.status_codes.get(method, 200)
-            router.add_api_route(
-                path, endpoint, methods=[method], name=name, status_code=status
+            # no response model: FastAPI would take a thread to check each answer
+            route = functools.partial(
+                router.add_api_route, path, cls._endpoint(handler), response_model=None
+            )
+            route(
+                methods=[method],
+                name=name,
+                status_code=cls.status_codes.get(method, 200),
+                summary=(inspect.getdoc(handler) or name).partition("\n")[0],
+                responses=ERRORS,
             )
             if method == "get":  # a HEAD gets the same answer without its body
-                router.add_api_route(
-                    path, endpoint, methods=["head"], include_in_schema=False
-                )
+                route(methods=["head"], include_in_schema=False)
 
     @classmethod
     def _endpoint(cls, handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -244,9 +259,10 @@ async def compute_error(request: Request, error: Exception) -> JSON:
     # clients often ask for the status of a job that is not there
     asks_status = request.method in ("GET", "HEAD")
     if not (asks_status and error.status_code == 404):
-        # the path of a POST does not name the job
-        jid = (await request.form()).get("jid")
-        job = f" for {jid!r}" if jid else ""
+        # The path of a POST does not name the job. Its form does, and FastAPI read it:
+        # to read another request's here could fail, and hide the error.
+        form = await request.form() if request.method == "POST" else {}
+        job = f" for {form['jid']!r}" if form.get("jid") else ""
         logger.warning(f"{request.method} {request.url.path}{job} failed: {error}")
     return answer(request, {"message": str(error)}, error.status_code)
 
@@ -415,12 +431,12 @@ class BaseJobList(JobResource):
         return job_response(job_id, job_info)
 
 
-class OpJobList(BaseJobList, ABC):
+class OpJobList[StepForm: RunForm](BaseJobList, ABC):
     """Base class of the lists of pfcon's own jobs: copy, upload and delete.
 
-    They share one recipe, ``schedule``, which the ``post`` of a subclass calls with
-    its form. A subclass also says when its step is needed, what must come before it,
-    and what its worker gets. The worker is ``pfcon.<step>_worker``.
+    They share one recipe, ``schedule``. The ``post`` of a subclass calls it with its
+    form, a ``StepForm``. A subclass also says when its step is needed, what must come
+    before it, and what its worker gets. The worker is ``pfcon.<step>_worker``.
     """
 
     restartable = True
@@ -435,7 +451,7 @@ class OpJobList(BaseJobList, ABC):
         # an op job runs as pfcon itself, the owner of the job's folder
         self.user = ContainerUser(os.getuid(), os.getgid())
 
-    def schedule(self, args: RunForm) -> dict[str, Any]:
+    def schedule(self, args: StepForm) -> dict[str, Any]:
         """Schedule the step's job, unless the step needs none or its job is there."""
         job_id = args.jid
         logger.info(f"Received {self.step} job request for {job_id}")
@@ -460,7 +476,7 @@ class OpJobList(BaseJobList, ABC):
         """Abort with a 409 when the step comes too early."""
 
     @abstractmethod
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: StepForm) -> dict[str, Any]:
         """Return the worker's parameters, from the arguments of the request."""
         ...
 

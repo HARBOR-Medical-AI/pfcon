@@ -1,10 +1,13 @@
+import logging
 import os
 import sys
+import traceback
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, override
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPBearer
 from starlette.exceptions import HTTPException
@@ -28,8 +31,13 @@ from pfcon.resources import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 #: where a request carries its token, for the API's description: TokenRoute checks it
 bearer_token = HTTPBearer(auto_error=False, description="A token of /auth-token/")
+
+#: the most that pfcon reads of a request without a token: its credentials are small
+CREDENTIALS_SIZE = 64 * 1024
 
 
 class TokenRoute(APIRoute):
@@ -54,6 +62,8 @@ async def http_error(request: Request, error: Exception) -> JSON:
     """Answer an HTTP error as a JSON object with its message."""
     if not isinstance(error, HTTPException):
         raise error
+    if error.status_code >= 500:
+        logger.error(f"{request.method} {request.url.path} failed: {error.detail}")
     content = {"message": error.detail}
     return answer(request, content, error.status_code, error.headers)
 
@@ -73,8 +83,13 @@ async def invalid_request(request: Request, error: Exception) -> JSON:
     return answer(request, {"message": messages}, 400)
 
 
-async def server_error(request: Request, error: Exception) -> JSON:
-    """Answer an error that pfcon did not expect: the server logs its traceback."""
+async def server_error(request: Request, error: Exception) -> Response:
+    """Log an error that pfcon did not expect, and answer a 500 that tells nothing."""
+    # No server logs it. gunicorn takes an error that follows an answer for a client
+    # that left, and a2wsgi never reads it.
+    logger.error(f"{request.method} {request.url.path} failed", exc_info=error)
+    if request.app.state.config.get("DEBUG"):  # development shows the traceback
+        return PlainTextResponse("".join(traceback.format_exception(error)), 500)
     return answer(request, {"message": "Internal Server Error"}, 500)
 
 
@@ -87,8 +102,8 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
         config_obj = DevConfig()
 
     # the settings in upper case, of the instance and of its class
-    settings = {key: getattr(config_obj, key) for key in dir(config_obj)}
-    settings = {key: value for key, value in settings.items() if key.isupper()}
+    names = [name for name in dir(config_obj) if name.isupper()]
+    settings = {name: getattr(config_obj, name) for name in names}
     settings.update(config_dict or {})
 
     debug = bool(settings.get("DEBUG"))
@@ -96,12 +111,11 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     app = FastAPI(
         title="pfcon",
         version=__version__,
-        debug=debug,
         default_response_class=json_class,
         # A copy job can name thousands of folders, and one argument can list as many
-        # paths. So pfcon sets no limit on a form's fields, as it never has.
+        # paths. FastAPI's own limits would refuse such forms, so pfcon lifts both.
         form_limits={"max_fields": sys.maxsize, "max_part_size": sys.maxsize},
-        # the pages that describe the API: the development server alone has them
+        # the pages that describe the API, which development mode alone has
         docs_url="/docs" if debug else None,
         redoc_url=None,
         openapi_url="/openapi.json" if debug else None,
@@ -115,7 +129,7 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     app.add_exception_handler(Exception, server_error)
 
     # url mappings
-    api = APIRouter(prefix="/api/v1")
+    api = APIRouter(prefix="/api/v1", max_body_size=CREDENTIALS_SIZE)
     HealthCheck.add_to(api, "/health/", "api.healthcheck")
     Auth.add_to(api, "/auth-token/", "api.auth")
 

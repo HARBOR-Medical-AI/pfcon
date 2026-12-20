@@ -995,9 +995,11 @@ dependencies = [
     { name = "fastapi" },
     { name = "gunicorn" },
     { name = "kubernetes" },
+    { name = "pydantic" },
     { name = "pyjwt" },
     { name = "python-multipart" },
     { name = "python-swiftclient" },
+    { name = "starlette" },
     { name = "urllib3" },
 ]
 
@@ -1031,11 +1033,13 @@ requires-dist = [
     { name = "docker", specifier = ">=7.1" },
     { name = "environs", specifier = ">=14.6" },
     { name = "fastapi", specifier = ">=0.168.3" },
-    { name = "gunicorn", specifier = ">=25.1" },
+    { name = "gunicorn", specifier = ">=27.0.1" },
     { name = "kubernetes", specifier = ">=37" },
+    { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pyjwt", specifier = ">=2.11" },
     { name = "python-multipart", specifier = ">=0.0.37" },
     { name = "python-swiftclient", specifier = ">=4.9" },
+    { name = "starlette", specifier = ">=1.11.2" },
     { name = "urllib3", specifier = ">=2.3" },
 ]
 

@@ -1,10 +1,11 @@
 import io
 import os
 import logging
+import re
 import zipfile
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, override
 from urllib.parse import quote
 import jwt
@@ -53,6 +54,7 @@ class Auth(Resource):
         self.secret_key = config.get("SECRET_KEY")
 
     def post(self, args: Credentials) -> dict[str, str]:
+        """Give a token to the client that knows pfcon's user and password."""
         if not self.check_credentials(args.pfcon_user, args.pfcon_password):
             abort(400, message="Unable to log in with provided credentials.")
         return {"token": self.create_token()}
@@ -61,7 +63,7 @@ class Auth(Resource):
         return user == self.pfcon_user and password == self.pfcon_password
 
     def create_token(self):
-        dt = datetime.now() + timedelta(days=2)
+        dt = datetime.now(UTC) + timedelta(days=2)
         return jwt.encode(
             {"pfcon_user": self.pfcon_user, "exp": dt},
             self.secret_key,
@@ -95,6 +97,7 @@ class HealthCheck(Resource):
     """Health check resource."""
 
     def get(self) -> dict[str, str]:
+        """Tell that pfcon answers its requests."""
         return {"health": "OK"}
 
 
@@ -140,7 +143,7 @@ class UploadForm(RunForm):
 # ---------------------------------------------------------------------------
 
 
-class CopyJobList(OpJobList):
+class CopyJobList(OpJobList[CopyForm]):
     """Resource for scheduling copy jobs, for fslink, Swift and S3 storage only.
 
     For other storage the copy is a no-op. POST is idempotent: it returns the status of
@@ -152,6 +155,7 @@ class CopyJobList(OpJobList):
     params_file = "job_params.json"
 
     def post(self, args: Annotated[CopyForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that copies a plugin's input from the storage."""
         return self.schedule(args)
 
     @override
@@ -159,7 +163,7 @@ class CopyJobList(OpJobList):
         return self.requires_copy_job
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: CopyForm) -> dict[str, Any]:
         return {
             "jid": job_id,
             "storage_env": self.storage_env,
@@ -201,7 +205,10 @@ class PluginJobList(BaseJobList):
 
     step = JobStep.PLUGIN
 
-    def post(self, args: Annotated[PluginForm, Form()]) -> dict[str, Any]:
+    def post(
+        self, args: Annotated[PluginForm, Form(media_type="multipart/form-data")]
+    ) -> dict[str, Any]:
+        """Schedule a plugin's job, once its input is in place."""
         self._validate_data(args)
 
         job_id = args.jid
@@ -374,13 +381,11 @@ class PluginJobFile(StorageResource):
 
     def get(self, job_id: str, job_output_path: str = "") -> Response:
         """Send a job's output: the list of its files in JSON, or the files in a zip."""
-        output_path = job_output_path
-
         if self.output_is_shared:
-            content = self._list_shared_output(job_id, output_path)
+            content = self._list_shared_output(job_id, job_output_path)
             extension = "json"
-        elif self.requires_upload_job and output_path:
-            content = self._list_staged_output(job_id, output_path)
+        elif self.requires_upload_job and job_output_path:
+            content = self._list_staged_output(job_id, job_output_path)
             extension = "json"
         else:
             content = self._zip_output(job_id)
@@ -469,7 +474,7 @@ class PluginJobFile(StorageResource):
 # ---------------------------------------------------------------------------
 
 
-class UploadJobList(OpJobList):
+class UploadJobList(OpJobList[UploadForm]):
     """Resource for scheduling upload jobs, for Swift and S3 storage only.
 
     For other storage the upload is a no-op. POST is idempotent: it returns the status
@@ -481,6 +486,7 @@ class UploadJobList(OpJobList):
     params_file = "upload_params.json"
 
     def post(self, args: Annotated[UploadForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that sends a plugin's output to the storage."""
         return self.schedule(args)
 
     @override
@@ -509,7 +515,7 @@ class UploadJobList(OpJobList):
             )
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: UploadForm) -> dict[str, Any]:
         return {
             "jid": job_id,
             "job_output_path": args.job_output_path.lstrip("/"),
@@ -528,7 +534,7 @@ class UploadJob(BaseJob):
 # ---------------------------------------------------------------------------
 
 
-class DeleteJobList(OpJobList):
+class DeleteJobList(OpJobList[RunForm]):
     """Resource for scheduling async data deletion jobs.
 
     POST schedules a container that removes the job's storebase data. POST is
@@ -541,6 +547,7 @@ class DeleteJobList(OpJobList):
     moves_files = False
 
     def post(self, args: Annotated[RunForm, Form()]) -> dict[str, Any]:
+        """Schedule the job that removes a run's folder."""
         return self.schedule(args)
 
     @override
@@ -562,7 +569,7 @@ class DeleteJobList(OpJobList):
                 )
 
     @override
-    def _worker_params(self, job_id: str, args: Any) -> dict[str, Any]:
+    def _worker_params(self, job_id: str, args: RunForm) -> dict[str, Any]:
         return {"jid": job_id}
 
 
@@ -605,9 +612,9 @@ def _plain_folder(field: str, path: str) -> str:
 
 def _attachment(name: str) -> str:
     """Return the Content-Disposition header that makes a download of an answer."""
-    if name.isascii() and name.replace(".", "").replace("-", "").isalnum():
+    if re.fullmatch(r"[a-zA-Z0-9_.-]+", name):  # what a job id is made of
         return f"attachment; filename={name}"
-    # any other name, which no job id has, in the encoding of RFC 5987
+    # the name of a folder that no POST made, in the encoding of RFC 5987
     return f"attachment; filename*=UTF-8''{quote(name, safe='')}"
 
 

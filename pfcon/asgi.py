@@ -1,6 +1,6 @@
-import os, sys
+"""pfcon as an ASGI application: what a server runs, in production unless told else."""
 
-sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+import os
 
 from pfcon.app import create_app
 
