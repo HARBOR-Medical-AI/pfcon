@@ -22,6 +22,7 @@ from pydantic import AfterValidator, BaseModel
 
 from .compute.abstractmgr import (
     AbstractManager,
+    SharedManager,
     Image,
     ManagerException,
     JobInfo,
@@ -32,7 +33,6 @@ from .compute.abstractmgr import (
     TimeStamp,
 )
 from .compute.container_user import ContainerUser
-from .compute.managers import SharedManager
 
 
 logger = logging.getLogger(__name__)

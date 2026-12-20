@@ -15,8 +15,8 @@ from starlette.exceptions import HTTPException
 
 from .__version__ import __version__
 from .base_resources import JSON, IndentedJSON, answer, compute_error
-from .compute.abstractmgr import ManagerException
-from .compute.managers import SharedManager, get_compute_mgr
+from .compute.abstractmgr import ManagerException, SharedManager
+from .compute.managers import get_compute_mgr
 from .config import Config, DevConfig, ProdConfig
 from pfcon.resources import (
     HealthCheck,

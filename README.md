@@ -303,7 +303,9 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
   each of its 40 threads. The worker's first request that looks up or schedules a job makes
   them, and the worker closes them when it stops gracefully. A request then opens no
   connection when one is free. With an engine behind TCP, pfcon keeps 10 connections, and
-  logs a warning for each one past them.
+  logs a warning for each one past them. The client keeps the API version that it agreed
+  with Docker or Podman when it was made: after an upgrade of the engine that drops that
+  version, restart pfcon.
 - **`/health/` takes no thread.** It answers while all 40 threads of its worker wait for the
   cluster, as a readiness probe needs.
 - **`GUNICORN_CMD_ARGS` adds gunicorn's options,** such as `--log-level=debug`. An option of

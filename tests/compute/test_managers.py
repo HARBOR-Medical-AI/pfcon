@@ -1,11 +1,12 @@
-"""Tests of the holder of a worker's compute manager, without the application."""
+"""Tests of the manager that the settings name, and of the holder of a worker's one."""
 
 import contextlib
 import threading
 import unittest
 from unittest import mock
 
-from pfcon.compute.managers import SharedManager, get_compute_mgr
+from pfcon.compute.abstractmgr import SharedManager
+from pfcon.compute.managers import get_compute_mgr
 
 
 class TestSharedManager(unittest.TestCase):
@@ -44,7 +45,7 @@ class TestSharedManager(unittest.TestCase):
 
         first = threading.Thread(target=get, args=("first",))
         waiter = threading.Thread(target=get, args=("waiter",))
-        with self.assertLogs("pfcon.compute.managers", "ERROR") as logs:
+        with self.assertLogs("pfcon.compute.abstractmgr", "ERROR") as logs:
             first.start()
             self.assertTrue(entered.wait(10))  # the first holds the lock, in make
             waiter.start()
