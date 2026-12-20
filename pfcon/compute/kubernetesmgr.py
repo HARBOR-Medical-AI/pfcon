@@ -141,10 +141,12 @@ class KubernetesManager(AbstractManager[V1Job]):
     ) -> k_client.ApiClient:
         """Return a client of the cluster that tries a request again by these rules."""
         # The copy keeps the hook that reads the service account's token again after a
-        # minute. The pool keeps a connection for each thread of the worker.
+        # minute. Keepalive finds a kept connection that a load balancer dropped without
+        # a word: a lookup has no timeout. The pool holds one for each thread.
         config = copy.deepcopy(cluster)
         config.retries = retries
         config.connection_pool_maxsize = MAX_CONNECTIONS
+        config.keep_alive = True
         return k_client.ApiClient(config)
 
     @override

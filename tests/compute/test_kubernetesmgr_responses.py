@@ -835,7 +835,7 @@ class TestBusyApiServer(LocalApiServerTestBase):
 
 
 class TestKeptConnections(LocalApiServerTestBase):
-    """The requests of a worker share its manager and the connections of its clients."""
+    """What the kept manager of a worker relies on: urllib3 reuses its connections."""
 
     def test_a_second_lookup_opens_no_connection(self):
         mgr, server = self.manager([], connections="kept")
@@ -927,6 +927,8 @@ class TestServiceAccountToken(unittest.TestCase):
                 self.assertEqual(config.host, "https://10.96.0.1:443")
                 self.assertEqual(config.retries, retries)
                 self.assertEqual(pools.connection_pool_kw["maxsize"], MAX_CONNECTIONS)
+                keepalive = (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                self.assertIn(keepalive, pools.connection_pool_kw["socket_options"])
 
 
 class TestPodLogOfANodeThatIsDown(unittest.TestCase):

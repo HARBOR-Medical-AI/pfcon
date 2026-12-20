@@ -299,9 +299,10 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 - **A request that waits runs in a thread.** pfcon's calls to Docker, Kubernetes and the
   storeBase block. So each request runs in a thread, up to 40 of them in each worker: four
   workers answer 160 requests at once.
-- **Each worker keeps one client of Docker, Podman or Kubernetes,** with a connection for
-  each of its 40 threads. The worker's first job request makes it, and the worker closes it
-  when it ends. A request then opens no connection when one is free.
+- **Each worker keeps its clients of Docker, Podman or Kubernetes,** with a connection for
+  each of its 40 threads. The worker's first job request makes them, and the worker closes
+  them when it ends. A request then opens no connection when one is free. An engine behind
+  TCP keeps docker-py's 10 connections, and logs a warning past them.
 - **`/health/` takes no thread.** It answers while all 40 threads of its worker wait for the
   cluster, as a readiness probe needs.
 - **`GUNICORN_CMD_ARGS` adds gunicorn's options,** such as `--log-level=debug`. An option of
@@ -315,7 +316,7 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
   `gunicorn ... pfcon.wsgi:application`. gunicorn's sync workers then serve the same
   application, one request at a time in each worker, with `--timeout` as that request's
   limit. Its adapter reads a body by its `Content-Length`: it takes none that is sent in
-  chunks. Each worker makes its client at its first job request there too. Prefer
+  chunks. Each worker makes its clients at its first job request there too. Prefer
   `--worker-class asgi` with `pfcon.asgi:application`.
 - **In development mode, pfcon describes its API** at `/docs` and `/openapi.json`: that is
   any `APPLICATION_MODE` but `production`, which serves neither.

@@ -29,6 +29,7 @@ from a2wsgi import ASGIMiddleware
 from fastapi.testclient import TestClient
 
 from pfcon.app import CREDENTIALS_SIZE, create_app
+from pfcon.base_resources import SharedManager
 from pfcon.compute.abstractmgr import MAX_CONNECTIONS, JobStatus, ManagerException
 
 from test_job_steps import MISSING, PLUGIN, JobStepsTestBase
@@ -646,6 +647,40 @@ class TestTheWorkersManager(HttpEdgeTestBase):
             self.assertEqual(self._status(client).status_code, 500)
         self.assertEqual(self._status(client).status_code, 200)
         self.assertEqual(self.made.call_count, 2)
+
+    def test_requests_that_waited_for_a_failed_try_do_not_try_again(self):
+        """An engine that does not answer would hold them in turn, a minute each."""
+        entered, release = threading.Event(), threading.Event()
+
+        def make():
+            entered.set()
+            release.wait(10)
+            raise RuntimeError("the engine did not answer")
+
+        shared, errors = SharedManager(mock.Mock(side_effect=make)), {}
+
+        def get(name):
+            try:
+                shared.get()
+            except Exception as e:  # noqa: BLE001 - the test looks at every error
+                errors[name] = e
+
+        first = threading.Thread(target=get, args=("first",))
+        first.start()
+        self.assertTrue(entered.wait(10))
+        waiter = threading.Thread(target=get, args=("waiter",))
+        waiter.start()
+        time.sleep(0.3)  # the waiter is at the lock by then
+        release.set()
+        first.join(10)
+        waiter.join(10)
+        self.assertIsInstance(errors["first"], RuntimeError)
+        self.assertEqual(errors["waiter"].status_code, 503)
+        self.assertIn("the engine did not answer", str(errors["waiter"]))
+        shared._make.side_effect = None  # the next request tries again
+        shared._make.return_value = self.mgr
+        self.assertIs(shared.get(), self.mgr)
+        self.assertEqual(shared._make.call_count, 2)
 
     def test_the_end_of_the_worker_closes_it(self):
         """A lifespan runs in gunicorn's ASGI worker, and in a TestClient's with."""

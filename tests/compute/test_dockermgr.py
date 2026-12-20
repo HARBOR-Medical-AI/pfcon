@@ -16,7 +16,7 @@ from unittest import mock
 
 import docker
 import pytest
-from docker.transport import unixconn
+from docker.transport import UnixHTTPAdapter, unixconn
 
 from pfcon.compute.abstractmgr import MAX_CONNECTIONS, ManagerException
 from pfcon.compute.dockermgr import DockerManager, EngineAdapter, shared_client
@@ -285,22 +285,14 @@ def test_threads_share_one_pool_of_connections(engine, request, monkeypatch, cap
     They open 40 connections at most, and never one more than the pool holds.
     """
     engine_client = request.getfixturevalue(engine)
-    socket_path = engine_client.api.get_adapter(engine_client.api.base_url).socket_path
-    mgr = DockerManager(
-        CONFIG, docker_client=shared_client({"DOCKER_HOST": f"unix://{socket_path}"})
-    )
+    adapter = engine_client.api.get_adapter(engine_client.api.base_url)
+    if not isinstance(adapter, UnixHTTPAdapter):
+        pytest.skip("the engine is not behind a socket")
+    environment = {"DOCKER_HOST": f"unix://{adapter.socket_path}"}
+    mgr = DockerManager(CONFIG, docker_client=shared_client(environment))
     labels = {"org.chrisproject.pfcon_dev": "job"}
     suffix = uuid.uuid4().hex[:8]
-    try:
-        engine_client.images.get("alpine")
-    except docker.errors.ImageNotFound:
-        engine_client.images.pull("alpine")
-    jobs = [
-        engine_client.containers.create(
-            "alpine", ["true"], name=f"pfcon-test-pool-{suffix}-{i}", labels=labels
-        )
-        for i in range(30)
-    ]
+    jobs = []
     connections = itertools.count()
     connect = unixconn.UnixHTTPConnection.connect
 
@@ -315,6 +307,17 @@ def test_threads_share_one_pool_of_connections(engine, request, monkeypatch, cap
 
     caplog.set_level(logging.WARNING, logger="urllib3.connectionpool")
     try:
+        try:
+            engine_client.images.get("alpine")
+        except docker.errors.ImageNotFound:
+            engine_client.images.pull("alpine")
+        for i in range(30):
+            name = f"pfcon-test-pool-{suffix}-{i}"
+            jobs.append(
+                engine_client.containers.create(
+                    "alpine", ["true"], name=name, labels=labels
+                )
+            )
         with monkeypatch.context() as patched:
             patched.setattr(unixconn.UnixHTTPConnection, "connect", counted)
             with ThreadPoolExecutor(MAX_CONNECTIONS) as pool:
@@ -324,7 +327,7 @@ def test_threads_share_one_pool_of_connections(engine, request, monkeypatch, cap
         for job in jobs:
             job.remove(force=True)
 
-    assert next(connections) <= MAX_CONNECTIONS
+    assert 0 < next(connections) <= MAX_CONNECTIONS
     assert "pool is full" not in caplog.text
 
 

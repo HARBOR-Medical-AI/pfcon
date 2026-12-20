@@ -14,6 +14,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from enum import StrEnum
+from functools import cached_property
 from typing import Annotated, Any, ClassVar, NoReturn, override
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -62,13 +63,28 @@ class SharedManager:
         self._make = make
         self._lock = threading.Lock()
         self._manager: AbstractManager[Any] | None = None
+        self._failures = 0
+        self._error = ""
 
     def get(self) -> AbstractManager[Any]:
-        """Return the manager. One that could not be made is tried again."""
+        """Return the manager, made at its first use.
+
+        A request that waited while another one failed to make it gets a 503. The next
+        request tries again.
+        """
+        failures = self._failures
         # one manager, even when the worker's first requests come at once
         with self._lock:
             if self._manager is None:
-                self._manager = self._make()
+                if self._failures != failures:
+                    # an engine that does not answer would hold each waiter in turn
+                    raise ManagerException(self._error, status_code=503)
+                try:
+                    self._manager = self._make()
+                except Exception as e:
+                    self._failures += 1
+                    self._error = f"The compute environment could not be reached: {e}"
+                    raise
             return self._manager
 
     def close(self) -> None:
@@ -80,7 +96,7 @@ class SharedManager:
 
 
 async def _compute(request: Request) -> SharedManager:
-    """Return the worker's compute manager, which ``create_app`` keeps too."""
+    """Return what holds the worker's compute manager, which ``create_app`` keeps."""
     compute: SharedManager = request.app.state.compute
     return compute
 
@@ -335,9 +351,9 @@ class JobResource(StorageResource):
         self.container_env: str = config["CONTAINER_ENV"]
         self.job_logs_tail: int = config["JOB_LOGS_TAIL"]
 
-    @property
+    @cached_property
     def compute_mgr(self) -> AbstractManager[Any]:
-        """The worker's manager of the compute environment, made at its first use."""
+        """The worker's compute manager, the same for the whole request."""
         return self._compute.get()
 
     def _find_job(self, job_name: JobName) -> Any | None:
