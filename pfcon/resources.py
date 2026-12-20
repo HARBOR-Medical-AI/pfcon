@@ -96,7 +96,8 @@ class Auth(Resource):
 class HealthCheck(Resource):
     """Health check resource."""
 
-    def get(self) -> dict[str, str]:
+    # on the event loop: it answers while every thread of the worker waits
+    async def get(self) -> dict[str, str]:
         """Tell that pfcon answers its requests."""
         return {"health": "OK"}
 

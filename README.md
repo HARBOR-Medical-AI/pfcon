@@ -302,6 +302,8 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 - **Each worker keeps one client of Docker, Podman or Kubernetes,** with a connection for
   each of its 40 threads. The worker's first job request makes it, and the worker closes it
   when it ends. A request then opens no connection when one is free.
+- **`/health/` takes no thread.** It answers while all 40 threads of its worker wait for the
+  cluster, as a readiness probe needs.
 - **`GUNICORN_CMD_ARGS` adds gunicorn's options,** such as `--log-level=debug`. An option of
   the command wins over it: to change `--workers`, change the command. The image sets the
   variable to `--no-control-socket`, and a value of your own replaces that: keep the option

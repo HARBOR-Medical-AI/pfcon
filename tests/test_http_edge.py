@@ -11,6 +11,7 @@ releases change now and then. A client can meet every rule tested here:
 - the same application behind the adapter that makes it a WSGI one.
 """
 
+import functools
 import importlib
 import io
 import json
@@ -552,6 +553,7 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
 
         self.assertEqual(len({thread for thread, _ in scheduled.values()}), len(jobs))
         self.made.assert_called_once()  # one manager, which every request used
+
         for job in jobs:
             with self.subTest(job):
                 self.assertEqual(answers[job].status_code, 201, answers[job].content)
@@ -562,6 +564,60 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
                     params = json.load(f)
                 self.assertEqual(params["jid"], job)
                 self.assertEqual(params["input_dirs"], [f"home/{job}"])
+
+    def test_health_answers_while_every_thread_is_held(self):
+        """As a readiness probe needs it to: Kubernetes waits a second for it."""
+        inside = threading.Semaphore(0)
+        release = threading.Event()
+
+        def held(name):
+            inside.release()
+            release.wait(10)
+            raise ManagerException(f"no job {name}", status_code=404)
+
+        self.mgr.get_job.side_effect = held
+        url = self._url("copyjob", job_id="jid-1")
+        # one client, so one event loop with its 40 threads, as in a worker
+        with TestClient(self.app, raise_server_exceptions=False) as client:
+            get = functools.partial(client.get, url, headers=self.headers)
+            threads = [threading.Thread(target=get) for _ in range(MAX_CONNECTIONS)]
+            for thread in threads:
+                thread.start()
+            try:
+                for _ in threads:
+                    self.assertTrue(inside.acquire(timeout=10))
+                started = time.monotonic()
+                health = client.get(self._url("healthcheck"))
+                waited = time.monotonic() - started
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(30)
+        self.assertEqual(health.status_code, 200)
+        self.assertLess(waited, 5)
+
+    def test_a_job_request_takes_one_thread_and_health_none(self):
+        """A resource is made on the event loop, and its handler runs in a thread."""
+        self._jobs_there(copy=JobStatus.started)
+        run_sync = anyio.to_thread.run_sync
+        functions = []
+
+        async def counted(function, *args, **kwargs):
+            functions.append(function)
+            return await run_sync(function, *args, **kwargs)
+
+        status = self._url("copyjob", job_id="jid-1")
+        requests = {
+            "/health/": (lambda: self.client.get(self._url("healthcheck")), 0),
+            "a status": (lambda: self.client.get(status, headers=self.headers), 1),
+            "a copy job": (lambda: self._post("copy"), 1),
+        }
+        with mock.patch.object(anyio.to_thread, "run_sync", counted):
+            for name, (request, threads) in requests.items():
+                with self.subTest(name):
+                    functions.clear()
+                    self.assertLess(request().status_code, 300)
+                    self.assertEqual(len(functions), threads, functions)
 
 
 class TestTheWorkersManager(HttpEdgeTestBase):

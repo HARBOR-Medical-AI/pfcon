@@ -136,8 +136,10 @@ class Resource:
     """Base class of pfcon's API resources.
 
     The ``get``, ``post`` and ``delete`` methods of a resource answer the requests of
-    one URL. FastAPI makes a resource for each request. It reads the parameters of the
-    method from the request, as their annotations say.
+    one URL. FastAPI makes a resource for each request, on the event loop: so no
+    constructor may block. FastAPI reads the parameters of the constructor and of the
+    method from the request, as their annotations say. A method that blocks is a plain
+    ``def``, which FastAPI runs in a thread.
     """
 
     #: the status of a method's answer, when it is not 200: a subclass's replaces this
@@ -165,12 +167,24 @@ class Resource:
                 route(methods=["head"], include_in_schema=False)
 
     @classmethod
+    def _maker(cls) -> Callable[..., Any]:
+        """Return what makes the resource of a request, on the event loop."""
+
+        # FastAPI would call the class in a thread, which a busy worker lacks
+        async def make(**arguments: Any) -> Any:
+            return cls(**arguments)
+
+        # what FastAPI reads: the parameters of the constructor
+        make.__signature__ = inspect.signature(cls)  # type: ignore[attr-defined]
+        return make
+
+    @classmethod
     def _endpoint(cls, handler: Callable[..., Any]) -> Callable[..., Any]:
         """Return a method as a function that FastAPI calls with a new resource."""
         signature = inspect.signature(handler)
         this, *others = signature.parameters.values()
         keyword = inspect.Parameter.KEYWORD_ONLY
-        parameters = [this.replace(default=Depends(cls), kind=keyword)]
+        parameters = [this.replace(default=Depends(cls._maker()), kind=keyword)]
         parameters += [parameter.replace(kind=keyword) for parameter in others]
 
         @functools.wraps(handler)
