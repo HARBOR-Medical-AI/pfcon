@@ -117,12 +117,14 @@ class JobStepsTestBase(NewResourcesTestBase):
         self.key_dir = os.path.join(self.tmpdir, "key-jid-1")
         self.mgr = mock.MagicMock()
         self._jobs_there()
+        # the class of both managers: the app makes its one manager with it
+        self.made = mock.Mock(return_value=self.mgr)
         for name in ("DockerManager", "KubernetesManager"):
-            self._patch(f"pfcon.base_resources.{name}", return_value=self.mgr)
-        self._patch("pfcon.base_resources.get_pfcon_networks", return_value=["its-net"])
+            self._patch(f"pfcon.compute.managers.{name}", self.made)
+        self.mgr.service_networks.return_value = ["its-net"]
 
-    def _patch(self, target, **kwargs):
-        patcher = mock.patch(target, **kwargs)
+    def _patch(self, target, *args, **kwargs):
+        patcher = mock.patch(target, *args, **kwargs)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -269,12 +271,13 @@ class TestScheduledJobs(JobStepsTestBase):
                         "gid": os.getgid(),
                         "mounts": _mounts(volume, input_dir, "key-jid-1"),
                         "extra_labels": {"job_type": step},
-                        "networks": ["its-net"]
-                        if on_service and VOLUMES[volume] == "docker"
-                        else None,
+                        # whatever the manager answers: Kubernetes' answers None
+                        "networks": ["its-net"] if on_service else None,
                         "restartable": True,
                     },
                 )
+                # a delete job or an fslink copy reaches no service: no question either
+                self.assertEqual(self.mgr.service_networks.called, on_service)
                 filename, params = WORKER_PARAMS[step]
                 self.assertIn(filename, self.staged)
                 if moves_files:

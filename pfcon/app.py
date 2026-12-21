@@ -2,7 +2,8 @@ import logging
 import os
 import sys
 import traceback
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from contextlib import asynccontextmanager
 from typing import Any, override
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
@@ -14,7 +15,8 @@ from starlette.exceptions import HTTPException
 
 from .__version__ import __version__
 from .base_resources import JSON, IndentedJSON, answer, compute_error
-from .compute.abstractmgr import ManagerException
+from .compute.abstractmgr import ManagerException, SharedManager
+from .compute.managers import get_compute_mgr
 from .config import Config, DevConfig, ProdConfig
 from pfcon.resources import (
     HealthCheck,
@@ -93,6 +95,15 @@ async def server_error(request: Request, error: Exception) -> Response:
     return answer(request, {"message": "Internal Server Error"}, 500)
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Close the connections of the worker's compute manager when the worker stops."""
+    # The manager is not made here: a2wsgi runs no lifespan. And gunicorn stops the
+    # whole server when a lifespan fails to start.
+    yield
+    app.state.compute.close()
+
+
 def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     app_mode = os.environ.get("APPLICATION_MODE", default="production")
     config_obj: Config
@@ -111,6 +122,7 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     app = FastAPI(
         title="pfcon",
         version=__version__,
+        lifespan=lifespan,
         default_response_class=json_class,
         # A copy job can name thousands of folders, and one argument can list as many
         # paths. FastAPI's own limits would refuse such forms, so pfcon lifts both.
@@ -122,6 +134,11 @@ def create_app(config_dict: Mapping[str, Any] | None = None) -> FastAPI:
     )
     app.state.config = settings
     app.state.json = json_class
+    # the settings are read when a request first needs the manager, after a test's
+    # changes
+    app.state.compute = SharedManager(
+        lambda: get_compute_mgr(settings["CONTAINER_ENV"], settings)
+    )
 
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, invalid_request)

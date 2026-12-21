@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 from pfcon.app import create_app
 from pfcon.compute.container_user import ContainerUser
 from pfcon.compute.abstractmgr import ManagerException
-from pfcon.base_resources import get_compute_mgr
+from pfcon.compute.managers import get_compute_mgr
 from pfcon.storage.s3manager import S3Manager
 
 from linked_copy_jobs import ObjectCopyJobs

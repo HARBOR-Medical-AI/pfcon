@@ -6,11 +6,14 @@ releases change now and then. A client can meet every rule tested here:
 - the token request and the forms: a field that is missing, empty, repeated or wrong;
 - the limits of a form, which pfcon lifts, and the limit of a token request;
 - the bytes and the shape of an answer, and what an answer never holds;
-- requests at the same time, each with a resource of its own;
+- requests at the same time, each with a resource of its own, and the threads they take;
+- the compute manager of a worker, which its requests share;
 - the same application behind the adapter that makes it a WSGI one.
 """
 
+import functools
 import importlib
+import inspect
 import io
 import json
 import logging
@@ -18,15 +21,18 @@ import os
 import sys
 import threading
 import time
+import unittest
 from unittest import mock
 from wsgiref.util import setup_testing_defaults
 
+import anyio
 import jwt
 from a2wsgi import ASGIMiddleware
 from fastapi.testclient import TestClient
 
 from pfcon.app import CREDENTIALS_SIZE, create_app
-from pfcon.compute.abstractmgr import JobStatus, ManagerException
+from pfcon.compute.abstractmgr import MAX_CONNECTIONS, JobStatus, ManagerException
+from pfcon.resources import CopyJob, HealthCheck
 
 from test_job_steps import MISSING, PLUGIN, JobStepsTestBase
 
@@ -524,6 +530,12 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
         self.mgr.get_job_info.side_effect = None
         self.mgr.get_job_info.return_value.status = JobStatus.notStarted
 
+        def make(config):
+            time.sleep(0.05)  # the first requests of a worker come while it is made
+            return self.mgr
+
+        self.made.side_effect = make
+
         def post(job):
             form = {
                 "jid": job,
@@ -543,6 +555,8 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
                 thread.join(60)
 
         self.assertEqual(len({thread for thread, _ in scheduled.values()}), len(jobs))
+        self.made.assert_called_once()  # one manager, which every request used
+
         for job in jobs:
             with self.subTest(job):
                 self.assertEqual(answers[job].status_code, 201, answers[job].content)
@@ -553,6 +567,145 @@ class TestRequestsAtTheSameTime(HttpEdgeTestBase):
                     params = json.load(f)
                 self.assertEqual(params["jid"], job)
                 self.assertEqual(params["input_dirs"], [f"home/{job}"])
+
+    def test_health_answers_while_every_thread_is_held(self):
+        """As a readiness probe needs it to: Kubernetes waits a second for it."""
+        inside = threading.Semaphore(0)
+        release = threading.Event()
+        ended = []
+
+        def held(name):
+            inside.release()
+            release.wait(10)
+            ended.append(name)
+            raise ManagerException(f"no job {name}", status_code=404)
+
+        self.mgr.get_job.side_effect = held
+        url = self._url("copyjob", job_id="jid-1")
+        # one client, so one event loop with its 40 threads, as in a worker
+        with TestClient(self.app, raise_server_exceptions=False) as client:
+            get = functools.partial(client.get, url, headers=self.headers)
+            threads = [threading.Thread(target=get) for _ in range(MAX_CONNECTIONS)]
+            for thread in threads:
+                thread.start()
+            try:
+                for _ in threads:
+                    self.assertTrue(inside.acquire(timeout=10))
+                health = client.get(self._url("healthcheck"))
+                answered_while_held = not ended
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(30)
+        self.assertEqual(health.status_code, 200)
+        self.assertTrue(answered_while_held)
+
+    def test_an_async_handler_has_an_async_endpoint(self):
+        """FastAPI would else have to look behind functools.wraps to await it."""
+        endpoints = {
+            HealthCheck: HealthCheck._endpoint(HealthCheck.get),
+            CopyJob: CopyJob._endpoint(CopyJob.get),
+        }
+        kinds = {
+            resource: inspect.iscoroutinefunction(endpoint)
+            for resource, endpoint in endpoints.items()
+        }
+        self.assertEqual(kinds, {HealthCheck: True, CopyJob: False})
+
+    def test_a_job_request_takes_one_thread_and_health_none(self):
+        """A resource is made on the event loop, and its handler runs in a thread."""
+        self._jobs_there(copy=JobStatus.started)
+        run_sync = anyio.to_thread.run_sync
+        functions = []
+
+        async def counted(function, *args, **kwargs):
+            functions.append(function)
+            return await run_sync(function, *args, **kwargs)
+
+        status = self._url("copyjob", job_id="jid-1")
+        requests = {
+            "/health/": (lambda: self.client.get(self._url("healthcheck")), 0),
+            "a status": (lambda: self.client.get(status, headers=self.headers), 1),
+            "a copy job": (lambda: self._post("copy"), 1),
+        }
+        with mock.patch.object(anyio.to_thread, "run_sync", counted):
+            for name, (request, threads) in requests.items():
+                with self.subTest(name):
+                    functions.clear()
+                    self.assertLess(request().status_code, 300)
+                    self.assertEqual(len(functions), threads, functions)
+
+
+class TestTheWorkersManager(HttpEdgeTestBase):
+    """A worker keeps one compute manager, which the threads of its requests share."""
+
+    def _status(self, client=None):
+        url = self._url("copyjob", job_id="jid-1")
+        return (client or self.client).get(url, headers=self.headers)
+
+    def test_the_first_lookup_makes_it(self):
+        """Neither /health/ nor the server info makes one."""
+        self._jobs_there(copy=JobStatus.started)
+        self.client.get(self._url("healthcheck"))
+        self.client.get(self._url("copyjoblist"), headers=self.headers)
+        self.made.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self._status().status_code, 200)
+        self.made.assert_called_once_with(self.app.state.config)
+
+    def test_one_that_could_not_be_made_is_tried_again(self):
+        """As when the engine was down: pfcon started and answered all the same."""
+        self._jobs_there(copy=JobStatus.started)
+        self.made.side_effect = [RuntimeError("no engine"), self.mgr]
+        client = TestClient(self.app, raise_server_exceptions=False)
+        with self.assertLogs("pfcon", "ERROR") as logs:
+            response = self._status(client)
+        self.assertEqual(response.status_code, 503)
+        message = "The compute environment is not available: no engine"
+        self.assertEqual(response.json(), {"message": message})
+        (record,) = logs.records  # the traceback of the try
+        self.assertIsInstance(record.exc_info[1], RuntimeError)
+        self.assertEqual(self._status(client).status_code, 200)
+        self.assertEqual(self.made.call_count, 2)
+
+    def test_the_end_of_the_worker_closes_it(self):
+        """A lifespan runs in gunicorn's ASGI worker, and in a TestClient's with."""
+        self._jobs_there(copy=JobStatus.started)
+        with TestClient(self.app) as client:
+            self._status(client)
+            self.mgr.close.assert_not_called()
+        self.mgr.close.assert_called_once_with()
+
+    def test_a_worker_without_one_closes_nothing(self):
+        with TestClient(self.app) as client:
+            client.get(self._url("healthcheck"))
+        self.made.assert_not_called()
+        self.mgr.close.assert_not_called()
+
+    def test_a_request_keeps_its_manager_when_the_worker_closes_it(self):
+        """As when gunicorn's graceful wait ends while a request still runs."""
+        self._jobs_there()
+        find = self.mgr.get_job.side_effect
+
+        def closed_meanwhile(name):
+            self.app.state.compute.close()
+            return find(name)
+
+        self.mgr.get_job.side_effect = closed_meanwhile
+        self.assertEqual(self._post("copy").status_code, 201)
+        self.made.assert_called_once()
+
+
+class TestThreadsOfAWorker(unittest.TestCase):
+    """What AnyIO, which runs FastAPI's threads, decides for pfcon."""
+
+    def test_max_connections_is_anyios_number_of_threads(self):
+        """AnyIO runs a worker's handlers in 40 threads at most."""
+
+        async def threads():
+            return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+        self.assertEqual(anyio.run(threads), MAX_CONNECTIONS)
 
 
 def _wsgi_request(application, method, path, body=None, **environ):
@@ -583,6 +736,15 @@ class TestBehindTheWsgiAdapter(HttpEdgeTestBase):
         status, content = _wsgi_request(application, "GET", self._url("healthcheck"))
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(content), {"health": "OK"})
+        # gunicorn's --preload imports it before it makes the workers
+        self.made.assert_not_called()
+        self._jobs_there(copy=JobStatus.started)
+        token = self.headers["Authorization"]
+        url = self._url("copyjob", job_id="jid-1")
+        for _ in range(2):
+            status, _ = _wsgi_request(application, "GET", url, HTTP_AUTHORIZATION=token)
+            self.assertEqual(status, 200)
+        self.made.assert_called_once()  # a2wsgi runs no lifespan: the first request
 
     def test_a_form_schedules_its_job(self):
         application = ASGIMiddleware(self.app)

@@ -12,9 +12,7 @@ from .__version__ import __version__
 class Config:
     """Base configuration."""
 
-    STATIC_FOLDER = "static"
     DEBUG = False
-    TESTING = False
     SERVER_VERSION = __version__
 
     def __init__(self):
@@ -105,6 +103,8 @@ class Config:
                     "COMPUTE_VOLUME_TYPE=kubernetes_pvc"
                 )
 
+        # DockerManager's client reads DOCKER_HOST and the like from the environment.
+        # Swarm's manager reads them from this config.
         if self.CONTAINER_ENV == "swarm":
             docker_host = env("DOCKER_HOST", "")
             if docker_host:
@@ -125,15 +125,6 @@ class Config:
                 None if not image_pull_secrets else image_pull_secrets.split(",")
             )
 
-        if self.CONTAINER_ENV == "cromwell":
-            self.CROMWELL_URL = env("CROMWELL_URL")
-            self.TIMELIMIT_MINUTES = env.int("TIMELIMIT_MINUTES")
-
-        if self.CONTAINER_ENV == "docker":
-            # Nothing to do: the Docker client reads its own environment variables, for
-            # Docker Engine or Podman. Swarm's manager reads them from this config.
-            pass
-
         self.PFCON_OP_IMAGE = env("PFCON_OP_IMAGE", "ghcr.io/fnndsc/pfconopjob")
 
         self.env = env
@@ -143,7 +134,6 @@ class DevConfig(Config):
     """Development configuration."""
 
     DEBUG = True
-    TESTING = True
 
     def __init__(self):
         super().__init__()

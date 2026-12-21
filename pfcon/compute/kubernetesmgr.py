@@ -3,6 +3,7 @@
 It schedules jobs and manages their state in the cluster.
 """
 
+import copy
 import json
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -21,6 +22,7 @@ from urllib3.exceptions import HTTPError
 from urllib3.util import Retry
 
 from .abstractmgr import (
+    MAX_CONNECTIONS,
     AbstractManager,
     ManagerException,
     JobInfo,
@@ -123,19 +125,28 @@ class KubernetesManager(AbstractManager[V1Job]):
 
         # Config's own default, for a manager made from a dict without it
         self.job_namespace: str = config_dict.get("JOB_NAMESPACE") or "default"
-        k_config.load_incluster_config()
-        api_client = self.__api_client(TRY_AGAIN)
+        # pfcon's own settings: a default of the client's class would be shared state
+        cluster = k_client.Configuration()
+        k_config.load_incluster_config(cluster)
+        api_client = self.__api_client(cluster, TRY_AGAIN)
         self.kube_client = k_client.CoreV1Api(api_client)
         self.kube_v1_batch_client = k_client.BatchV1Api(api_client)
         # A node that is down sends no log, and a status request waits for the log: so
         # this client asks once
-        self.kube_log_client = k_client.CoreV1Api(self.__api_client(0))
+        self.kube_log_client = k_client.CoreV1Api(self.__api_client(cluster, 0))
 
     @staticmethod
-    def __api_client(retries: Retry | int) -> k_client.ApiClient:
+    def __api_client(
+        cluster: k_client.Configuration, retries: Retry | int
+    ) -> k_client.ApiClient:
         """Return a client of the cluster that tries a request again by these rules."""
-        config = k_client.Configuration.get_default_copy()
+        # The copy keeps the hook that reads the token again after a minute. A lookup
+        # has no timeout, so keepalive finds a connection that a load balancer dropped
+        # without closing it.
+        config = copy.deepcopy(cluster)
         config.retries = retries
+        config.connection_pool_maxsize = MAX_CONNECTIONS
+        config.keep_alive = True
         return k_client.ApiClient(config)
 
     @override
@@ -288,6 +299,11 @@ class KubernetesManager(AbstractManager[V1Job]):
                     status_code=409,
                 )
             time.sleep(REMOVAL_POLL)
+
+    @override
+    def close(self) -> None:
+        for api in (self.kube_client, self.kube_log_client):
+            api.api_client.close()
 
     def create_job(
         self,
@@ -485,13 +501,6 @@ class KubernetesManager(AbstractManager[V1Job]):
             return None
         message: str = json.loads(body)["message"]
         return message
-
-    def get_pod_status(self, name: str) -> V1Pod:
-        """Get a pod's status."""
-        status: V1Pod = self.kube_client.read_namespaced_pod_status(
-            name=name, namespace=self.job_namespace
-        )
-        return status
 
 
 def _uid_of(job: V1Job) -> str | None:

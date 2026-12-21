@@ -3,23 +3,29 @@
 kubernetes 37's client parses every response into typed models. These tests give the
 real client responses, so they need no cluster. The responses are written by hand, in
 the API server's JSON shape. Most come through a fake HTTP layer. The tests of what
-pfcon tries again and how long it waits use a server on this machine.
+pfcon tries again, how long it waits and which connections it keeps use a server on
+this machine.
 """
 
 import http.server
 import io
 import json
+import os
+import shutil
 import socket
+import tempfile
 import threading
+import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest import mock
 
 import urllib3
 from kubernetes import client as k_client
+from kubernetes.config import incluster_config
 from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError
 
-from pfcon.compute.abstractmgr import JobStatus, ManagerException
+from pfcon.compute.abstractmgr import MAX_CONNECTIONS, JobStatus, ManagerException
 from pfcon.compute.kubernetesmgr import LOG_TIMEOUT, RESTART_POLICY, TRY_AGAIN
 from pfcon.worker import TERMINATED
 
@@ -117,6 +123,7 @@ class FakeApiServer:
     def __init__(self):
         self.routes = []
         self.requests = []
+        self.tokens = []
 
     def route(self, method, fragment, status, body, content_type="application/json"):
         data = body
@@ -126,6 +133,8 @@ class FakeApiServer:
 
     def urlopen(self, method, url, body=None, headers=None, **kwargs):
         self.requests.append((method, url, body))
+        sent = {name.lower(): value for name, value in (headers or {}).items()}
+        self.tokens.append(sent.get("authorization"))
         for route_method, fragment, status, data, content_type in self.routes:
             if route_method == method and fragment in url:
                 return urllib3.HTTPResponse(
@@ -150,11 +159,17 @@ class KubernetesManagerTestBase(unittest.TestCase):
         )
 
     @staticmethod
-    def manager(config):
-        """Return a KubernetesManager of this config, outside any cluster."""
+    def manager(config, load=None):
+        """Return a KubernetesManager of this config, outside any cluster.
+
+        ``load`` puts the cluster's settings in place of the pod's service account.
+        """
         from pfcon.compute.kubernetesmgr import KubernetesManager
 
-        with mock.patch("pfcon.compute.kubernetesmgr.k_config.load_incluster_config"):
+        with mock.patch(
+            "pfcon.compute.kubernetesmgr.k_config.load_incluster_config",
+            side_effect=load,
+        ):
             return KubernetesManager(config)
 
 
@@ -324,6 +339,18 @@ class TestKubernetesManagerResponses(KubernetesManagerTestBase):
         self.assertEqual(failed.action, "FailJob")
         self.assertIn(1, failed.on_exit_codes.values)
         self.assertNotIn(TERMINATED, failed.on_exit_codes.values)
+
+    def test_a_pod_joins_no_network(self):
+        """It shares the cluster's network, from which it reaches Swift or S3."""
+        self.assertIsNone(self.mgr.service_networks())
+
+    def test_close_empties_the_pools_of_both_clients(self):
+        with mock.patch.object(urllib3.PoolManager, "clear", autospec=True) as clear:
+            self.mgr.close()
+        emptied = {call.args[0] for call in clear.call_args_list}
+        clients = (self.mgr.kube_client, self.mgr.kube_log_client)
+        pools = {api.api_client.rest_client.pool_manager for api in clients}
+        self.assertEqual((emptied, len(pools)), (pools, 2))
 
     def test_a_job_is_not_started_again_by_default(self):
         self.server.route("POST", "/namespaces/default/jobs", 201, None)
@@ -660,28 +687,47 @@ class TestRemovedJob(KubernetesManagerTestBase):
         self.assertEqual(raised.exception.status_code, 403)
 
 
-def local_config(port):
-    """Return the configuration of a client of a server on this machine."""
-    config = k_client.Configuration()
-    config.host = f"http://127.0.0.1:{port}"
-    config.proxy = None  # whatever the environment says
-    return config
+def local_cluster(port):
+    """Return what loads the settings of a server on this machine into a client's."""
+
+    def load(config):
+        config.host = f"http://127.0.0.1:{port}"
+        config.proxy = None  # whatever the environment says
+
+    return load
 
 
 class BusyApiServer(http.server.ThreadingHTTPServer):
     """An API server that answers its first requests with errors, then with a Job.
 
-    An error is a status, or None for a connection that ends without an answer.
+    An error is a status, or None for a connection that ends without an answer. By
+    default, each answer says that its connection closes. With ``connections="kept"``
+    it stays open. With ``"dropped"`` the server closes it after each answer, as it
+    does with an idle connection.
     """
 
-    def __init__(self, errors):
+    def __init__(self, errors, connections="closed"):
         super().__init__(("127.0.0.1", 0), self.Handler)
         self.errors = list(errors)
         self.requests = []
+        self.mode = connections
+        self.opened = 0
+        self.ended = threading.Semaphore(0)
         # it looks for the order to stop every 10 ms
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
+    def shutdown_request(self, request):
+        """Close a connection, and tell that it has ended."""
+        super().shutdown_request(request)
+        self.ended.release()
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.server.opened += 1
+            if self.server.mode != "closed":
+                self.protocol_version = "HTTP/1.1"  # which keeps a connection
+
         def answer(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             self.server.requests.append(self.command)
@@ -695,6 +741,7 @@ class BusyApiServer(http.server.ThreadingHTTPServer):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.close_connection = self.server.mode == "dropped"
 
         do_GET = do_POST = do_DELETE = answer
 
@@ -702,22 +749,24 @@ class BusyApiServer(http.server.ThreadingHTTPServer):
             """Log nothing."""
 
 
-class TestBusyApiServer(unittest.TestCase):
-    """What pfcon does when the API server answers with an error of its own."""
+class LocalApiServerTestBase(unittest.TestCase):
+    """Base class of the tests of a manager whose API server is a BusyApiServer."""
 
-    def manager(self, errors):
-        server = BusyApiServer(errors)
+    def manager(self, errors, connections="closed"):
+        server = BusyApiServer(errors, connections)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         at_once = TRY_AGAIN.new(backoff_factor=0)
-        with (
-            mock.patch.object(
-                k_client.Configuration, "_default", local_config(server.server_port)
-            ),
-            mock.patch("pfcon.compute.kubernetesmgr.TRY_AGAIN", at_once),
-        ):
-            mgr = KubernetesManagerTestBase.manager({"VOLUME_NAME": "pvc"})
+        with mock.patch("pfcon.compute.kubernetesmgr.TRY_AGAIN", at_once):
+            mgr = KubernetesManagerTestBase.manager(
+                {"VOLUME_NAME": "pvc"}, local_cluster(server.server_port)
+            )
+        self.addCleanup(mgr.close)
         return mgr, server
+
+
+class TestBusyApiServer(LocalApiServerTestBase):
+    """What pfcon does when the API server answers with an error of its own."""
 
     def test_a_lookup_is_tried_again(self):
         mgr, server = self.manager([503, 500, 429])
@@ -790,6 +839,103 @@ class TestBusyApiServer(unittest.TestCase):
         self.assertEqual(server.requests[3:], ["POST"])
 
 
+class TestKeptConnections(LocalApiServerTestBase):
+    """What the kept manager of a worker relies on: urllib3 reuses its connections."""
+
+    def test_a_second_lookup_opens_no_connection(self):
+        mgr, server = self.manager([], connections="kept")
+        mgr.get_job("jid-1")
+        mgr.get_job("jid-1")
+        self.assertEqual((server.requests, server.opened), (["GET", "GET"], 1))
+
+    def test_a_connection_that_the_server_dropped_is_replaced(self):
+        """As the API server drops one that has been idle: no request fails for it."""
+        mgr, server = self.manager([], connections="dropped")
+        mgr.get_job("jid-1")
+        for name, request in (
+            ("lookup", lambda: mgr.get_job("jid-1")),
+            ("creation", lambda: schedule(mgr)),
+        ):
+            with self.subTest(name):
+                self.assertTrue(server.ended.acquire(timeout=5))
+                request()
+        self.assertEqual(server.requests, ["GET", "GET", "POST"])
+        self.assertEqual(server.opened, 3)
+
+
+class TestServiceAccountToken(unittest.TestCase):
+    """A kept manager reads the token again, which the kubelet replaces within the hour.
+
+    The pod's service account is in temporary files, and the time is the test's own.
+    """
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        self.token = os.path.join(folder, "token")
+        certificate = os.path.join(folder, "ca.crt")
+        self.write(self.token, "first")
+        self.write(certificate, "a certificate")
+        self.now = datetime(2026, 12, 20, 12)
+        clock = types.SimpleNamespace(
+            datetime=types.SimpleNamespace(now=lambda: self.now), timedelta=timedelta
+        )
+        self.server = FakeApiServer()
+        self.server.route("GET", JOB_PATH, 200, job({}))
+        self.server.route("GET", "/log", 200, b"done\n", "text/plain")
+        service = {
+            "KUBERNETES_SERVICE_HOST": "10.96.0.1",
+            "KUBERNETES_SERVICE_PORT": "443",
+        }
+        for patcher in (
+            mock.patch.object(urllib3.PoolManager, "urlopen", self.server.urlopen),
+            mock.patch.object(incluster_config, "SERVICE_TOKEN_FILENAME", self.token),
+            mock.patch.object(incluster_config, "SERVICE_CERT_FILENAME", certificate),
+            mock.patch.object(incluster_config, "datetime", clock),
+            mock.patch.dict(os.environ, service),
+            mock.patch.object(k_client.Configuration, "_default", None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        from pfcon.compute.kubernetesmgr import KubernetesManager
+
+        self.mgr = KubernetesManager({"VOLUME_NAME": "pvc"})
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def sent(self):
+        """Return the tokens that a lookup and a log request send."""
+        self.server.tokens.clear()
+        self.mgr.get_job("jid-1")
+        self.mgr.get_pod_log("jid-1-abcde", 10)
+        return self.server.tokens
+
+    def test_a_replaced_token_is_sent_once_a_minute_has_passed(self):
+        self.assertEqual(self.sent(), ["bearer first"] * 2)
+        self.write(self.token, "second")
+        self.now += timedelta(seconds=59)
+        self.assertEqual(self.sent(), ["bearer first"] * 2)
+        self.now += timedelta(seconds=2)
+        self.assertEqual(self.sent(), ["bearer second"] * 2)
+
+    def test_the_settings_are_the_managers_own(self):
+        """The default of the client's class would be state that requests share."""
+        self.assertIsNone(k_client.Configuration._default)
+        clients = {TRY_AGAIN: self.mgr.kube_client, 0: self.mgr.kube_log_client}
+        for retries, api in clients.items():
+            with self.subTest(retries=retries):
+                config = api.api_client.configuration
+                pools = api.api_client.rest_client.pool_manager
+                self.assertEqual(config.host, "https://10.96.0.1:443")
+                self.assertEqual(config.retries, retries)
+                self.assertEqual(pools.connection_pool_kw["maxsize"], MAX_CONNECTIONS)
+                keepalive = (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                self.assertIn(keepalive, pools.connection_pool_kw["socket_options"])
+
+
 class TestPodLogOfANodeThatIsDown(unittest.TestCase):
     """The API server reads a pod's log from its node, which may not answer."""
 
@@ -802,7 +948,6 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
         watchdog.start()
         self.addCleanup(watchdog.cancel)
 
-        config = local_config(silent.getsockname()[1])
         created = k_client.V1ObjectMeta(
             name="jid-1-abcde", creation_timestamp=datetime.now()
         )
@@ -814,11 +959,12 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
             ),
         )
         with (
-            mock.patch.object(k_client.Configuration, "_default", config),
             mock.patch("pfcon.compute.kubernetesmgr.LOG_TIMEOUT", 0.2),
             self.assertLogs("pfcon.compute.kubernetesmgr", "ERROR"),
         ):
-            mgr = KubernetesManagerTestBase.manager({"VOLUME_NAME": "pvc"})
+            mgr = KubernetesManagerTestBase.manager(
+                {"VOLUME_NAME": "pvc"}, local_cluster(silent.getsockname()[1])
+            )
             with mock.patch.object(mgr, "get_job_pods", return_value=pods):
                 log = mgr.get_job_logs(three_workers, 10)
 
@@ -826,7 +972,6 @@ class TestPodLogOfANodeThatIsDown(unittest.TestCase):
         silent.accept()[0].close()
         with self.assertRaises(BlockingIOError):  # no second connection
             silent.accept()
-        self.assertIsNone(config.retries)  # the default is left as it was
 
     def test_the_wait_is_short(self):
         """Each status request waits for the log, and pfcon has 8 workers."""

@@ -4,11 +4,14 @@ from collections.abc import Mapping, Sequence
 from typing import Any, override
 
 from docker import DockerClient
+from docker.transport import UnixHTTPAdapter
 from docker.types import DeviceRequest
 from docker.models.containers import Container
 import docker
 
+from ._helpers import get_pfcon_networks
 from .abstractmgr import (
+    MAX_CONNECTIONS,
     AbstractManager,
     Image,
     JobName,
@@ -22,6 +25,36 @@ from .abstractmgr import (
 
 
 logger = logging.getLogger(__name__)
+
+
+class EngineAdapter(UnixHTTPAdapter):
+    """Keep one pool of connections to the engine's socket, whatever the URL.
+
+    docker-py's own adapter keeps a pool for each URL, and 25 pools at most. The
+    requests for two jobs would then never use the same connection.
+    """
+
+    @override
+    def get_connection(self, url: Any, proxies: Any = None) -> Any:
+        return super().get_connection(self.socket_path, proxies)
+
+
+def shared_client() -> DockerClient:
+    """Return a client of the engine that the environment names, for a worker's threads.
+
+    Behind a socket, it keeps a connection for each thread, in one pool.
+    """
+    client = docker.from_env(max_pool_size=MAX_CONNECTIONS)
+    adapter = client.api.get_adapter(client.api.base_url)
+    # behind TCP, requests' default adapter keeps 10, whatever docker-py is told
+    if isinstance(adapter, UnixHTTPAdapter):
+        socket_url = f"http+unix://{adapter.socket_path}"
+        one_pool = EngineAdapter(
+            socket_url, adapter.timeout, max_pool_size=MAX_CONNECTIONS
+        )
+        client.api.mount("http+docker://", one_pool)
+        adapter.close()
+    return client
 
 
 class DockerManager(AbstractManager[Container]):
@@ -39,10 +72,7 @@ class DockerManager(AbstractManager[Container]):
         self.job_labels: dict[str, str] = config_dict.get("JOB_LABELS") or {}
         self.ignore_limits = bool(config_dict.get("IGNORE_LIMITS"))
 
-        if docker_client is not None:
-            self.__docker = docker_client
-        else:
-            self.__docker = docker.from_env()
+        self.__docker = shared_client() if docker_client is None else docker_client
 
     @override
     def schedule_job(
@@ -188,6 +218,15 @@ class DockerManager(AbstractManager[Container]):
     @override
     def wait_until_removed(self, job: Container) -> None:
         """Return at once: a forced removal ends the container before it returns."""
+
+    @override
+    def service_networks(self) -> list[str]:
+        """Return the networks of pfcon's own container, which reach Swift or S3."""
+        return get_pfcon_networks(self.__docker, self.config["PFCON_SELECTOR"])
+
+    @override
+    def close(self) -> None:
+        self.__docker.close()
 
 
 def _get_timestamp_from(c: Container) -> TimeStamp:

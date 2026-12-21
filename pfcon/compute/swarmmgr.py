@@ -194,6 +194,10 @@ class SwarmManager(AbstractManager[Service]):
     def wait_until_removed(self, job: Service) -> None:
         """Return at once. The container may still run: Swarm is unsupported."""
 
+    @override
+    def close(self) -> None:
+        self.docker_client.close()
+
     def get_job_task(self, job: Service) -> dict[str, Any] | None:
         """Get the job's task for a previously scheduled job object."""
         tasks: list[dict[str, Any]] = job.tasks()

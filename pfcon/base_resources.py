@@ -20,9 +20,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel
 
-from .compute._helpers import get_pfcon_networks
 from .compute.abstractmgr import (
     AbstractManager,
+    SharedManager,
     Image,
     ManagerException,
     JobInfo,
@@ -33,9 +33,6 @@ from .compute.abstractmgr import (
     TimeStamp,
 )
 from .compute.container_user import ContainerUser
-from .compute.dockermgr import DockerManager
-from .compute.kubernetesmgr import KubernetesManager
-from .compute.swarmmgr import SwarmManager
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +47,16 @@ async def _settings(request: Request) -> Mapping[str, Any]:
 
 #: pfcon's settings, as FastAPI hands them to a resource
 Settings = Annotated[Mapping[str, Any], Depends(_settings)]
+
+
+async def _compute(request: Request) -> SharedManager:
+    """Return what holds the worker's compute manager, which ``create_app`` keeps."""
+    compute: SharedManager = request.app.state.compute
+    return compute
+
+
+#: what holds the worker's compute manager, as FastAPI hands it to a resource
+Compute = Annotated[SharedManager, Depends(_compute)]
 
 
 def abort(status_code: int, message: str | None = None) -> NoReturn:
@@ -99,8 +106,10 @@ class Resource:
     """Base class of pfcon's API resources.
 
     The ``get``, ``post`` and ``delete`` methods of a resource answer the requests of
-    one URL. FastAPI makes a resource for each request. It reads the parameters of the
-    method from the request, as their annotations say.
+    one URL. FastAPI makes a resource for each request, on the event loop: so no
+    constructor may block. FastAPI reads the parameters of the constructor and of the
+    method from the request, as their annotations say. A method that blocks is a plain
+    ``def``, which FastAPI runs in a thread.
     """
 
     #: the status of a method's answer, when it is not 200: a subclass's replaces this
@@ -128,36 +137,42 @@ class Resource:
                 route(methods=["head"], include_in_schema=False)
 
     @classmethod
+    def _maker(cls) -> Callable[..., Any]:
+        """Return what makes the resource of a request, on the event loop."""
+
+        # FastAPI would call the class in a thread, which a busy worker lacks
+        async def make(**arguments: Any) -> Any:
+            return cls(**arguments)
+
+        # what FastAPI reads: the parameters of the constructor
+        make.__signature__ = inspect.signature(cls)  # type: ignore[attr-defined]
+        return make
+
+    @classmethod
     def _endpoint(cls, handler: Callable[..., Any]) -> Callable[..., Any]:
         """Return a method as a function that FastAPI calls with a new resource."""
         signature = inspect.signature(handler)
         this, *others = signature.parameters.values()
         keyword = inspect.Parameter.KEYWORD_ONLY
-        parameters = [this.replace(default=Depends(cls), kind=keyword)]
+        parameters = [this.replace(default=Depends(cls._maker()), kind=keyword)]
         parameters += [parameter.replace(kind=keyword) for parameter in others]
 
-        @functools.wraps(handler)
-        def endpoint(**arguments: Any) -> Any:
+        async def awaited(**arguments: Any) -> Any:
+            return await handler(**arguments)
+
+        def called(**arguments: Any) -> Any:
             return handler(**arguments)
 
+        # FastAPI awaits an async method on the event loop, and runs a plain one in a
+        # thread. The endpoint is of the same kind as the method.
+        endpoint = functools.wraps(handler)(
+            awaited if inspect.iscoroutinefunction(handler) else called
+        )
         # what FastAPI reads: `self` is the resource that it makes for the request
         endpoint.__signature__ = signature.replace(  # type: ignore[attr-defined]
             parameters=parameters
         )
         return endpoint
-
-
-def get_compute_mgr(
-    container_env: str, config: Mapping[str, Any]
-) -> AbstractManager[Any]:
-    if container_env in ("docker", "podman"):
-        return DockerManager(config)
-    elif container_env == "swarm":
-        return SwarmManager(config)
-    elif container_env in ("kubernetes", "openshift"):
-        return KubernetesManager(config)
-    # Config refuses any other CONTAINER_ENV at startup
-    raise ValueError(f"Unsupported CONTAINER_ENV {container_env!r}")
 
 
 class JobStep(StrEnum):
@@ -276,16 +291,18 @@ class JobResource(StorageResource):
 
     step: ClassVar[JobStep]
 
-    def __init__(self, config: Settings) -> None:
+    def __init__(self, config: Settings, compute: Compute) -> None:
         super().__init__(config)
+
+        self._compute = compute
 
         self.container_env: str = config["CONTAINER_ENV"]
         self.job_logs_tail: int = config["JOB_LOGS_TAIL"]
 
     @cached_property
     def compute_mgr(self) -> AbstractManager[Any]:
-        """The manager of the compute environment, made at its first use."""
-        return get_compute_mgr(self.container_env, self.config)
+        """The worker's compute manager, the same for the whole request."""
+        return self._compute.get()
 
     def _find_job(self, job_name: JobName) -> Any | None:
         """Return a job of the cluster, or None when the cluster does not have it.
@@ -318,8 +335,8 @@ class BaseJobList(JobResource):
     #: whether a job can start again from its beginning at any time
     restartable: ClassVar[bool] = False
 
-    def __init__(self, config: Settings) -> None:
-        super().__init__(config)
+    def __init__(self, config: Settings, compute: Compute) -> None:
+        super().__init__(config, compute)
 
         self.compute_volume_type: str = config["COMPUTE_VOLUME_TYPE"]
         self.user = ContainerUser.parse(config.get("CONTAINER_USER"))
@@ -445,8 +462,8 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
     #: whether the worker moves files between the storage and the job's folder
     moves_files: ClassVar[bool] = True
 
-    def __init__(self, config: Settings) -> None:
-        super().__init__(config)
+    def __init__(self, config: Settings, compute: Compute) -> None:
+        super().__init__(config, compute)
 
         # an op job runs as pfcon itself, the owner of the job's folder
         self.user = ContainerUser(os.getuid(), os.getgid())
@@ -499,7 +516,7 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
         # the modes that need an upload job are Swift and S3: the worker calls a service
         if self.moves_files and self.requires_upload_job:
             env = self._storage_service_env()
-            networks = self._storage_service_networks()
+            networks = self.compute_mgr.service_networks()
         return self._schedule_job(
             job_id,
             image,
@@ -538,13 +555,6 @@ class OpJobList[StepForm: RunForm](BaseJobList, ABC):
             f"S3_REGION_NAME={s3_params['region_name']}",
             f"S3_BUCKET_NAME={s3_bucket}",
         ]
-
-    def _storage_service_networks(self) -> list[str] | None:
-        """Return pfcon's networks, on which a worker reaches Swift or S3."""
-        # on Docker and Podman only: a Kubernetes pod shares the cluster's network
-        if self.container_env == "docker":
-            return get_pfcon_networks(self.config["PFCON_SELECTOR"])
-        return None
 
     def _op_job_resources(self) -> ResourcesDict:
         """Return the resources of a copy, upload or delete job: pfcon's settings."""
