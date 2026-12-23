@@ -222,8 +222,8 @@ jobs:
           }
           smoke
           smoke gunicorn -b 0.0.0.0:5005 -w 2 -t 120 pfcon.wsgi:application
-      # CUBE runs the op-job image of fslink by its published name: on this runner, that name
-      # is the pull request's build
+      # CUBE pins the release of both images. PFCON_IMAGE and PFCON_OP_IMAGE, below, make it
+      # run the pull request's builds instead.
       - name: Build the op-job image
         run: docker build -f opjob.Dockerfile -t ghcr.io/fnndsc/pfconopjob .
       - uses: HARBOR-Medical-AI/ChRIS_ultron_backEnd@master
@@ -232,6 +232,7 @@ jobs:
           command: test-integration
         env:
           PFCON_IMAGE: localhost/fnndsc/pfcon
+          PFCON_OP_IMAGE: ghcr.io/fnndsc/pfconopjob
 
   build:
     name: build (${{ matrix.image }})

@@ -315,7 +315,7 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 - **A request that takes long has no time limit.** With this worker, `--timeout` ends a
   worker whose event loop is stuck. It also ends a wait of that length, 30 s by default, for
   more of a request's body.
-- **A command that names `pfcon.wsgi:application` still works,** as _CUBE_'s does:
+- **A command that names `pfcon.wsgi:application` still works,** such as
   `gunicorn ... pfcon.wsgi:application`. gunicorn's sync workers then serve the same
   application, one request at a time in each worker, with `--timeout` as that request's
   limit. Its adapter reads a body by its `Content-Length`: it takes none that is sent in

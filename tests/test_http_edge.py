@@ -721,7 +721,7 @@ def _wsgi_request(application, method, path, body=None, **environ):
 
 
 class TestBehindTheWsgiAdapter(HttpEdgeTestBase):
-    """CUBE's command serves ``pfcon.wsgi:application`` with gunicorn's sync workers."""
+    """A command can serve ``pfcon.wsgi:application`` with gunicorn's sync workers."""
 
     def test_pfcon_wsgi_is_the_application_behind_the_adapter(self):
         env = {"STOREBASE": self.tmpdir, "STOREBASE_MOUNT": self.tmpdir}

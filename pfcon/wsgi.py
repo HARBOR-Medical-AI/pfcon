@@ -1,9 +1,9 @@
 """pfcon as a WSGI application, for the commands that still name it.
 
 pfcon's own application is `pfcon.asgi:application`, which the image serves with
-gunicorn's ASGI worker. A deployment's own command may name this module instead, as
-CUBE's does: `gunicorn ... pfcon.wsgi:application`, with gunicorn's sync workers. Each
-worker then answers one request at a time.
+gunicorn's ASGI worker. A deployment's own command may name this module instead:
+`gunicorn ... pfcon.wsgi:application`, with gunicorn's sync workers. Each worker then
+answers one request at a time.
 
 The adapter, a2wsgi, reads a request's body by its Content-Length alone. So a body sent
 in chunks, without that header, comes empty: pfcon's clients send none.
