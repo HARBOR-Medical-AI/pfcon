@@ -98,8 +98,8 @@ async def server_error(request: Request, error: Exception) -> Response:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Close the connections of the worker's compute manager when the worker stops."""
-    # The manager is not made here: gunicorn stops the whole server when a lifespan
-    # fails to start, as it would while the engine is down.
+    # The manager is not made here. Making it fails while the engine is down, and
+    # gunicorn stops the whole server when a lifespan fails to start.
     yield
     app.state.compute.close()
 

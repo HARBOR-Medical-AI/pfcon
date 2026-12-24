@@ -1,23 +1,22 @@
 """Unit tests of what the web framework decides at the edge of pfcon's API.
 
 FastAPI and Starlette read each request and write each answer, by rules that their
-releases change now and then. A client can meet every rule tested here:
+releases change now and then. The tests cover:
 - the routes: their slashes and methods, and the URLs that pfcon does not have;
 - the token request and the forms: a field that is missing, empty, repeated or wrong;
 - the limits of a form, which pfcon lifts, and the limit of a token request;
 - the bytes and the shape of an answer, and what an answer never holds;
 - requests at the same time, each with a resource of its own, and the threads they take;
 - the compute manager of a worker, which its requests share;
-- the module that gunicorn imports.
+- the module that gunicorn imports, which makes no manager by itself.
 """
 
 import functools
-import importlib
 import inspect
 import json
 import logging
 import os
-import sys
+import runpy
 import threading
 import time
 import unittest
@@ -709,15 +708,12 @@ class TestTheModuleThatGunicornImports(HttpEdgeTestBase):
     """The image's command names ``pfcon.asgi:application``."""
 
     def test_its_import_makes_no_manager_and_its_requests_share_one(self):
-        """With ``--preload``, gunicorn imports it before it makes the workers."""
+        """With ``--preload``, the workers would share a manager made by the import."""
         env = {"STOREBASE": self.tmpdir, "STOREBASE_MOUNT": self.tmpdir}
         env |= {"CONTAINER_ENV": "docker", "COMPUTE_VOLUME_TYPE": "host"}
-        with (
-            mock.patch.dict(os.environ, {"APPLICATION_MODE": "dev", **env}),
-            mock.patch.dict(sys.modules),
-        ):
-            sys.modules.pop("pfcon.asgi", None)
-            application = importlib.import_module("pfcon.asgi").application
+        with mock.patch.dict(os.environ, {"APPLICATION_MODE": "dev", **env}):
+            # not a plain import, which would keep the module for the tests after it
+            application = runpy.run_module("pfcon.asgi")["application"]
         self.made.assert_not_called()
         client = TestClient(application)
         health = client.get(self._url("healthcheck"))

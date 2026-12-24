@@ -315,10 +315,11 @@ gunicorn --bind 0.0.0.0:5005 --worker-class asgi --workers 4 --no-control-socket
 - **A request that takes long has no time limit.** With this worker, `--timeout` ends a
   worker whose event loop is stuck. It also ends a wait of that length, 30 s by default, for
   more of a request's body.
-- **A command of your own must name both** `--worker-class asgi` and
-  `pfcon.asgi:application`. Without the first, gunicorn starts its sync workers, which
-  answer every request with a 500. `pfcon.wsgi:application`, which pfcon had up to 6.1, is
-  gone: gunicorn exits at once when a command names it.
+- **A command of your own needs both parts:** gunicorn's ASGI worker, with
+  `--worker-class asgi` or `-k asgi`, and `pfcon.asgi:application`. Without the worker,
+  gunicorn starts its sync workers, which answer every request with a 500.
+- **`pfcon.wsgi:application` is gone.** pfcon 6.1 was the last release to have it: with a
+  command that still names it, gunicorn exits at once.
 - **In development mode, pfcon describes its API** at `/docs` and `/openapi.json`: that is
   any `APPLICATION_MODE` but `production`, which serves neither.
 - **pfcon logs an error that it did not expect,** with its traceback, and answers a 500.
