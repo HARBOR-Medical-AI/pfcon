@@ -87,8 +87,8 @@ async def invalid_request(request: Request, error: Exception) -> JSON:
 
 async def server_error(request: Request, error: Exception) -> Response:
     """Log an error that pfcon did not expect, and answer a 500 that tells nothing."""
-    # No server logs it. gunicorn takes an error that follows an answer for a client
-    # that left, and a2wsgi never reads it.
+    # The server does not log it: gunicorn takes an error that follows an answer for a
+    # client that left.
     logger.error(f"{request.method} {request.url.path} failed", exc_info=error)
     if request.app.state.config.get("DEBUG"):  # development shows the traceback
         return PlainTextResponse("".join(traceback.format_exception(error)), 500)
@@ -98,8 +98,8 @@ async def server_error(request: Request, error: Exception) -> Response:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Close the connections of the worker's compute manager when the worker stops."""
-    # The manager is not made here: a2wsgi runs no lifespan. And gunicorn stops the
-    # whole server when a lifespan fails to start.
+    # The manager is not made here: gunicorn stops the whole server when a lifespan
+    # fails to start, as it would while the engine is down.
     yield
     app.state.compute.close()
 

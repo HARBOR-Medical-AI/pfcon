@@ -81,9 +81,5 @@ EXPOSE 5005
 # --timeout, 30 s by default, ends a worker whose event loop is stuck, and a wait of that
 # length for more of a request's body.
 #
-# pfcon.wsgi:application is the same application for a command that names it. It runs under
-# gunicorn's sync workers, each with one request at a time and --timeout as that request's
-# limit.
-#
 # --no-control-socket again, for a deployment that sets GUNICORN_CMD_ARGS of its own.
 CMD ["gunicorn", "--bind", "0.0.0.0:5005", "--worker-class", "asgi", "--workers", "4", "--no-control-socket", "pfcon.asgi:application"]

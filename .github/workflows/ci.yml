@@ -197,8 +197,8 @@ jobs:
         run: docker build -t localhost/fnndsc/pfcon .
       # As an arbitrary user and from another working directory, as on OpenShift. Once with the
       # image's own command, and once with a command that replaces it, as CUBE's does: then
-      # GUNICORN_CMD_ARGS must turn off gunicorn's control socket, and pfcon.wsgi:application
-      # must serve under sync workers. Each time pfcon must answer, and gunicorn log no error.
+      # GUNICORN_CMD_ARGS must turn off gunicorn's control socket. Each time pfcon must
+      # answer, and gunicorn log no error.
       - name: Run the production image as an arbitrary user
         run: |
           health="import urllib.request; urllib.request.urlopen('http://localhost:5005/api/v1/health/')"
@@ -221,7 +221,7 @@ jobs:
             ! grep -E '\[ERROR\]|Traceback|Control server error' smoke.log
           }
           smoke
-          smoke gunicorn -b 0.0.0.0:5005 -w 2 -t 120 pfcon.wsgi:application
+          smoke gunicorn -b 0.0.0.0:5005 -k asgi -w 2 pfcon.asgi:application
       # CUBE pins the release of both images. PFCON_IMAGE and PFCON_OP_IMAGE, below, make it
       # run the pull request's builds instead.
       - name: Build the op-job image
