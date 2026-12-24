@@ -195,10 +195,9 @@ jobs:
           persist-credentials: false
       - name: Build pfcon's production image
         run: docker build -t localhost/fnndsc/pfcon .
-      # As an arbitrary user and from another working directory, as on OpenShift. Once with the
-      # image's own command, and once with a command that replaces it, as CUBE's does: then
-      # GUNICORN_CMD_ARGS must turn off gunicorn's control socket, and pfcon.wsgi:application
-      # must serve under sync workers. Each time pfcon must answer, and gunicorn log no error.
+      # As an arbitrary user and from another working directory, as on OpenShift. gunicorn cannot
+      # make its control socket there. So the image turns it off twice: in its command, which
+      # CUBE replaces, and in GUNICORN_CMD_ARGS, which the Helm chart replaces.
       - name: Run the production image as an arbitrary user
         run: |
           health="import urllib.request; urllib.request.urlopen('http://localhost:5005/api/v1/health/')"
@@ -207,7 +206,7 @@ jobs:
               -e SECRET_KEY="$(openssl rand -hex 32)" -e PFCON_USER=pfcon -e PFCON_PASSWORD=smoke \
               -e PFCON_INNETWORK=true -e STORAGE_ENV=fslink -e CONTAINER_ENV=kubernetes \
               -e COMPUTE_VOLUME_TYPE=kubernetes_pvc -e VOLUME_NAME=storebase \
-              localhost/fnndsc/pfcon "$@"
+              ${own_args:+-e "GUNICORN_CMD_ARGS=$own_args"} localhost/fnndsc/pfcon "$@"
             answered=false
             for _ in $(seq 30); do
               [ "$(docker container inspect -f '{{ .State.Running }}' pfcon-smoke)" = true ] || break
@@ -221,7 +220,8 @@ jobs:
             ! grep -E '\[ERROR\]|Traceback|Control server error' smoke.log
           }
           smoke
-          smoke gunicorn -b 0.0.0.0:5005 -w 2 -t 120 pfcon.wsgi:application
+          smoke gunicorn -b 0.0.0.0:5005 -k asgi -w 2 pfcon.asgi:application
+          own_args=--graceful-timeout=5 smoke
       # CUBE pins the release of both images. PFCON_IMAGE and PFCON_OP_IMAGE, below, make it
       # run the pull request's builds instead.
       - name: Build the op-job image

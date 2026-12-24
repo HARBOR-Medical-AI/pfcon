@@ -16,7 +16,6 @@ dependencies = [
     "starlette>=1.11.2",  # imported by pfcon, besides coming with FastAPI
     "pydantic>=2.14.4",  # imported by pfcon, besides coming with FastAPI
     "python-multipart>=0.0.37",  # Starlette's parser of the forms that pfcon takes
-    "a2wsgi>=1.10.11",  # lets gunicorn's sync workers serve pfcon.wsgi:application
     "pyjwt>=2.11",
     "environs>=14.6",
     "docker>=7.1",

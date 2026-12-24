@@ -1,33 +1,29 @@
 """Unit tests of what the web framework decides at the edge of pfcon's API.
 
 FastAPI and Starlette read each request and write each answer, by rules that their
-releases change now and then. A client can meet every rule tested here:
+releases change now and then. The tests cover:
 - the routes: their slashes and methods, and the URLs that pfcon does not have;
 - the token request and the forms: a field that is missing, empty, repeated or wrong;
 - the limits of a form, which pfcon lifts, and the limit of a token request;
 - the bytes and the shape of an answer, and what an answer never holds;
 - requests at the same time, each with a resource of its own, and the threads they take;
 - the compute manager of a worker, which its requests share;
-- the same application behind the adapter that makes it a WSGI one.
+- the module that gunicorn imports, which makes no manager by itself.
 """
 
 import functools
-import importlib
 import inspect
-import io
 import json
 import logging
 import os
-import sys
+import runpy
 import threading
 import time
 import unittest
 from unittest import mock
-from wsgiref.util import setup_testing_defaults
 
 import anyio
 import jwt
-from a2wsgi import ASGIMiddleware
 from fastapi.testclient import TestClient
 
 from pfcon.app import CREDENTIALS_SIZE, create_app
@@ -708,66 +704,24 @@ class TestThreadsOfAWorker(unittest.TestCase):
         self.assertEqual(anyio.run(threads), MAX_CONNECTIONS)
 
 
-def _wsgi_request(application, method, path, body=None, **environ):
-    """Send a request to a WSGI application, and return its status and its answer."""
-    environ |= {"REQUEST_METHOD": method, "PATH_INFO": path}
-    if body is not None:
-        environ |= {"wsgi.input": io.BytesIO(body), "CONTENT_LENGTH": str(len(body))}
-    setup_testing_defaults(environ)
-    status = []
-    chunks = application(environ, lambda line, *_: status.append(line))
-    content = b"".join(chunks)
-    return int(status[0].split()[0]), content
+class TestTheModuleThatGunicornImports(HttpEdgeTestBase):
+    """The image's command names ``pfcon.asgi:application``."""
 
-
-class TestBehindTheWsgiAdapter(HttpEdgeTestBase):
-    """A command can serve ``pfcon.wsgi:application`` with gunicorn's sync workers."""
-
-    def test_pfcon_wsgi_is_the_application_behind_the_adapter(self):
+    def test_its_import_makes_no_manager_and_its_requests_share_one(self):
+        """With ``--preload``, the workers would share a manager made by the import."""
         env = {"STOREBASE": self.tmpdir, "STOREBASE_MOUNT": self.tmpdir}
         env |= {"CONTAINER_ENV": "docker", "COMPUTE_VOLUME_TYPE": "host"}
-        with (
-            mock.patch.dict(os.environ, {"APPLICATION_MODE": "dev", **env}),
-            mock.patch.dict(sys.modules),
-        ):
-            for name in ("pfcon.asgi", "pfcon.wsgi"):
-                sys.modules.pop(name, None)
-            application = importlib.import_module("pfcon.wsgi").application
-        status, content = _wsgi_request(application, "GET", self._url("healthcheck"))
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(content), {"health": "OK"})
-        # gunicorn's --preload imports it before it makes the workers
+        with mock.patch.dict(os.environ, {"APPLICATION_MODE": "dev", **env}):
+            # not a plain import, which would keep the module for the tests after it
+            application = runpy.run_module("pfcon.asgi")["application"]
+        self.made.assert_not_called()
+        client = TestClient(application)
+        health = client.get(self._url("healthcheck"))
+        self.assertEqual(health.json(), {"health": "OK"})
         self.made.assert_not_called()
         self._jobs_there(copy=JobStatus.started)
-        token = self.headers["Authorization"]
         url = self._url("copyjob", job_id="jid-1")
         for _ in range(2):
-            status, _ = _wsgi_request(application, "GET", url, HTTP_AUTHORIZATION=token)
-            self.assertEqual(status, 200)
-        self.made.assert_called_once()  # a2wsgi runs no lifespan: the first request
-
-    def test_a_form_schedules_its_job(self):
-        application = ASGIMiddleware(self.app)
-        body = b"jid=jid-1&input_dirs=home%2Ffoo%2Fin&output_dir=home%2Ffoo%2Fout"
-        status, content = _wsgi_request(
-            application,
-            "POST",
-            self._url("copyjoblist"),
-            body,
-            CONTENT_TYPE="application/x-www-form-urlencoded",
-            HTTP_AUTHORIZATION=self.headers["Authorization"],
-        )
-        self.assertEqual(status, 201, content)
-        self.assertEqual(json.loads(content)["compute"]["jid"], "jid-1")
-        with open(os.path.join(self.key_dir, "job_params.json")) as f:
-            self.assertEqual(json.load(f)["input_dirs"], ["home/foo/in"])
-
-    def test_no_body_is_read_before_the_token_is_checked(self):
-        application = ASGIMiddleware(self.app)
-        unread = mock.Mock(spec=io.BytesIO)
-        environ = {"wsgi.input": unread, "CONTENT_LENGTH": "1000000"}
-        environ["CONTENT_TYPE"] = "multipart/form-data; boundary=x"
-        url = self._url("pluginjoblist")
-        status, content = _wsgi_request(application, "POST", url, **environ)
-        self.assertEqual(status, 401)
-        unread.read.assert_not_called()
+            response = client.get(url, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+        self.made.assert_called_once()
